@@ -1,0 +1,275 @@
+import asyncio
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing, nullcontext  # 模拟可用 with 打开的 Windows 注册表句柄。
+from pathlib import Path
+from unittest.mock import Mock, patch  # 使用 Mock 隔离注册表数据，避免依赖实际安装。
+
+import corpus
+import engine_settings as engine
+from test_engine_ipc import engine_command, engine_input
+
+
+CLI_FIXTURE = r"""
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message["method"]
+    request_id = message.get("id")
+    if request_id is None:
+        continue
+    if method == "initialize":
+        result = {}
+    elif method == "account/read":
+        assert message["params"] == {"refreshToken": False}
+        result = {"account": {"type": "chatgpt", "token": "fake-secret"}}
+    elif method == "model/list":
+        result = {"data": [{
+            "model": "demo-codex", "displayName": "Demo Codex", "isDefault": True,
+            "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+        }, {"model": "hidden", "hidden": True}], "nextCursor": None}
+    elif method == "session/new":
+        assert message["jsonrpc"] == "2.0" and message["params"]["mcpServers"] == []
+        result = {"models": {"availableModels": [{
+            "modelId": "demo-workbuddy", "name": "Demo WorkBuddy",
+            "_meta": {"supportsReasoning": True},
+        }]}, "configOptions": [{"id": "thought_level", "options": [{"value": "medium"}]}]}
+    else:
+        raise AssertionError("unexpected request")
+    print(json.dumps({"id": request_id, "result": result}), flush=True)
+"""
+
+
+class EnginePreferencesTests(unittest.TestCase):
+    def test_preserves_preferences_per_engine_without_account_fields(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            self.assertEqual(engine.read_preferences(db), {"active": None, "profiles": {}})
+            engine.save_preferences(db, "codex", "demo-codex", "high")
+            saved = engine.save_preferences(db, "workbuddy", None, None)
+            self.assertEqual(saved, {
+                "active": "workbuddy",
+                "profiles": {
+                    "codex": {"model": "demo-codex", "effort": "high"},
+                    "workbuddy": {"model": None, "effort": None},
+                },
+            })
+
+    def test_persists_across_the_same_python_ipc_process_boundary(self):
+        script = Path(engine.__file__).read_text(encoding="utf-8") + "\nmain()\n"
+        with tempfile.TemporaryDirectory() as directory:
+            command = engine_command(Path(directory) / "library.sqlite3")
+
+            def send(request):
+                child = subprocess.run(command, input=engine_input(script, request),
+                                       capture_output=True, check=True, timeout=5)
+                return json.loads(child.stdout)
+
+            self.assertEqual(send({"command": "save", "provider": "codex", "model": "demo",
+                                   "effort": "medium"})["status"], "success")
+            self.assertEqual(send({"command": "preferences"})["data"], {
+                "active": "codex", "profiles": {"codex": {"model": "demo", "effort": "medium"}}
+            })
+            self.assertEqual(send({"command": "save", "provider": "unknown"})["status"], "failure")
+
+    def test_invalid_settings_do_not_replace_saved_profile(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            initial = engine.save_preferences(db, "codex", "demo-codex", None)
+            with self.assertRaises(engine.EngineError):
+                engine.save_preferences(db, "codex", None, "high")
+            with self.assertRaises(engine.EngineError):
+                engine.save_preferences(db, "codex", "bad\nmodel", None)
+            self.assertEqual(engine.read_preferences(db), initial)
+
+    def test_usage_reports_unknown_without_provider_counts(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            self.assertEqual(engine.usage_summary(db)["recent"], [])
+            engine.record_usage(db, "codex", "demo", "research_turn", 2, "completed")
+            summary = engine.usage_summary(db)
+            self.assertEqual(summary["today_calls"], 2)
+            self.assertEqual(summary["total_calls"], 2)
+            self.assertEqual(summary["tokens_status"], "unknown")
+            self.assertEqual(len(summary["recent"]), 1)
+
+    def test_openai_compat_validates_https_and_stores_keys_outside_sqlite(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            with self.assertRaisesRegex(engine.EngineError, "HTTPS"):
+                engine.save_compat_config(db, "http://api.example.com/v1", "远程")
+            saved_keys = []
+            with patch.object(engine, "store_api_key", side_effect=saved_keys.append), \
+                 patch.object(engine, "load_api_key", return_value="sk-demo-key"), \
+                 patch.object(engine, "keychain_available", return_value=True):
+                cfg = engine.save_compat_config(db, "https://api.example.com/v1/", "示例端点", api_key="sk-demo-key")
+                self.assertEqual(cfg["base_url"], "https://api.example.com/v1")
+                self.assertFalse(cfg["is_local"])
+                self.assertTrue(cfg["has_api_key"])
+                self.assertEqual(saved_keys, ["sk-demo-key"])
+                # 确认 SQLite 数据库里绝不出现明文密钥。
+                dump = "\n".join(db.iterdump())
+                self.assertNotIn("sk-demo-key", dump)
+
+                engine.save_compat_config(db, "http://127.0.0.1:11434/v1", "本地 Ollama")
+                engine.save_preferences(db, "openai_compat", "qwen2.5:14b", None)
+                engine.record_usage(db, "openai_compat", "qwen2.5:14b", "research_turn", 2, "completed",
+                                    prompt_tokens=320, completion_tokens=140)
+                summary = engine.usage_summary(db)
+                self.assertEqual(summary["tokens_status"], "reported")
+                self.assertEqual(summary["reported_prompt_tokens"], 320)
+                self.assertEqual(summary["reported_completion_tokens"], 140)
+
+    def test_book_usage_migrates_existing_log_and_keeps_versions_separate(self):
+        script = Path(engine.__file__).read_text(encoding="utf-8") + "\nmain()\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "library.sqlite3"
+            book = root / "雪夜.txt"
+            with closing(corpus.open_library(library)) as db:
+                book.write_text("第一回 初雪", encoding="utf-8")
+                first = corpus.import_document(db, book)["document"]["document_id"]
+                book.write_text("第一回 新雪", encoding="utf-8")
+                second = corpus.import_document(db, book)["document"]["document_id"]
+                db.execute("""
+                    CREATE TABLE ai_usage_records (
+                        record_id INTEGER PRIMARY KEY, recorded_at TEXT, provider TEXT, model TEXT,
+                        task_kind TEXT, calls INTEGER, status TEXT, prompt_tokens INTEGER, completion_tokens INTEGER
+                    )
+                """)
+                db.execute("""
+                    INSERT INTO ai_usage_records VALUES (1, '2026-01-01', 'codex', 'demo', 'research_turn',
+                                                        2, 'completed', 90, 10)
+                """)
+                db.commit()
+                self.assertEqual(engine.document_usage_summary(db, first), {
+                    "document_id": first, "calls": 0, "prompt_tokens": None,
+                    "completion_tokens": None, "unknown_calls": 0,
+                })
+                engine.record_usage(db, "codex", "demo", "research_turn", 1, "completed", 120, 25, document_id=first)
+                engine.record_usage(db, "workbuddy", "demo", "research_turn", 1, "cancelled", document_id=first)
+                engine.record_usage(db, "openai_compat", "demo", "embedding_search", 1, "completed", 8, 0, document_id=first)
+                engine.record_usage(db, "codex", "demo", "research_turn", 1, "completed", 5, 1, document_id=second)
+                engine.record_usage(db, "codex", "demo", "cross_work_compare", 1, "completed", 45, 4)
+                global_usage = engine.usage_summary(db)
+                self.assertEqual(global_usage["reported_prompt_tokens"], 268)
+                self.assertEqual(global_usage["reported_completion_tokens"], 40)
+                self.assertEqual(global_usage["today_calls"], 5)
+
+            def read_usage(document_id):
+                response = subprocess.run(
+                    engine_command(library), input=engine_input(script, {
+                        "command": "document_usage_summary", "document_id": document_id,
+                    }), capture_output=True, check=True, timeout=5,
+                )
+                return json.loads(response.stdout)["data"]
+
+            self.assertEqual(read_usage(first), {
+                "document_id": first, "calls": 3, "prompt_tokens": 128,
+                "completion_tokens": 25, "unknown_calls": 1,
+            })
+            self.assertEqual(read_usage(second), {
+                "document_id": second, "calls": 1, "prompt_tokens": 5,
+                "completion_tokens": 1, "unknown_calls": 0,
+            })
+
+
+@unittest.skipUnless(sys.platform == "win32", "需要 Windows 注册表接口和路径语义")  # 此回归用例验证 Windows 安装发现。
+class WorkBuddyDiscoveryTests(unittest.TestCase):  # 覆盖桌面版安装到自定义目录的情况。
+    def test_finds_custom_install_from_display_icon(self):  # 安装登记只提供图标路径时仍可发现 CLI。
+        import winreg  # 使用真实注册表常量，模拟读取结果。
+
+        with tempfile.TemporaryDirectory() as directory:  # 在隔离目录中模拟桌面版安装布局。
+            root = Path(directory)  # 使用当前系统的 Windows 绝对路径。
+            install = root / "Custom Apps, WorkBuddy"  # 安装目录同时包含空格与逗号。
+            binary = install / "resources/app.asar.unpacked/cli/bin/codebuddy.exe"  # 构建随附 CLI 入口的实际布局。
+            binary.parent.mkdir(parents=True)  # 建立随附 CLI 所在目录。
+            binary.touch()  # 发现过程只检查入口文件，无需执行测试二进制。
+            values = {"DisplayName": "WorkBuddy 5.5.6", "DisplayIcon": f'"{install / "WorkBuddy.exe"}",0'}  # 模拟省略 InstallLocation 的安装登记。
+
+            def open_key(hive, name, _reserved, access):  # 只模拟有该记录的系统注册表视图。
+                if hive == "uninstall" and name == "workbuddy":  # 返回单条 WorkBuddy 登记的句柄。
+                    return nullcontext("entry")  # 复用上下文管理协议模拟关闭句柄。
+                if hive == winreg.HKEY_LOCAL_MACHINE and access & winreg.KEY_WOW64_64KEY:  # 64 位系统视图包含安装项。
+                    return nullcontext("uninstall")  # 返回卸载登记的父句柄。
+                raise FileNotFoundError(name)  # 其余模拟视图没有安装记录。
+
+            def query_value(_entry, field):  # 模拟值缺失时的注册表行为。
+                if field not in values:  # 安装程序可能没有填写 InstallLocation。
+                    raise FileNotFoundError(field)  # 触发针对 DisplayIcon 的回退。
+                return values[field], winreg.REG_SZ  # 返回注册表字符串和类型。
+
+            fake_paths = dict.fromkeys(("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"), str(root / "default"))  # 隔离系统上的默认安装路径。
+            with patch.dict(engine.os.environ, {**fake_paths, "SUBTEXT_WORKBUDDY_BIN": ""}), patch.multiple(  # 禁用显式覆盖，并拦截注册表读取。
+                winreg, OpenKey=Mock(side_effect=open_key), QueryValueEx=Mock(side_effect=query_value),  # 模拟对应视图和路径值。
+                QueryInfoKey=Mock(return_value=(1, 0, 0)), EnumKey=Mock(return_value="workbuddy"),  # 模拟一条产品安装记录。
+            ):  # 使用正常的自动发现入口进行验证。
+                self.assertEqual(engine.find_workbuddy().argv, (str(binary),))  # 应定位到自定义目录下的 CLI。
+
+    def test_companion_route_precedence_and_in_memory_key_cache_invalidation(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            engine.save_compat_config(db, "http://127.0.0.1:11434/v1", "本机")
+            engine.save_preferences(db, "openai_compat", "main-70b", "high")
+            # 未设 companion 但设了 subagent 时，伴读优先复用 subagent
+            engine.save_task_routing(db, {
+                "subagent": {"provider": "openai_compat", "model": "sub-7b", "effort": "medium"},
+            })
+            p1 = engine.resolve_companion_profile(db)
+            self.assertEqual(p1["route_role"], "subagent")
+            self.assertEqual(p1["model"], "sub-7b")
+            self.assertEqual(p1["effective_effort"], "low")
+            # 显式设置 companion 后优先于 subagent
+            engine.save_task_routing(db, {
+                "companion": {"provider": "openai_compat", "model": "flash-3b", "effort": "high"},
+                "subagent": {"provider": "openai_compat", "model": "sub-7b", "effort": "medium"},
+            })
+            p2 = engine.resolve_companion_profile(db)
+            self.assertEqual(p2["route_role"], "companion")
+            self.assertEqual(p2["model"], "flash-3b")
+            self.assertEqual(p2["effective_effort"], "low")
+            # 显式路由到 openai_compat 但缺失模型标识时严禁静默回退（T20）
+            engine.save_task_routing(db, {"companion": {"provider": "openai_compat", "model": None, "effort": None}})
+            with self.assertRaises(engine.EngineError):
+                engine.resolve_companion_profile(db)
+
+        # 验证进程内短期凭据缓存命中与清除失效，绝不落盘
+        engine.clear_api_key_cache()
+        fake_proc = Mock(returncode=0, stdout="sk-cached-once\n")
+        with patch.object(engine.sys, "platform", "darwin"), \
+             patch.object(engine.Path, "is_file", return_value=True), \
+             patch.object(engine.subprocess, "run", return_value=fake_proc) as run_mock:
+            self.assertEqual(engine.load_api_key(), "sk-cached-once")
+            self.assertEqual(engine.load_api_key(), "sk-cached-once")
+            self.assertEqual(run_mock.call_count, 1)
+            engine.delete_api_key()
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(engine.load_api_key(), "sk-cached-once")
+            self.assertEqual(run_mock.call_count, 3)
+        engine.clear_api_key_cache()
+
+
+class CatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def run_catalog(self, method, acp):
+        argv = (sys.executable, "-I", "-c", CLI_FIXTURE)
+        with tempfile.TemporaryDirectory() as directory:
+            process = await engine.spawn(engine.LocalCli(argv, {}), (), directory)
+            try:
+                return await asyncio.wait_for(method(engine.CatalogRpc(process, acp), directory), timeout=5)
+            finally:
+                await engine.stop_process(process)
+
+    async def test_codex_reuses_login_and_returns_only_model_configuration(self):
+        reply = await self.run_catalog(engine.codex_catalog, False)
+        self.assertEqual(reply, {"logged_in": True, "models": [
+            {"id": "demo-codex", "label": "Demo Codex", "efforts": ["high"], "preferred": True},
+        ]})
+
+    async def test_workbuddy_reads_model_and_reasoning_from_acp(self):
+        reply = await self.run_catalog(engine.workbuddy_catalog, True)
+        self.assertEqual(reply["models"], [
+            {"id": "demo-workbuddy", "label": "Demo WorkBuddy", "efforts": ["medium"], "preferred": False},
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()

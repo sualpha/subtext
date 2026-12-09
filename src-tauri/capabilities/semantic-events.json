@@ -1,0 +1,6 @@
+{
+  "identifier": "semantic-events",
+  "description": "Allow the desktop workspace to receive local index status updates.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

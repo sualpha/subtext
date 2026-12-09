@@ -1,0 +1,24 @@
+[package]
+name = "subtext"
+version = "0.1.0"
+description = "Subtext local literary workspace"
+license = "Apache-2.0"
+repository = "https://github.com/sualpha/subtext"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "~2.11", features = [] }
+tauri-plugin-dialog = "2"
+open = "5"
+base64 = "0.22"
+getrandom = "0.3"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,1201 @@
+<script setup lang="ts">
+import {
+  Bookmark as BookmarkIcon, BookOpen, ChevronLeft, ChevronRight, CornerUpLeft,
+  Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, MessageSquarePlus, MoreHorizontal, Sparkles, Type, X,
+} from '@lucide/vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import {
+  type ChapterGuideState, // 读取绑定当前正文页的缓存和设置。
+  type GuideWatchAnchor, type PartialChapterGuide,
+} from '../chapterGuide'
+import { mediaDisplayTitle, type EpubMediaItem } from '../epubMedia'
+import {
+  ANNOTATION_COLORS, chapterAt, documentMeta, formatCharCount, saveReadingAnnotation,
+  type AnnotationColor, type Book, type Catalog, type Match, type Page, type QuotedRange, type ReadingAnnotation, type TextRange,
+} from '../library'
+import { MAX_PASSAGE_SELECTION } from '../passage'
+import {
+  MAX_QUICK_LOOKUP_SELECTION,
+  type LocalQuoteMatch, type ReferenceLink,
+} from '../quickLookup'
+import type { ReadingPreferences } from '../readingPreferences'
+import ChapterGuideCard from './ChapterGuideCard.vue'
+import ReaderAnnotationPopover from './ReaderAnnotationPopover.vue'
+import ReaderLookupPopover, {
+  type LookupPopoverTarget, type LookupTabMode, type PopoverAnchorBox,
+} from './ReaderLookupPopover.vue'
+
+const props = defineProps<{
+  book: Book | null
+  page: Page | null
+  catalog: Catalog | null
+  selectedMatch: Match | null
+  annotations: ReadingAnnotation[]
+  pageReferences: ReferenceLink[]
+  pageMedia?: EpubMediaItem[]
+  totalMediaCount?: number
+  mediaBlobUrls?: Record<string, string>
+  mediaLoadingIds?: Record<string, boolean>
+  canReturn: boolean
+  loading: boolean
+  error: string
+  progressError: string
+  preferences: ReadingPreferences
+  guideState: ChapterGuideState | null
+  guideLoading: boolean // 当前页是否正在生成导览。
+  guidePartial: PartialChapterGuide | null // 当前页的流式预览。
+  guideError: string // 当前阅读页的设置、读取或生成错误。
+}>()
+
+const emit = defineEmits<{
+  turnPage: [offset: number]
+  returnToReading: []
+  openBookmarks: []
+  openAnnotations: [selection: QuotedRange | null]
+  annotationsChanged: [annotations: ReadingAnnotation[]]
+  openReadingSettings: []
+  readingScroll: []
+  analyzeSelection: [range: TextRange]
+  attachToResearch: [selection: QuotedRange]
+  toggleGuideEnabled: []
+  regenerateGuide: [] // 重试始终针对卡片所在的当前正文页。
+  toggleGuideCollapsed: [collapsed: boolean]
+  locateGuideQuote: [anchor: GuideWatchAnchor]
+  reconfirmGuideEndpoint: []
+  activeChapterChange: [chapterIndex: number | null] // 在目录条目之外时清除当前导读目标。
+  jumpReference: [link: ReferenceLink]
+  saveLookupAnnotation: [payload: { selection: QuotedRange; draftBody: string }]
+  deepResearchLookup: [payload: { selection: QuotedRange; prompt: string }]
+  openWorldEntity: [entityId: string]
+  jumpBookQuote: [match: LocalQuoteMatch]
+  openEngines: []
+  openFastModelConfig: []
+  lookupUsageChanged: []
+  openMediaLightbox: [payload: { mediaId?: string; gallery?: boolean }]
+  requestMediaLoad: [mediaIds: string[]]
+}>()
+
+const readerMainWrap = ref<HTMLElement | null>(null)
+const scrollRegion = ref<HTMLElement | null>(null)
+const prose = ref<HTMLElement | null>(null)
+const selectionRange = shallowRef<QuotedRange | null>(null)
+const selectionAnchor = shallowRef<PopoverAnchorBox | null>(null)
+const popoverTarget = shallowRef<LookupPopoverTarget | null>(null)
+const annotationPopoverTarget = shallowRef<{
+  selection: QuotedRange
+  existing: ReadingAnnotation | null
+  anchor: PopoverAnchorBox
+  initialColor?: AnnotationColor
+} | null>(null)
+const quickHighlightBusy = ref(false)
+const showMoreActions = ref(false)
+const isPointerSelecting = ref(false)
+const subbarDimmed = ref(false)
+let lastScrollTop = 0
+let popoverScrollOrigin = 0
+const showToc = ref(false)
+const scrollVisibleOffset = ref<number | null>(null)
+let controlledScrollTop: number | undefined
+
+const PAGE_SEGMENT_SIZE = 6000
+const currentSegment = computed(() => (props.page ? Math.floor(props.page.start_offset / PAGE_SEGMENT_SIZE) + 1 : 1))
+const totalSegments = computed(() => (props.book && props.book.char_count > 0
+  ? Math.max(1, Math.ceil(props.book.char_count / PAGE_SEGMENT_SIZE))
+  : 1))
+
+const selectionLength = computed(() => {
+  const sel = selectionRange.value
+  return sel ? sel.end_offset - sel.start_offset : 0
+})
+
+const selectionTooLong = computed(() => selectionLength.value > MAX_PASSAGE_SELECTION)
+const canQuickLookupSelection = computed(() => {
+  const len = selectionLength.value
+  return len >= 1 && len <= MAX_QUICK_LOOKUP_SELECTION
+})
+
+const selectionAnchorVisible = computed(() => {
+  const anchor = selectionAnchor.value
+  if (!anchor) return false
+  return anchor.bottom >= 46 && anchor.top <= anchor.containerHeight - 8
+})
+
+const selectionToolbarStyle = computed(() => {
+  const anchor = selectionAnchor.value
+  if (!anchor) return {}
+  const barWidth = canQuickLookupSelection.value ? 336 : 292
+  const centerX = (anchor.left + anchor.right) / 2
+  const left = Math.max(12, Math.min(centerX - barWidth / 2, anchor.containerWidth - barWidth - 12))
+  const preferAbove = anchor.top >= 92
+  if (preferAbove) {
+    return {
+      left: `${Math.round(left)}px`,
+      top: `${Math.round(Math.max(48, Math.min(anchor.containerHeight - 48, anchor.top - 44)))}px`,
+    }
+  }
+  return {
+    left: `${Math.round(left)}px`,
+    top: `${Math.round(Math.max(48, Math.min(anchor.containerHeight - 48, anchor.bottom + 10)))}px`,
+  }
+})
+
+const readingOffset = computed(() => props.selectedMatch?.start_offset ?? scrollVisibleOffset.value ?? props.page?.start_offset ?? 0) // 目录和导读共用当前阅读码点。
+const currentChapter = computed(() => chapterAt(props.catalog, readingOffset.value)) // 用阅读位置高亮对应目录条目。
+const tocChapters = computed(() => props.catalog?.navigation ?? props.catalog?.chapters ?? []) // 显示 EPUB 原书目录的顺序与分组。
+
+watch(() => props.page, () => { // 换书和换页时重算目录高亮位置。
+  scrollVisibleOffset.value = null // 旧页滚动位置不带入新页。
+})
+
+const guideEnabled = computed(() => Boolean(props.guideState?.settings.enabled))
+const guideDefaultCollapsed = computed(() => Boolean(props.guideState?.settings.default_collapsed))
+const guideNeedsReconfirm = computed(() => Boolean(props.guideState?.needs_reconfirm))
+const pageGuide = computed(() => { // 已缓存的导览只在完全相同的页范围显示。
+  const guide = props.guideState?.guide // 一页只读取一张所选模式的卡。
+  if (!guide || guide.document_id !== props.book?.document_id || guide.start_offset !== props.page?.start_offset
+    || guide.end_offset !== props.page?.end_offset) return null // 旧页结果不在翻页后的卡片显示。
+  return guide // 同页缓存可离线查看。
+})
+const showPageGuide = computed(() => Boolean(props.page?.text.trim() && (guideEnabled.value || pageGuide.value))) // 跳过无可读正文的空白页。
+
+type TextPart = {
+  start: number
+  end: number
+  text: string
+  active: boolean
+  annotation: ReadingAnnotation | null
+  refLink: ReferenceLink | null
+  mediaBefore: EpubMediaItem[]
+}
+
+const pageMediaByOffset = computed(() => {
+  const map = new Map<number, EpubMediaItem[]>()
+  const page = props.page
+  const list = props.pageMedia ?? []
+  if (!page || !list.length) return map
+  for (const item of list) {
+    const off = Math.max(page.start_offset, Math.min(page.end_offset, item.anchor_offset))
+    const bucket = map.get(off)
+    if (bucket) bucket.push(item)
+    else map.set(off, [item])
+  }
+  return map
+})
+
+const trailingPageMedia = computed<EpubMediaItem[]>(() => {
+  const page = props.page
+  if (!page) return []
+  return pageMediaByOffset.value.get(page.end_offset) ?? []
+})
+
+watch(() => props.pageMedia, list => {
+  if (!list?.length) return
+  const urls = props.mediaBlobUrls ?? {}
+  const loading = props.mediaLoadingIds ?? {}
+  const missing = list
+    .filter(item => !urls[item.media_id] && !loading[item.media_id])
+    .map(item => item.media_id)
+  if (missing.length) emit('requestMediaLoad', missing)
+}, { immediate: true })
+
+const textParts = computed<TextPart[]>(() => {
+  const page = props.page
+  if (!page) return []
+  const match = props.selectedMatch
+  const active = match && match.start_offset >= page.start_offset && match.end_offset <= page.end_offset
+    ? { start: match.start_offset, end: match.end_offset } : null
+  const visibleAnnotations = props.annotations.flatMap(note => {
+    const start = Math.max(note.start_offset, page.start_offset)
+    const end = Math.min(note.end_offset, page.end_offset)
+    return note.quote !== null && start < end ? [{ start, end, note }] : []
+  })
+  const visibleRefs = props.pageReferences.flatMap(link => {
+    const start = Math.max(link.source_start, page.start_offset)
+    const end = Math.min(link.source_end, page.end_offset)
+    return start < end ? [{ start, end, link }] : []
+  })
+  const inlineMediaOffsets = Array.from(pageMediaByOffset.value.keys()).filter(
+    off => off >= page.start_offset && off < page.end_offset,
+  )
+  if (!visibleAnnotations.length && !active && !visibleRefs.length && !inlineMediaOffsets.length) {
+    return [{
+      start: page.start_offset,
+      end: page.end_offset,
+      text: page.text,
+      active: false,
+      annotation: null,
+      refLink: null,
+      mediaBefore: [],
+    }]
+  }
+
+  // 统一边界点正交切分：确保任意重叠的批注/命中高亮/文内引用/插图锚点零字符增删（INV-02）
+  const cutSet = new Set<number>([page.start_offset, page.end_offset])
+  if (active) {
+    cutSet.add(active.start)
+    cutSet.add(active.end)
+  }
+  for (const r of visibleAnnotations) {
+    cutSet.add(r.start)
+    cutSet.add(r.end)
+  }
+  for (const r of visibleRefs) {
+    cutSet.add(r.start)
+    cutSet.add(r.end)
+  }
+  for (const off of inlineMediaOffsets) {
+    cutSet.add(off)
+  }
+  const cuts = Array.from(cutSet).sort((a, b) => a - b)
+
+  const pageStart = page.start_offset
+  const points = Array.from(page.text)
+  const parts: TextPart[] = []
+  for (let i = 0; i + 1 < cuts.length; i += 1) {
+    const s = cuts[i]!
+    const e = cuts[i + 1]!
+    if (e <= s) continue
+    const isAct = Boolean(active && s >= active.start && e <= active.end)
+    const matchingAnns = visibleAnnotations.filter(a => s >= a.start && e <= a.end)
+    let chosenAnn: ReadingAnnotation | null = null
+    if (matchingAnns.length === 1) {
+      chosenAnn = matchingAnns[0]!.note
+    } else if (matchingAnns.length > 1) {
+      matchingAnns.sort((a, b) => {
+        const spanDiff = (a.note.end_offset - a.note.start_offset) - (b.note.end_offset - b.note.start_offset)
+        if (spanDiff !== 0) return spanDiff
+        return b.note.updated_at.localeCompare(a.note.updated_at)
+      })
+      chosenAnn = matchingAnns[0]!.note
+    }
+    const refHit = visibleRefs.find(r => s >= r.start && e <= r.end)?.link ?? null
+    parts.push({
+      start: s,
+      end: e,
+      text: points.slice(s - pageStart, e - pageStart).join(''),
+      active: isAct,
+      annotation: chosenAnn,
+      refLink: refHit,
+      mediaBefore: pageMediaByOffset.value.get(s) ?? [],
+    })
+  }
+  return parts
+})
+
+function isInsideNonCorpus(node: Node | null): boolean {
+  let cur: Node | null = node
+  while (cur) {
+    if (cur.nodeType === Node.ELEMENT_NODE && (cur as HTMLElement).hasAttribute('data-non-corpus')) {
+      return true
+    }
+    cur = cur.parentNode
+  }
+  return false
+}
+
+// 严格跳过 [data-non-corpus]（内嵌导读卡），保证所有原文文本节点拼接 100% 恒等于 page.text（INV-02）
+function collectCorpusTextNodes(root: HTMLElement): { node: Text; start: number; end: number }[] {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        return (node as HTMLElement).hasAttribute('data-non-corpus')
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_SKIP
+      }
+      return NodeFilter.FILTER_ACCEPT
+    },
+  })
+  const nodes: { node: Text; start: number; end: number }[] = []
+  let end = 0
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const textNode = node as Text
+    const length = textNode.data.length
+    if (!length) continue
+    nodes.push({ node: textNode, start: end, end: end + length })
+    end += length
+  }
+  return nodes
+}
+
+function getSelectionRange(): QuotedRange | null {
+  const page = props.page
+  const element = prose.value
+  const selection = window.getSelection()
+  if (!page || !element || !selection || selection.isCollapsed || selection.rangeCount !== 1) return null
+  const range = selection.getRangeAt(0)
+  if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return null
+  if (isInsideNonCorpus(range.startContainer) || isInsideNonCorpus(range.endContainer)) return null
+
+  const corpusNodes = collectCorpusTextNodes(element)
+  if (!corpusNodes.length) return null
+
+  let started = false
+  let beforeCodePoints = 0
+  let selectedText = ''
+  const nodeRange = document.createRange()
+
+  for (const { node } of corpusNodes) {
+    nodeRange.selectNodeContents(node)
+    // 选区起点在文本节点终点或之后，跳过该节点并累计原文码点。
+    if (range.compareBoundaryPoints(Range.END_TO_START, nodeRange) >= 0) { // 比较选区起点与节点终点。
+      if (!started) beforeCodePoints += Array.from(node.data).length
+      continue
+    }
+    // 选区终点在文本节点起点或之前，后续节点也不在选区内。
+    if (range.compareBoundaryPoints(Range.START_TO_END, nodeRange) <= 0) { // 比较选区终点与节点起点。
+      break
+    }
+    const localStart = node === range.startContainer ? range.startOffset : 0
+    const localEnd = node === range.endContainer ? range.endOffset : node.data.length
+    if (!started) {
+      beforeCodePoints += Array.from(node.data.slice(0, localStart)).length
+      started = true
+    }
+    if (localEnd > localStart) {
+      selectedText += node.data.slice(localStart, localEnd)
+    }
+  }
+
+  if (!selectedText.trim()) return null
+  const endCodePoints = beforeCodePoints + Array.from(selectedText).length
+  if (Array.from(page.text).slice(beforeCodePoints, endCodePoints).join('') !== selectedText) return null
+  return {
+    start_offset: page.start_offset + beforeCodePoints,
+    end_offset: page.start_offset + endCodePoints,
+    quote: selectedText,
+  }
+}
+
+function rectToAnchorBox(rect: DOMRect): PopoverAnchorBox | null {
+  const wrap = readerMainWrap.value
+  if (!wrap) return null
+  const container = wrap.getBoundingClientRect()
+  return {
+    top: rect.top - container.top,
+    bottom: rect.bottom - container.top,
+    left: rect.left - container.left,
+    right: rect.right - container.left,
+    containerWidth: container.width,
+    containerHeight: container.height,
+  }
+}
+
+function readSelectionAnchor(): PopoverAnchorBox | null {
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || sel.rangeCount !== 1) return null
+  const rect = sel.getRangeAt(0).getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) return null
+  return rectToAnchorBox(rect)
+}
+
+function readSelection() {
+  if (props.loading) {
+    selectionRange.value = null
+    selectionAnchor.value = null
+    showMoreActions.value = false
+    return
+  }
+  const next = getSelectionRange()
+  if (
+    !next
+    || next.start_offset !== selectionRange.value?.start_offset
+    || next.end_offset !== selectionRange.value?.end_offset
+  ) {
+    showMoreActions.value = false
+  }
+  selectionRange.value = next
+  selectionAnchor.value = next ? readSelectionAnchor() : null
+}
+
+function handleProsePointerDown(event: PointerEvent) {
+  if (event.button !== 0) return
+  isPointerSelecting.value = true
+  showMoreActions.value = false
+}
+
+function handleGlobalPointerUp() {
+  if (!isPointerSelecting.value) return
+  isPointerSelecting.value = false
+  // 等浏览器完成选区更新后再稳定计算坐标，杜绝边拖边弹打断阅读聚焦
+  window.requestAnimationFrame(() => readSelection())
+}
+
+// 双击正文汉字时按中文词界智能选中完整词语（不改动 DOM 字符，严守 INV-02）
+function handleProseDblClick() {
+  const sel = window.getSelection()
+  if (!sel || sel.rangeCount !== 1) return
+  const range = sel.getRangeAt(0)
+  if (range.startContainer !== range.endContainer || range.startContainer.nodeType !== Node.TEXT_NODE) return
+  if (isInsideNonCorpus(range.startContainer)) return
+  const textNode = range.startContainer as Text
+  const text = textNode.data
+  const clickIdx = range.startOffset
+  const curSelected = range.toString()
+  // 仅当浏览器默认选中单个汉字或整句过长片段（> 8 字）时，用 Intl.Segmenter 规整为完整中文词
+  const curLen = Array.from(curSelected).length
+  if (curLen >= 2 && curLen <= 6) return
+  const SegmenterCtor = (Intl as unknown as { Segmenter?: new (loc: string, opt: { granularity: string }) => { segment: (s: string) => Iterable<{ segment: string; index: number; isWordLike?: boolean }> } }).Segmenter
+  if (!SegmenterCtor) return
+  try {
+    const seg = new SegmenterCtor('zh-CN', { granularity: 'word' })
+    for (const part of seg.segment(text)) {
+      const start = part.index
+      const end = start + part.segment.length
+      if (clickIdx >= start && clickIdx < end && part.isWordLike) {
+        const nextRange = document.createRange()
+        nextRange.setStart(textNode, start)
+        nextRange.setEnd(textNode, end)
+        sel.removeAllRanges()
+        sel.addRange(nextRange)
+        readSelection()
+        break
+      }
+    }
+  } catch {
+    // 忽略不支持分词器的运行环境
+  }
+}
+
+function openSelectionPopover(initialTab: LookupTabMode) {
+  if (props.loading) return
+  const selection = getSelectionRange() ?? selectionRange.value
+  if (!selection) return
+  const len = selection.end_offset - selection.start_offset
+  if (len < 1 || len > MAX_QUICK_LOOKUP_SELECTION) return
+  const anchor = readSelectionAnchor() ?? selectionAnchor.value
+  if (!anchor) return
+
+  let contextBefore = ''
+  let contextAfter = ''
+  const page = props.page
+  if (page && selection.start_offset >= page.start_offset && selection.end_offset <= page.end_offset) {
+    const points = Array.from(page.text)
+    const relStart = selection.start_offset - page.start_offset
+    const relEnd = selection.end_offset - page.start_offset
+    contextBefore = points.slice(Math.max(0, relStart - 8), relStart).join('')
+    contextAfter = points.slice(relEnd, Math.min(points.length, relEnd + 8)).join('')
+  }
+
+  showMoreActions.value = false
+  const scopeChapter = chapterAt(props.catalog, selection.start_offset) // 伴读语境仍用选中文字所在目录项限制历史线索。
+  const chapterIndex = scopeChapter && props.catalog ? props.catalog.chapters.indexOf(scopeChapter) + 1 : 1 // 与导览开关和分页无关。
+  popoverScrollOrigin = scrollRegion.value?.scrollTop ?? 0
+  popoverTarget.value = {
+    kind: 'selection',
+    selection,
+    chapterIndex,
+    initialTab,
+    contextBefore,
+    contextAfter,
+    anchor,
+  }
+}
+
+function openReferencePopover(link: ReferenceLink, event: Event) {
+  if (props.loading) return
+  // 若用户正在划选包含角标在内的一整句话，不误触发注释气泡
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const anchor = rectToAnchorBox(el.getBoundingClientRect())
+  if (!anchor) return
+  showMoreActions.value = false
+  popoverScrollOrigin = scrollRegion.value?.scrollTop ?? 0
+  popoverTarget.value = {
+    kind: 'reference',
+    link,
+    anchor,
+  }
+}
+
+function clearSelectionAndPopover() {
+  window.getSelection()?.removeAllRanges()
+  selectionRange.value = null
+  selectionAnchor.value = null
+  popoverTarget.value = null
+  annotationPopoverTarget.value = null
+  showMoreActions.value = false
+}
+
+function openAnnotationPopoverFromMark(note: ReadingAnnotation, event: Event) {
+  if (props.loading || note.quote === null) return
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const anchor = rectToAnchorBox(el.getBoundingClientRect())
+  if (!anchor) return
+  showMoreActions.value = false
+  popoverTarget.value = null
+  popoverScrollOrigin = scrollRegion.value?.scrollTop ?? 0
+  annotationPopoverTarget.value = {
+    selection: { start_offset: note.start_offset, end_offset: note.end_offset, quote: note.quote },
+    existing: note,
+    anchor,
+  }
+}
+
+async function quickHighlightSelection(color: AnnotationColor) {
+  if (props.loading || quickHighlightBusy.value || !props.book) return
+  const selection = getSelectionRange() ?? selectionRange.value
+  if (!selection) return
+  const existing = props.annotations.find(
+    a => a.start_offset === selection.start_offset && a.end_offset === selection.end_offset,
+  )
+  quickHighlightBusy.value = true
+  try {
+    const updated = await saveReadingAnnotation(
+      props.book.document_id,
+      selection,
+      existing?.body ?? '',
+      color,
+    )
+    emit('annotationsChanged', updated)
+    clearSelectionAndPopover()
+  } finally {
+    quickHighlightBusy.value = false
+  }
+}
+
+function handleLookupSaveAnnotation(payload: { selection: QuotedRange; draftBody: string }) {
+  clearSelectionAndPopover()
+  emit('saveLookupAnnotation', payload)
+}
+
+function handleLookupDeepResearch(payload: { selection: QuotedRange; prompt: string }) {
+  clearSelectionAndPopover()
+  emit('deepResearchLookup', payload)
+}
+
+function handleReaderKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    if (annotationPopoverTarget.value) {
+      e.preventDefault()
+      annotationPopoverTarget.value = null
+      return
+    }
+    if (popoverTarget.value) {
+      e.preventDefault()
+      popoverTarget.value = null
+      return
+    }
+    if (showMoreActions.value) {
+      e.preventDefault()
+      showMoreActions.value = false
+      return
+    }
+    if (selectionRange.value) {
+      clearSelectionAndPopover()
+      return
+    }
+  }
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'd') {
+    if (document.querySelector('[role="dialog"]')) return
+    if (canQuickLookupSelection.value) {
+      e.preventDefault()
+      openSelectionPopover(e.shiftKey ? 'wiki' : 'dict')
+    }
+    return
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+  const target = e.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+    return
+  }
+  if (document.querySelector('[role="dialog"]')) return
+  if (popoverTarget.value || annotationPopoverTarget.value || props.loading || !props.page) return
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+  if (e.key === 'ArrowLeft' && props.page.previous_offset !== null) {
+    e.preventDefault()
+    emit('turnPage', props.page.previous_offset)
+  } else if (e.key === 'ArrowRight' && props.page.next_offset !== null) {
+    e.preventDefault()
+    emit('turnPage', props.page.next_offset)
+  }
+}
+
+function analyzeSelection() {
+  if (props.loading) return
+  const selection = getSelectionRange() ?? selectionRange.value
+  if (selection && selection.end_offset - selection.start_offset <= MAX_PASSAGE_SELECTION) {
+    showMoreActions.value = false
+    popoverTarget.value = null
+    annotationPopoverTarget.value = null
+    emit('analyzeSelection', { start_offset: selection.start_offset, end_offset: selection.end_offset })
+  }
+}
+
+function annotateSelection() {
+  if (props.loading) return
+  const selection = getSelectionRange() ?? selectionRange.value
+  const anchor = readSelectionAnchor() ?? selectionAnchor.value
+  if (selection && anchor) {
+    const existing = props.annotations.find(
+      a => a.start_offset === selection.start_offset && a.end_offset === selection.end_offset,
+    ) ?? null
+    showMoreActions.value = false
+    popoverTarget.value = null
+    popoverScrollOrigin = scrollRegion.value?.scrollTop ?? 0
+    annotationPopoverTarget.value = {
+      selection,
+      existing,
+      anchor,
+    }
+    return
+  }
+  if (selection) {
+    clearSelectionAndPopover()
+    emit('openAnnotations', selection)
+  }
+}
+
+function attachSelectionToResearch() {
+  if (props.loading) return
+  const selection = getSelectionRange() ?? selectionRange.value
+  if (selection) {
+    clearSelectionAndPopover()
+    emit('attachToResearch', selection)
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('selectionchange', readSelection)
+  window.addEventListener('pointerup', handleGlobalPointerUp)
+  window.addEventListener('pointercancel', handleGlobalPointerUp)
+  window.addEventListener('keydown', handleReaderKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('selectionchange', readSelection)
+  window.removeEventListener('pointerup', handleGlobalPointerUp)
+  window.removeEventListener('pointercancel', handleGlobalPointerUp)
+  window.removeEventListener('keydown', handleReaderKeydown)
+})
+watch([() => props.page, () => props.loading, () => props.book?.document_id], () => {
+  selectionRange.value = null
+  selectionAnchor.value = null
+  popoverTarget.value = null
+  annotationPopoverTarget.value = null
+  showMoreActions.value = false
+  isPointerSelecting.value = false
+  subbarDimmed.value = false
+  lastScrollTop = 0
+})
+
+function setScroll(top: number) {
+  if (!scrollRegion.value) return
+  scrollRegion.value.scrollTop = top
+  controlledScrollTop = scrollRegion.value.scrollTop
+}
+
+function reportScroll() {
+  if (scrollRegion.value?.scrollTop === controlledScrollTop) return
+  controlledScrollTop = undefined
+  showMoreActions.value = false
+  const curTop = scrollRegion.value?.scrollTop ?? 0
+  if (curTop <= 48) {
+    subbarDimmed.value = false
+  } else if (curTop > lastScrollTop + 14 && curTop > 120) {
+    subbarDimmed.value = true
+  } else if (curTop < lastScrollTop - 10) {
+    subbarDimmed.value = false
+  }
+  lastScrollTop = curTop
+  if (popoverTarget.value && Math.abs(curTop - popoverScrollOrigin) > 48) {
+    popoverTarget.value = null
+  }
+  if (annotationPopoverTarget.value && Math.abs(curTop - popoverScrollOrigin) > 64) {
+    const activeEl = document.activeElement
+    if (!activeEl || !activeEl.closest('.ann-inline-popover')) {
+      annotationPopoverTarget.value = null
+    }
+  }
+  if (selectionRange.value) {
+    selectionAnchor.value = readSelectionAnchor()
+  }
+  const off = visibleOffset()
+  if (off !== undefined) scrollVisibleOffset.value = off
+  emit('readingScroll')
+}
+
+function measureCharacters() {
+  if (!prose.value || !props.page) return
+  const nodes = collectCorpusTextNodes(prose.value)
+  const boundaries = [0]
+  for (const character of props.page.text) boundaries.push(boundaries[boundaries.length - 1]! + character.length)
+  const range = document.createRange()
+  return (index: number) => {
+    const start = boundaries[index]
+    const end = boundaries[index + 1]
+    if (start === undefined || end === undefined) return
+    const text = nodes.find(node => node.start <= start && end <= node.end)
+    if (!text) return
+    range.setStart(text.node, start - text.start)
+    range.setEnd(text.node, end - text.start)
+    const rects = Array.from(range.getClientRects())
+    return rects.find(rect => rect.width > 0) ?? rects.at(-1)
+  }
+}
+
+function visibleOffset() {
+  const current = props.page
+  const region = scrollRegion.value
+  if (!current || !region || !prose.value) return
+  const viewportTop = region.getBoundingClientRect().top
+  if (prose.value.getBoundingClientRect().top >= viewportTop) return current.start_offset
+  const measure = measureCharacters()
+  let first = 0
+  let last = current.end_offset - current.start_offset - 1
+  while (first < last) {
+    const middle = Math.floor((first + last) / 2)
+    const bounds = measure?.(middle)
+    if (!bounds) return
+    if (bounds.bottom <= viewportTop) first = middle + 1
+    else last = middle
+  }
+  return current.start_offset + first
+}
+
+function scrollToOffset(offset: number) {
+  const region = scrollRegion.value
+  if (!region || !props.page || offset <= props.page.start_offset) return false
+  scrollVisibleOffset.value = offset // 概览打开期间阅读页可能隐藏，仍要记录已加载的续读码点。
+  const bounds = measureCharacters()?.(offset - props.page.start_offset)
+  if (!bounds) return false
+  setScroll(region.scrollTop + bounds.top - region.getBoundingClientRect().top)
+  return true
+}
+
+const progressPercent = computed(() => {
+  if (!props.book || !props.page || !props.book.char_count) return 0
+  return Math.min(100, Math.round((props.page.end_offset / props.book.char_count) * 100))
+})
+
+defineExpose({
+  getScroll: () => scrollRegion.value?.scrollTop ?? 0,
+  setScroll,
+  visibleOffset,
+  scrollToOffset,
+  getSelectionRange,
+  hasSelection: () => Boolean(selectionRange.value),
+  runSelectionAction(action: 'dict' | 'annotate' | 'research') {
+    if (action === 'dict') openSelectionPopover('dict')
+    else if (action === 'annotate') annotateSelection()
+    else if (action === 'research') attachSelectionToResearch()
+  },
+  focusMatch() {
+    const mark = prose.value?.querySelector<HTMLElement>('.active-passage')
+    mark?.focus({ preventScroll: true })
+    mark?.scrollIntoView({ block: 'center', inline: 'nearest' })
+  },
+  restoreReading(top: number, offset?: number) {
+    scrollRegion.value?.focus({ preventScroll: true })
+    if (offset === undefined || !scrollToOffset(offset)) setScroll(top)
+  },
+})
+</script>
+
+<template>
+  <div class="reader-layout">
+    <aside v-if="showToc && catalog?.chapters.length" class="toc-drawer" aria-label="章节目录">
+      <div class="toc-header">
+        <!-- 目录计数包括原书的分组标签。 -->
+        <span>目录（{{ tocChapters.length }}{{ catalog.truncated ? '+' : '' }}）</span>
+        <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="收起目录" @click="showToc = false">
+          <X aria-hidden="true" />
+        </button>
+      </div>
+      <div class="toc-list">
+        <button
+          v-if="catalog.chapters[0]?.start_offset !== 0"
+          type="button"
+          class="toc-item"
+          :class="{ active: !currentChapter }"
+          :disabled="loading"
+          @click="emit('turnPage', 0)"
+        >
+          书籍开头
+        </button>
+        <!-- 同一个原文位置可以出现在父目录和子文章中。 -->
+        <button
+          v-for="(chapter, index) in tocChapters"
+          :key="`${chapter.start_offset}:${index}`"
+          type="button"
+          class="toc-item"
+          :class="{ active: currentChapter?.start_offset === chapter.start_offset && currentChapter?.title === chapter.title && currentChapter?.level === chapter.level }"
+          :style="{ paddingLeft: `${10 + Math.min(chapter.level - 1, 5) * 12}px` }"
+          :disabled="loading"
+          @click="emit('turnPage', chapter.start_offset)"
+        >
+          {{ chapter.title }}
+        </button>
+      </div>
+    </aside>
+
+    <div ref="readerMainWrap" class="reader-main-wrap">
+      <div v-if="book" data-tour="reader-subbar" class="reader-subbar" :class="{ 'is-dimmed': subbarDimmed }">
+        <div class="reader-subbar-left">
+          <button
+            v-if="catalog?.chapters.length"
+            class="btn btn-sm btn-ghost"
+            :aria-pressed="showToc"
+            type="button"
+            @click="showToc = !showToc"
+          >
+            <ListTree aria-hidden="true" />目录
+          </button>
+          <span class="reader-chapter-label">
+            {{ currentChapter?.title || (page?.start_offset === 0 ? '书籍开头' : '正文') }}
+          </span>
+          <button
+            class="btn btn-sm guide-toggle-btn"
+            :class="guideEnabled ? 'btn-soft is-active' : 'btn-ghost'"
+            :aria-pressed="guideEnabled"
+            type="button"
+            :title="guideEnabled ? '已为本书开启 AI 本页导览，点击可关闭' : '为本书开启 AI 本页导览'"
+            @click="emit('toggleGuideEnabled')"
+          >
+            <Sparkles aria-hidden="true" />{{ guideEnabled ? 'AI 导览 · 开' : 'AI 导览' }}
+          </button>
+          <span v-if="page" class="muted tabular" style="font-size: 11.5px;">
+            {{ progressPercent }}%
+          </span>
+          <button class="btn btn-sm btn-ghost" type="button" :disabled="!page || loading" @click="emit('openBookmarks')">
+            <BookmarkIcon aria-hidden="true" />书签
+          </button>
+          <button
+            v-if="(totalMediaCount ?? 0) > 0"
+            class="btn btn-sm btn-ghost"
+            type="button"
+            title="浏览全书原书插图与地图图录（支持跨章对照与高倍缩放）"
+            @click="emit('openMediaLightbox', { gallery: true })"
+          >
+            <ImageIcon aria-hidden="true" />图录 ({{ totalMediaCount }})
+          </button>
+          <button
+            class="btn btn-sm btn-ghost"
+            type="button"
+            :disabled="!page || loading"
+            @pointerdown.prevent
+            @click="emit('openAnnotations', getSelectionRange())"
+          >
+            <Highlighter aria-hidden="true" />批注
+          </button>
+          <button class="btn btn-sm btn-ghost" type="button" @click="emit('openReadingSettings')">
+            <Type aria-hidden="true" />排版
+          </button>
+        </div>
+      </div>
+
+      <div v-if="canReturn" class="return-banner" role="status">
+        <span>当前正在查看跳转定位，已保留您先前的续读位置。</span>
+        <button class="btn btn-sm btn-primary" type="button" :disabled="loading" @click="emit('returnToReading')">
+          <CornerUpLeft aria-hidden="true" />返回原阅读位置
+        </button>
+      </div>
+
+      <main
+        ref="scrollRegion"
+        class="reader-pane"
+        tabindex="-1"
+        aria-labelledby="reader-heading"
+        :data-reader-font="preferences.font_size"
+        :data-reader-spacing="preferences.line_spacing"
+        :data-reader-width="preferences.page_width || 'standard'"
+        @scroll.passive="reportScroll"
+      >
+        <div v-if="!book" class="welcome-stage">
+          <div class="welcome-card">
+            <span class="welcome-mark"><BookOpen aria-hidden="true" /></span>
+            <h1 id="reader-heading" class="welcome-title">打开一部作品开始精读</h1>
+            <p class="welcome-desc">导入 TXT、无 DRM EPUB 或 Markdown，即可阅读原文、精确搜索并开展有出处的文学研究。</p>
+          </div>
+        </div>
+
+        <article v-else class="reader-article" :class="{ 'is-continuation': page && page.start_offset > 0 }">
+          <header v-if="!page || page.start_offset === 0" class="reader-article-head">
+            <h1 id="reader-heading">{{ book.title }}</h1>
+            <div class="reader-article-meta">
+              <span>{{ documentMeta(book) }}</span>
+              <span>·</span>
+              <span class="tabular">{{ formatCharCount(book.char_count) }}</span>
+            </div>
+          </header>
+          <h1 v-else id="reader-heading" class="sr-only">{{ book.title }}</h1>
+
+          <p v-if="loading && !page" class="muted" role="status">正在读取正文…</p>
+          <div v-if="progressError" class="callout callout-warn" style="margin-bottom: 14px;" role="status">
+            {{ progressError }}
+          </div>
+          <div v-if="error" class="callout callout-danger" style="margin-bottom: 14px;" role="alert">
+            <div class="callout-body">{{ error }}</div>
+            <button v-if="!page" class="btn btn-sm btn-secondary" type="button" @click="emit('turnPage', 0)">重试</button>
+          </div>
+
+          <!-- 导览设置读取失败时仍在正文上方给出反馈。 -->
+          <p v-if="guideError && !showPageGuide" class="callout callout-danger" role="alert">{{ guideError }}</p>
+
+          <template v-if="page">
+            <!-- 恒高单行微导览条放在原文容器之前，绝不推挤下方正文，选区和码点只计原文。 -->
+            <ChapterGuideCard
+              v-if="showPageGuide"
+              :key="page.start_offset + ':' + page.end_offset"
+              :guide="pageGuide"
+              :streaming-guide="guidePartial"
+              :local-cast="guideState?.local_cast ?? []"
+              :genre-label="guideState?.genre_label"
+              :genre-lens-label="guideState?.genre_lens_label"
+              :route-role="guideState?.engine.route_role ?? 'primary'"
+              :default-collapsed="guideDefaultCollapsed"
+              :loading="guideLoading"
+              :enabled="guideEnabled"
+              :needs-reconfirm="guideNeedsReconfirm"
+              :error="guideError"
+              @regenerate="emit('regenerateGuide')"
+              @toggle-default-collapsed="emit('toggleGuideCollapsed', $event)"
+              @locate-quote="emit('locateGuideQuote', $event)"
+              @reconfirm-endpoint="emit('reconfirmGuideEndpoint')"
+              @configure-fast-model="emit('openFastModelConfig')"
+            />
+            <div
+              ref="prose"
+              class="reading-prose-container"
+              @pointerdown="handleProsePointerDown"
+              @dblclick="handleProseDblClick"
+            >
+              <p class="reading-text"><template v-for="part in textParts" :key="part.start"><span v-for="media in part.mediaBefore" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span><span v-if="part.refLink" class="corpus-ref-link" :class="[part.refLink.ref_kind === 'footnote' ? 'is-footnote' : 'is-chapter-ref', { 'active-passage': part.active, 'annotation-highlight': Boolean(part.annotation) && !part.active, 'has-note': Boolean(part.annotation?.body) }]" :data-ann-color="part.annotation?.color || undefined" role="button" tabindex="0" :data-ref-id="part.refLink.ref_id" :title="part.refLink.target_label" @click="openReferencePopover(part.refLink, $event)" @keydown.enter.prevent="openReferencePopover(part.refLink, $event)" @keydown.space.prevent="openReferencePopover(part.refLink, $event)">{{ part.text }}</span><mark v-else-if="part.active" class="active-passage" :class="{ 'annotation-highlight': Boolean(part.annotation), 'has-note': Boolean(part.annotation?.body) }" :data-ann-color="part.annotation?.color || undefined" tabindex="-1" @click="part.annotation && openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><mark v-else-if="part.annotation" class="annotation-highlight is-interactive" :class="{ 'has-note': Boolean(part.annotation.body) }" :data-ann-color="part.annotation.color || 'jade'" :title="part.annotation.body ? `个人批注：${part.annotation.body.slice(0, 60)}` : '点击查看或编辑高亮与批注'" @click="openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><span v-else>{{ part.text }}</span></template><span v-for="media in trailingPageMedia" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span></p>
+            </div>
+
+            <nav class="reader-pager" aria-label="分段翻页">
+              <button
+                class="btn btn-secondary"
+                type="button"
+                title="上一段（键盘 ←）"
+                :disabled="loading || page.previous_offset === null"
+                @click="page.previous_offset !== null && emit('turnPage', page.previous_offset)"
+              >
+                <ChevronLeft aria-hidden="true" />上一段
+              </button>
+              <span
+                class="muted tabular"
+                style="font-size: 12px;"
+                :title="`原文 Unicode 码点 [${page.start_offset}, ${page.end_offset}) / ${book.char_count}`"
+              >
+                第 {{ currentSegment }} / {{ totalSegments }} 段 · {{ progressPercent }}%
+              </span>
+              <button
+                class="btn btn-secondary"
+                type="button"
+                title="下一段（键盘 →）"
+                :disabled="loading || page.next_offset === null"
+                @click="page.next_offset !== null && emit('turnPage', page.next_offset)"
+              >
+                下一段<ChevronRight aria-hidden="true" />
+              </button>
+            </nav>
+          </template>
+        </article>
+      </main>
+
+      <!-- 唯一统一选区浮动操作栏（松手后浮现；短选区高频外露查词/百科/AI语境/批注，长选区优先无遮罩带入右侧研究） -->
+      <div
+        v-if="selectionRange && selectionAnchorVisible && !popoverTarget && !annotationPopoverTarget && !isPointerSelecting"
+        class="selection-toolbar"
+        :style="selectionToolbarStyle"
+        role="toolbar"
+        aria-label="所选正文操作"
+        data-non-corpus="true"
+      >
+        <template v-if="canQuickLookupSelection">
+          <button
+            type="button"
+            class="sel-tool-btn is-primary"
+            title="查询本机离线中文词典（整词优先，Cmd/Ctrl + D）"
+            @pointerdown.prevent
+            @click="openSelectionPopover('dict')"
+          >
+            <BookOpen aria-hidden="true" />查词
+          </button>
+          <span class="sel-tool-sep" aria-hidden="true" />
+          <button
+            type="button"
+            class="sel-tool-btn"
+            title="查免 Key 权威百科摘要、本书设定与原典（零 Token，Cmd/Ctrl + Shift + D）"
+            @pointerdown.prevent
+            @click="openSelectionPopover('wiki')"
+          >
+            <Globe aria-hidden="true" />百科
+          </button>
+          <span class="sel-tool-sep" aria-hidden="true" />
+          <button
+            type="button"
+            class="sel-tool-btn"
+            title="结合当前段落前后语境进行 AI 凝练点拨"
+            @pointerdown.prevent
+            @click="openSelectionPopover('ai')"
+          >
+            <Sparkles aria-hidden="true" />AI 语境
+          </button>
+          <span class="sel-tool-sep" aria-hidden="true" />
+          <div class="sel-color-dots" role="group" aria-label="一键语义高亮">
+            <button
+              v-for="opt in ANNOTATION_COLORS"
+              :key="opt.value"
+              type="button"
+              class="sel-color-dot-btn"
+              :data-ann-color="opt.value"
+              :title="`一键高亮 · ${opt.label}`"
+              :aria-label="`一键高亮 · ${opt.label}`"
+              :disabled="quickHighlightBusy"
+              @pointerdown.prevent
+              @click="quickHighlightSelection(opt.value)"
+            />
+          </div>
+          <button
+            type="button"
+            class="sel-tool-btn"
+            title="就地打开气泡添加高亮或个人批注"
+            @pointerdown.prevent
+            @click="annotateSelection"
+          >
+            <Highlighter aria-hidden="true" />批注
+          </button>
+          <span class="sel-tool-sep" aria-hidden="true" />
+          <div class="sel-tool-more-wrap">
+            <button
+              type="button"
+              class="sel-tool-btn is-icon"
+              :class="{ active: showMoreActions }"
+              :aria-expanded="showMoreActions"
+              title="更多操作（片段解读、带入研究）"
+              aria-label="更多操作"
+              @pointerdown.prevent
+              @click="showMoreActions = !showMoreActions"
+            >
+              <MoreHorizontal aria-hidden="true" />
+            </button>
+            <div v-if="showMoreActions" class="sel-more-menu" role="menu">
+              <div class="sel-more-meta tabular">已选 {{ selectionLength }} 字</div>
+              <button
+                type="button"
+                class="sel-more-item"
+                role="menuitem"
+                :disabled="selectionTooLong"
+                @pointerdown.prevent
+                @click="analyzeSelection"
+              >
+                <Sparkles aria-hidden="true" />片段解读
+              </button>
+              <button
+                type="button"
+                class="sel-more-item"
+                role="menuitem"
+                @pointerdown.prevent
+                @click="attachSelectionToResearch"
+              >
+                <MessageSquarePlus aria-hidden="true" />带入研究
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <template v-else>
+          <button
+            type="button"
+            class="sel-tool-btn is-primary"
+            title="无遮罩送入右侧 AI 研究侧栏附带提问，不离开当前正文"
+            @pointerdown.prevent
+            @click="attachSelectionToResearch"
+          >
+            <MessageSquarePlus aria-hidden="true" />带入研究
+          </button>
+          <span class="sel-tool-sep" aria-hidden="true" />
+          <div class="sel-color-dots" role="group" aria-label="一键语义高亮">
+            <button
+              v-for="opt in ANNOTATION_COLORS"
+              :key="opt.value"
+              type="button"
+              class="sel-color-dot-btn"
+              :data-ann-color="opt.value"
+              :title="`一键高亮 · ${opt.label}`"
+              :aria-label="`一键高亮 · ${opt.label}`"
+              :disabled="quickHighlightBusy"
+              @pointerdown.prevent
+              @click="quickHighlightSelection(opt.value)"
+            />
+          </div>
+          <button
+            type="button"
+            class="sel-tool-btn"
+            title="就地打开气泡添加高亮或个人批注"
+            @pointerdown.prevent
+            @click="annotateSelection"
+          >
+            <Highlighter aria-hidden="true" />批注
+          </button>
+          <span class="sel-tool-sep" aria-hidden="true" />
+          <div class="sel-tool-more-wrap">
+            <button
+              type="button"
+              class="sel-tool-btn is-icon"
+              :class="{ active: showMoreActions }"
+              :aria-expanded="showMoreActions"
+              title="更多操作（独立片段解读卡）"
+              aria-label="更多操作"
+              @pointerdown.prevent
+              @click="showMoreActions = !showMoreActions"
+            >
+              <MoreHorizontal aria-hidden="true" />
+            </button>
+            <div v-if="showMoreActions" class="sel-more-menu" role="menu">
+              <div class="sel-more-meta tabular">已选 {{ selectionLength }} 字</div>
+              <button
+                type="button"
+                class="sel-more-item"
+                role="menuitem"
+                :disabled="selectionTooLong"
+                :title="selectionTooLong ? `单段精细解读上限为 ${MAX_PASSAGE_SELECTION} 字` : '打开独立片段解读与证据复核弹窗'"
+                @pointerdown.prevent
+                @click="analyzeSelection"
+              >
+                <Sparkles aria-hidden="true" />{{ selectionTooLong ? `超 ${MAX_PASSAGE_SELECTION} 字` : '独立片段解读' }}
+              </button>
+            </div>
+          </div>
+          <span class="sel-tool-count tabular">{{ selectionLength }} 字</span>
+        </template>
+      </div>
+
+      <!-- 行内半透明批注与语义高亮气泡（位于正文容器之外，严守 INV-02 零码点偏移） -->
+      <ReaderAnnotationPopover
+        v-if="book && annotationPopoverTarget"
+        :document-id="book.document_id"
+        :selection="annotationPopoverTarget.selection"
+        :existing="annotationPopoverTarget.existing"
+        :anchor="annotationPopoverTarget.anchor"
+        :initial-color="annotationPopoverTarget.initialColor"
+        :chapter-title="chapterAt(catalog, annotationPopoverTarget.selection.start_offset)?.title"
+        @close="annotationPopoverTarget = null"
+        @changed="list => emit('annotationsChanged', list)"
+        @attach-to-research="payload => { annotationPopoverTarget = null; emit('deepResearchLookup', payload) }"
+      />
+
+      <!-- 统一半透明伴读气泡（位于正文容器之外，严守 INV-02 零码点偏移） -->
+      <ReaderLookupPopover
+        v-if="book && popoverTarget"
+        :document-id="book.document_id"
+        :target="popoverTarget"
+        @close="popoverTarget = null"
+        @jump-reference="link => { popoverTarget = null; emit('jumpReference', link) }"
+        @save-annotation="handleLookupSaveAnnotation"
+        @deep-research="handleLookupDeepResearch"
+        @open-world-entity="id => { popoverTarget = null; emit('openWorldEntity', id) }"
+        @jump-book-quote="m => { popoverTarget = null; emit('jumpBookQuote', m) }"
+        @open-engines="popoverTarget = null; emit('openEngines')"
+        @usage-changed="emit('lookupUsageChanged')"
+      />
+    </div>
+  </div>
+</template>

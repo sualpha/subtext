@@ -1,0 +1,38 @@
+{
+  "name": "subtext",
+  "version": "0.1.0",
+  "description": "Local-first AI literary close reading and research desktop workspace",
+  "license": "Apache-2.0",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sualpha/subtext.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build --config src-tauri/tauri.release.conf.json",
+    "check:runtime": "node scripts/prepare-python-runtime.mjs",
+    "prepare:model": "node scripts/prepare-embedding-model.mjs",
+    "check:model": "node scripts/prepare-embedding-model.mjs --check",
+    "prepare:lexicon": "node scripts/prepare-lexicon.mjs",
+    "check:lexicon": "node scripts/prepare-lexicon.mjs --check",
+    "prepare:fonts": "node scripts/prepare-fonts.mjs",
+    "check:fonts": "node scripts/prepare-fonts.mjs --check",
+    "test:backend": "node scripts/run-backend-tests.mjs"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.79.0",
+    "@tauri-apps/api": "~2.11.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "~5.9.0",
+    "vite": "^7.0.0",
+    "vue-tsc": "^3.0.0"
+  }
+}

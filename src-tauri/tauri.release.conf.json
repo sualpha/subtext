@@ -1,0 +1,13 @@
+{
+  "build": {
+    "beforeBuildCommand": "npm run check:runtime -- --required && npm run check:model -- --required && npm run check:lexicon -- --required && npm run check:fonts -- --required && npm run build"
+  },
+  "bundle": {
+    "active": true,
+    "resources": {
+      "resources/python/": "python/",
+      "resources/models/": "models/",
+      "resources/lexicon/": "lexicon/"
+    }
+  }
+}
