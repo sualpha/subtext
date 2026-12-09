@@ -73,6 +73,7 @@ const emit = defineEmits<{
   lookupUsageChanged: []
   openMediaLightbox: [payload: { mediaId?: string; gallery?: boolean }]
   requestMediaLoad: [mediaIds: string[]]
+  subbarHover: [hovering: boolean]
 }>()
 
 const readerMainWrap = ref<HTMLElement | null>(null)
@@ -835,7 +836,16 @@ defineExpose({
     </aside>
 
     <div ref="readerMainWrap" class="reader-main-wrap">
-      <div v-if="book" data-tour="reader-subbar" class="reader-subbar" :class="{ 'is-dimmed': subbarDimmed }">
+      <div
+        v-if="book"
+        data-tour="reader-subbar"
+        class="reader-subbar"
+        :class="{ 'is-dimmed': subbarDimmed }"
+        @mouseenter="emit('subbarHover', true)"
+        @mouseleave="emit('subbarHover', false)"
+        @focusin="emit('subbarHover', true)"
+        @focusout="emit('subbarHover', false)"
+      >
         <div class="reader-subbar-left">
           <button
             v-if="catalog?.chapters.length"

@@ -14,6 +14,7 @@ const props = defineProps<{
   activeBook: Book | null
   catalog: Catalog | null
   activeTab: 'overview' | 'reader' | 'research'
+  railCollapsed: boolean
   companionCollapsed: boolean
   companionMode: 'ai' | 'search'
   companionWide: boolean
@@ -31,7 +32,7 @@ const emit = defineEmits<{
   jumpChapter: [offset: number]
   switchTab: [tab: 'overview' | 'reader' | 'research']
   openTopicMaps: []
-  setCompanion: [mode: 'ai' | 'search' | 'toggle' | 'toggle-wide']
+  setCompanion: [mode: 'ai' | 'search' | 'toggle' | 'toggle-both' | 'toggle-wide']
   newResearchSession: []
   returnToReading: []
   readerSelectionAction: [action: 'dict' | 'annotate' | 'research']
@@ -248,11 +249,22 @@ const commandItems = computed<PaletteItem[]>(() => {
         run: () => { emit('setCompanion', 'search'); emit('close') },
       },
       {
+        id: 'comp-toggle-both',
+        group: '随行研究与检索',
+        title: props.railCollapsed && props.companionCollapsed
+          ? '退出专注模式：同时展开左右两个侧边栏'
+          : '专注阅读模式：同时收起左右两个侧边栏',
+        subtitle: '也可直接双击顶部栏或阅读页左右留白切换',
+        icon: Maximize2,
+        keywords: 'focus zen immersive sidebar toggle 专注 沉浸 双击 收起 展开 两个 侧边栏',
+        run: () => { emit('setCompanion', 'toggle-both'); emit('close') },
+      },
+      {
         id: 'comp-toggle',
         group: '随行研究与检索',
-        title: props.companionCollapsed ? '展开右侧随行侧栏' : '收起右侧随行侧栏（专注阅读）',
+        title: props.companionCollapsed ? '展开右侧随行侧栏' : '仅收起右侧随行侧栏',
         icon: PanelRight,
-        keywords: 'sidebar toggle 收起 展开 侧边栏 专注',
+        keywords: 'sidebar toggle 收起 展开 右侧 侧边栏',
         run: () => { emit('setCompanion', 'toggle'); emit('close') },
       },
       {

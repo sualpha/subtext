@@ -94,6 +94,88 @@ const topicMapCount = ref(0)
 const railCollapsed = ref(false)
 const companionCollapsed = ref(false)
 const companionWide = ref(false)
+const bothSidebarsCollapsed = computed(() => railCollapsed.value && companionCollapsed.value)
+const immersiveReading = computed(() =>
+  bothSidebarsCollapsed.value && !shelfOpen.value && Boolean(book.value) && activeTab.value === 'reader',
+)
+const immersiveChapterLabel = computed(() => {
+  if (!page.value) return ''
+  return chapterAt(catalog.value, page.value.start_offset)?.title || (page.value.start_offset === 0 ? '书籍开头' : '')
+})
+const immersiveChromeRevealed = ref(false)
+let immersiveHideTimer: number | undefined
+
+function clearImmersiveHideTimer() {
+  if (immersiveHideTimer !== undefined) {
+    window.clearTimeout(immersiveHideTimer)
+    immersiveHideTimer = undefined
+  }
+}
+
+function revealImmersiveChrome() {
+  clearImmersiveHideTimer()
+  if (immersiveReading.value) immersiveChromeRevealed.value = true
+}
+
+function scheduleHideImmersiveChrome() {
+  clearImmersiveHideTimer()
+  if (!immersiveReading.value) {
+    immersiveChromeRevealed.value = false
+    return
+  }
+  immersiveHideTimer = window.setTimeout(() => {
+    immersiveChromeRevealed.value = false
+    immersiveHideTimer = undefined
+  }, 240)
+}
+
+watch(immersiveReading, active => {
+  clearImmersiveHideTimer()
+  if (!active) immersiveChromeRevealed.value = false
+})
+
+function toggleBothSidebars() {
+  const collapseAll = !bothSidebarsCollapsed.value
+  railCollapsed.value = collapseAll
+  companionCollapsed.value = collapseAll
+  immersiveChromeRevealed.value = false
+  clearImmersiveHideTimer()
+  typographyRevision += 1
+}
+
+function handleWorkspaceDblClick(event: MouseEvent) {
+  if (event.button !== 0 || dialog.value || commandPaletteOpen.value || mediaLightbox.value.open) return
+  const target = event.target as HTMLElement | null
+  if (!target) return
+
+  // 排除所有交互控件、浮动选区栏、行内气泡与目录抽屉
+  if (target.closest(
+    'button, a, input, textarea, select, label, summary, details, [contenteditable="true"], '
+    + '[role="button"], [role="tab"], [role="menuitem"], [role="toolbar"], [role="dialog"], '
+    + '.selection-toolbar, .ann-inline-popover, .lookup-popover, .toc-drawer',
+  )) {
+    return
+  }
+
+  // 1) 双击中间顶部标题栏、阅读副工具栏或沉浸页眉（非按钮区域）→ 同时收起 / 展开左右侧栏
+  if (target.closest('.workspace-topbar, .reader-subbar, .immersive-peek-bar')) {
+    window.getSelection()?.removeAllRanges()
+    toggleBothSidebars()
+    return
+  }
+
+  // 2) 正文与卡片文字区保留原有双击选词查词体验；双击阅读页左右留白或画布空白边距 → 切换双侧栏
+  if (target.closest(
+    '.reading-prose-container, .chapter-guide-card, .return-banner, .banner-strip, .callout, '
+    + '.point-card, .pillar-card, .shelf-card, .shelf-row, .wiki-page-body, '
+    + 'p, li, h1, h2, h3, h4, h5, h6, code, pre, blockquote, mark, table, img, svg',
+  )) {
+    return
+  }
+
+  window.getSelection()?.removeAllRanges()
+  toggleBothSidebars()
+}
 const pinnedBookIds = ref<string[]>(loadPinnedBookIds())
 const recentBookMap = ref<Record<string, number>>(loadRecentBookMap())
 
@@ -1213,12 +1295,16 @@ async function updateReadingPreferencePatch(patch: Partial<ReadingPreferences>) 
   }
 }
 
-function handleCommandPaletteCompanion(mode: 'ai' | 'search' | 'toggle' | 'toggle-wide') {
-  if (mode === 'toggle') {
+function handleCommandPaletteCompanion(mode: 'ai' | 'search' | 'toggle' | 'toggle-both' | 'toggle-wide') {
+  if (mode === 'toggle-both') {
+    toggleBothSidebars()
+  } else if (mode === 'toggle') {
     companionCollapsed.value = !companionCollapsed.value
+    typographyRevision += 1
   } else if (mode === 'toggle-wide') {
     companionCollapsed.value = false
     companionWide.value = !companionWide.value
+    typographyRevision += 1
   } else {
     companionCollapsed.value = false
     companionMode.value = mode
@@ -1755,6 +1841,7 @@ onBeforeUnmount(() => {
   stopGuideUpdate?.()
   stopGuideFinished?.()
   stopPageGuide() // 卸载时取消本页生成和等待中的计时器。
+  clearImmersiveHideTimer()
   stopBgSyncPoll()
   document.removeEventListener('visibilitychange', saveWhenHidden)
   window.removeEventListener('pagehide', storeReadingPosition)
@@ -1800,13 +1887,47 @@ onBeforeUnmount(() => {
     />
 
     <!-- Center Unified Single-Book Workspace -->
-    <div class="workspace-column">
-      <header class="workspace-topbar">
+    <div
+      class="workspace-column"
+      :class="{
+        'is-immersive-reading': immersiveReading,
+        'is-immersive-chrome-open': immersiveReading && immersiveChromeRevealed,
+      }"
+      @dblclick="handleWorkspaceDblClick"
+    >
+      <!-- 沉浸专注阅读时的轻盈页眉：默认收起双层工具栏，鼠标移至顶部时平滑浮现 -->
+      <div
+        v-if="immersiveReading && book"
+        class="immersive-peek-bar"
+        :class="{ 'is-hidden': immersiveChromeRevealed }"
+        title="移至顶部展开工具栏 · 双击退出专注模式"
+        @mouseenter="revealImmersiveChrome"
+      >
+        <span class="immersive-peek-meta">
+          <span class="immersive-peek-title">{{ splitBookTitle(book.title).main }}</span>
+          <template v-if="immersiveChapterLabel">
+            <span class="immersive-peek-dot" aria-hidden="true">·</span>
+            <span class="immersive-peek-chapter">{{ immersiveChapterLabel }}</span>
+          </template>
+          <template v-if="page && book.char_count">
+            <span class="immersive-peek-dot" aria-hidden="true">·</span>
+            <span class="tabular">{{ Math.min(100, Math.round((page.end_offset / book.char_count) * 100)) }}%</span>
+          </template>
+        </span>
+      </div>
+
+      <header
+        class="workspace-topbar"
+        @mouseenter="immersiveReading && revealImmersiveChrome()"
+        @mouseleave="immersiveReading && scheduleHideImmersiveChrome()"
+        @focusin="immersiveReading && revealImmersiveChrome()"
+        @focusout="immersiveReading && scheduleHideImmersiveChrome()"
+      >
         <div class="topbar-left">
           <button
             class="btn btn-icon-sm btn-ghost"
             type="button"
-            :title="railCollapsed ? '展开左侧书库' : '收起左侧书库'"
+            :title="railCollapsed ? '展开左侧书库（双击顶栏或页边留白可同时展开双侧栏）' : '收起左侧书库（双击顶栏或页边留白可同时收起双侧栏）'"
             aria-label="切换左侧书库栏"
             @click="railCollapsed = !railCollapsed"
           >
@@ -1818,8 +1939,8 @@ onBeforeUnmount(() => {
             <span class="topbar-book-sub tabular">{{ books.length }} 部作品</span>
           </div>
           <div v-else-if="book" class="topbar-book-info">
-            <span class="topbar-book-title">{{ book.title }}</span>
-            <span v-if="book.short_genre_label" class="badge badge-neutral" style="font-size: 10.5px; padding: 1px 6px;">
+            <span class="topbar-book-title" :title="book.title">{{ splitBookTitle(book.title).main }}</span>
+            <span v-if="book.short_genre_label" class="badge badge-neutral topbar-book-genre">
               {{ book.short_genre_label }}
             </span>
             <span class="topbar-book-sub tabular">{{ formatCharCount(book.char_count) }}</span>
@@ -1882,7 +2003,7 @@ onBeforeUnmount(() => {
           <button
             class="btn btn-icon-sm btn-ghost"
             type="button"
-            :title="companionCollapsed ? '展开右侧研究与搜索侧栏' : '收起右侧侧栏'"
+            :title="companionCollapsed ? '展开右侧研究与搜索侧栏（双击顶栏或页边留白可同时展开双侧栏）' : '收起右侧侧栏（双击顶栏或页边留白可同时收起双侧栏）'"
             aria-label="切换右侧研究侧栏"
             @click="companionCollapsed = !companionCollapsed"
           >
@@ -2057,6 +2178,7 @@ onBeforeUnmount(() => {
             @lookup-usage-changed="bookUsageRevision += 1"
             @open-media-lightbox="openMediaLightbox"
             @request-media-load="loadMediaBatch"
+            @subbar-hover="hovering => hovering ? revealImmersiveChrome() : scheduleHideImmersiveChrome()"
           />
 
           <MyResearchPane
@@ -2347,6 +2469,7 @@ onBeforeUnmount(() => {
       :active-book="book"
       :catalog="catalog"
       :active-tab="activeTab"
+      :rail-collapsed="railCollapsed"
       :companion-collapsed="companionCollapsed"
       :companion-mode="companionMode === 'search' ? 'search' : 'ai'"
       :companion-wide="companionWide"

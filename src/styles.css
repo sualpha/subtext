@@ -471,6 +471,12 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 .app-shell.rail-collapsed.companion-collapsed {
   grid-template-columns: 0px minmax(0, 1fr) 0px;
 }
+.app-shell.rail-collapsed .library-rail {
+  border-right-color: transparent;
+}
+.app-shell.companion-collapsed .companion-sidebar {
+  border-left-color: transparent;
+}
 .app-shell.companion-wide {
   --companion-width: min(540px, 42vw);
 }
@@ -969,6 +975,7 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 
 /* ---------- Center Workspace Column ---------- */
 .workspace-column {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -977,6 +984,96 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   container-type: inline-size;
   container-name: workspace;
   background: var(--bg-canvas);
+}
+
+/* 沉浸专注阅读时的轻盈书眉与自动隐显顶栏 */
+.immersive-peek-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 28px;
+  z-index: 25;
+  user-select: none;
+  -webkit-user-select: none;
+  background: linear-gradient(to bottom, var(--bg-canvas) 62%, transparent);
+  transition: opacity 180ms var(--ease);
+}
+.immersive-peek-bar.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+.immersive-peek-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(680px, 84%);
+  font-size: 12px;
+  color: var(--ink-muted);
+  opacity: 0.56;
+  transition: opacity 160ms var(--ease);
+}
+.immersive-peek-bar:hover .immersive-peek-meta {
+  opacity: 0.9;
+}
+.immersive-peek-title,
+.immersive-peek-chapter {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.immersive-peek-title {
+  font-family: var(--font-serif);
+}
+.immersive-peek-dot {
+  flex-shrink: 0;
+  opacity: 0.6;
+}
+
+.workspace-column.is-immersive-reading > .workspace-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 200ms var(--ease), opacity 180ms var(--ease);
+}
+.workspace-column.is-immersive-reading .reader-subbar {
+  position: absolute;
+  top: 54px;
+  left: 0;
+  right: 0;
+  z-index: 28;
+  background: var(--bg-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(calc(-100% - 54px));
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 200ms var(--ease), opacity 180ms var(--ease);
+}
+.workspace-column.is-immersive-reading .reader-subbar.is-dimmed {
+  opacity: 0;
+}
+.workspace-column.is-immersive-reading.is-immersive-chrome-open > .workspace-topbar,
+.workspace-column.is-immersive-reading.is-immersive-chrome-open .reader-subbar {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+.workspace-column.is-immersive-reading .reader-pane {
+  padding-top: 54px;
+}
+.workspace-column.is-immersive-reading .return-banner {
+  margin-top: 36px;
 }
 
 .workspace-topbar {
@@ -988,6 +1085,8 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   padding: 8px 12px;
   overflow: hidden;
   background: var(--bg-glass);
+  user-select: none;
+  -webkit-user-select: none;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border);
@@ -1016,6 +1115,11 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.topbar-book-genre {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  flex-shrink: 0;
 }
 .topbar-book-sub {
   font-size: 12px;
@@ -1076,8 +1180,8 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   .topbar-book-sub { display: none; }
 }
 
-@container workspace (max-width: 820px) {
-  .topbar-book-info { display: none; }
+@container workspace (max-width: 780px) {
+  .topbar-book-genre { display: none; }
   .topbar-search-label { display: none; }
 }
 
@@ -1085,6 +1189,10 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   .workspace-topbar { padding: 8px 10px; gap: 6px; }
   .workspace-tabs .segmented-btn { padding: 0 8px; gap: 4px; font-size: 12px; }
   .workspace-tabs .segmented-btn svg { width: 13px; height: 13px; }
+}
+
+@container workspace (max-width: 500px) {
+  .topbar-book-info { display: none; }
 }
 
 .banner-strip {
@@ -1422,6 +1530,8 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   background: var(--bg-canvas);
   font-size: 12.5px;
   transition: opacity 0.22s ease;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .reader-subbar.is-dimmed {
   opacity: 0.32;
@@ -2604,9 +2714,16 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   .app-shell,
   .app-shell.rail-collapsed,
   .app-shell.companion-collapsed,
+  .app-shell.rail-collapsed.companion-collapsed,
   .app-shell.companion-wide {
     grid-template-columns: minmax(0, 1fr);
     position: relative;
+  }
+  .app-shell.rail-collapsed .library-rail {
+    border-right-color: var(--border);
+  }
+  .app-shell.companion-collapsed .companion-sidebar {
+    border-left-color: var(--border);
   }
   .library-rail {
     position: fixed;
