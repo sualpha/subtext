@@ -1,6 +1,6 @@
 {
   "name": "subtext",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local-first AI literary close reading and research desktop workspace",
   "license": "Apache-2.0",
   "private": true,
