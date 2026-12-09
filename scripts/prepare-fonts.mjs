@@ -16,6 +16,7 @@
  */
 import { createHash } from 'node:crypto'
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,7 +27,6 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join, posix, resolve } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
@@ -212,8 +212,9 @@ async function prepareFonts() {
     throw new Error(`提取到的霞鹜文楷 WOFF2 分片不足 (${subsetFiles.length})。`)
   }
 
-  mkdirSync(dirname(targetDir), { recursive: true })
-  const stageRoot = mkdtempSync(join(tmpdir(), 'subtext-fonts-'))
+  const parentDir = dirname(targetDir)
+  mkdirSync(parentDir, { recursive: true })
+  const stageRoot = mkdtempSync(join(parentDir, '.subtext-fonts-stage-'))
   const stageDir = join(stageRoot, 'lxgw-wenkai')
   try {
     mkdirSync(join(stageDir, 'files'), { recursive: true })
@@ -246,7 +247,15 @@ async function prepareFonts() {
     writeFileSync(join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
 
     rmSync(targetDir, { recursive: true, force: true })
-    renameSync(stageDir, targetDir)
+    try {
+      renameSync(stageDir, targetDir)
+    } catch (err) {
+      if (err && err.code === 'EXDEV') {
+        cpSync(stageDir, targetDir, { recursive: true })
+      } else {
+        throw err
+      }
+    }
   } finally {
     rmSync(stageRoot, { recursive: true, force: true })
   }
