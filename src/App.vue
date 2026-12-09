@@ -48,8 +48,8 @@ import {
   loadCompatConfig, loadEngineSettings, loadTaskRouting, retryLocalSemanticIndex, type EngineSettings,
 } from './integrations'
 import {
-  chapterAt, errorMessage, formatCharCount, listDocuments, listReadingAnnotations,
-  loadReadingPosition, readDocument, saveReadingPosition, searchDocument,
+  chapterAt, errorMessage, formatCharCount, listBookmarks, listDocuments, listReadingAnnotations,
+  loadReadingPosition, readDocument, saveReadingPosition, searchDocument, setBookmark,
   type Book, type Bookmark, type Catalog, type DocumentImportResult, type Match,
   type Page, type QuotedRange, type ReadingAnnotation, type ReadingPosition,
   type SearchResult, type TextRange,
@@ -67,7 +67,8 @@ import {
   base64ToObjectUrl, ensureAndListEpubMedia, readEpubMediaBatch, type EpubMediaItem,
 } from './epubMedia'
 import {
-  defaultReadingPreferences, loadReadingPreferences, resolveReaderFontStack, saveReadingPreferences,
+  defaultReadingPreferences, isDarkTheme, loadReadingPreferences, normalizeReadingPreferences,
+  readingThemes, resolveReaderFontStack, saveReadingPreferences, toggleWindowFullscreen,
   type ReadingPreferences,
 } from './readingPreferences'
 import { getBookProfile, type BookProfile, type ResearchDepth } from './research'
@@ -148,11 +149,12 @@ function handleWorkspaceDblClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null
   if (!target) return
 
-  // 排除所有交互控件、浮动选区栏、行内气泡与目录抽屉
+  // 排除所有交互控件、浮动选区栏、行内气泡、排版抽屉、底栏与目录抽屉
   if (target.closest(
     'button, a, input, textarea, select, label, summary, details, [contenteditable="true"], '
     + '[role="button"], [role="tab"], [role="menuitem"], [role="toolbar"], [role="dialog"], '
-    + '.selection-toolbar, .ann-inline-popover, .lookup-popover, .toc-drawer',
+    + '.selection-toolbar, .ann-inline-popover, .lookup-popover, .toc-drawer, '
+    + '.reading-prefs-drawer, .reader-progress-dock',
   )) {
     return
   }
@@ -251,6 +253,12 @@ const passageInitialQuestion = ref('')
 const passageResumeTaskId = ref<string>()
 const resumeRecheckAfterSettings = ref(false)
 const bookmarkOffset = ref(0)
+const bookmarks = ref<Bookmark[]>([])
+const bookmarkBusy = ref(false)
+const bookmarkToast = ref('')
+const windowFullscreen = ref(false)
+let bookmarksRequest = 0
+let bookmarkToastTimer: number | undefined
 
 const annotations = ref<ReadingAnnotation[]>([])
 const annotationsLoading = ref(false)
@@ -573,15 +581,26 @@ let positionWrites = Promise.resolve()
 
 watch(() => readingPreferences.value.theme, theme => {
   document.documentElement.dataset.readingTheme = theme
+  document.documentElement.dataset.readingTone = isDarkTheme(theme) ? 'dark' : 'light'
 }, { immediate: true })
 
 watch(
-  () => [readingPreferences.value.font_family, readingPreferences.value.custom_font_name] as const,
+  () => [
+    readingPreferences.value.font_family,
+    readingPreferences.value.custom_font_name,
+    readingPreferences.value.font_size_px,
+    readingPreferences.value.line_height,
+    readingPreferences.value.paragraph_spacing,
+    readingPreferences.value.letter_spacing,
+  ] as const,
   () => {
-    document.documentElement.style.setProperty(
-      '--reader-font-family',
-      resolveReaderFontStack(readingPreferences.value),
-    )
+    const prefs = readingPreferences.value
+    const rootStyle = document.documentElement.style
+    rootStyle.setProperty('--reader-font-family', resolveReaderFontStack(prefs))
+    rootStyle.setProperty('--reader-font-size', `${prefs.font_size_px}px`)
+    rootStyle.setProperty('--reader-line-height', String(prefs.line_height))
+    rootStyle.setProperty('--reader-para-gap', `${prefs.paragraph_spacing}em`)
+    rootStyle.setProperty('--reader-letter-spacing', `${prefs.letter_spacing}em`)
   },
   { immediate: true },
 )
@@ -744,9 +763,11 @@ async function openBook(document: Book, force = false) {
   knownPosition = null
   book.value = document
   annotations.value = []
+  bookmarks.value = []
   studyCount.value = 0
   attachedResearchSelection.value = null
   void refreshAnnotations()
+  void refreshBookmarks()
   void listPassageStudies(document.document_id, false)
     .then(list => { if (book.value?.document_id === document.document_id) studyCount.value = list.length })
     .catch(() => {})
@@ -799,6 +820,33 @@ async function turnPage(offset: number) {
   if (await openPage(offset)) {
     selectedMatch.value = null
     returnPosition.value = null
+    await nextTick()
+    positionDirty = true
+    storeReadingPosition()
+  }
+}
+
+async function jumpToOffset(targetOffset: number) {
+  const currentBook = book.value
+  const previousPage = page.value
+  if (!currentBook || !previousPage || reading.value) return
+  const clamped = Math.max(0, Math.min(Math.max(0, currentBook.char_count - 1), Math.round(targetOffset)))
+  storeReadingPosition()
+  returnPosition.value ??= {
+    page: previousPage,
+    scrollTop: reader.value?.getScroll() ?? 0,
+    offset: reader.value?.visibleOffset(),
+    typographyRevision,
+  }
+  selectedMatch.value = null
+  if (clamped >= previousPage.start_offset && clamped < previousPage.end_offset) {
+    reader.value?.scrollToOffset(clamped)
+    positionDirty = true
+    scheduleReadingPosition()
+    return
+  }
+  const segmentStart = Math.floor(clamped / 6000) * 6000
+  if (await openPage(segmentStart, clamped)) {
     await nextTick()
     positionDirty = true
     storeReadingPosition()
@@ -906,6 +954,27 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     commandPaletteOpen.value = !commandPaletteOpen.value
+    return
+  }
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === '\\') {
+    const target = event.target as HTMLElement | null
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+    event.preventDefault()
+    toggleBothSidebars()
+    return
+  }
+  if (event.key === 'F11' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault()
+    void handleToggleWindowFullscreen()
+  }
+}
+
+async function handleToggleWindowFullscreen() {
+  try {
+    windowFullscreen.value = await toggleWindowFullscreen()
+  } catch {
+    // 非桌面窗口环境下静默回退至沉浸双侧栏收起模式
+    toggleBothSidebars()
   }
 }
 
@@ -970,6 +1039,48 @@ function openBookmarks() {
   if (!page.value || reading.value) return
   bookmarkOffset.value = reader.value?.visibleOffset() ?? page.value.start_offset
   dialog.value = 'bookmarks'
+}
+
+async function refreshBookmarks() {
+  if (!book.value) {
+    bookmarks.value = []
+    return
+  }
+  const request = ++bookmarksRequest
+  try {
+    const items = await listBookmarks(book.value.document_id)
+    if (request === bookmarksRequest) bookmarks.value = items
+  } catch {
+    // 书签列表打开时可再次重试加载
+  }
+}
+
+function showBookmarkFeedback(message: string) {
+  if (bookmarkToastTimer !== undefined) window.clearTimeout(bookmarkToastTimer)
+  bookmarkToast.value = message
+  bookmarkToastTimer = window.setTimeout(() => {
+    bookmarkToast.value = ''
+    bookmarkToastTimer = undefined
+  }, 1800)
+}
+
+async function toggleQuickBookmark(targetOffset: number) {
+  if (!book.value || !page.value || reading.value || bookmarkBusy.value) return
+  const docId = book.value.document_id
+  const clamped = Math.max(0, Math.min(Math.max(0, book.value.char_count - 1), Math.round(targetOffset)))
+  const existing = bookmarks.value.some(item => item.start_offset === clamped)
+  bookmarkBusy.value = true
+  try {
+    await setBookmark(docId, clamped, !existing)
+    if (book.value?.document_id === docId) {
+      await refreshBookmarks()
+      showBookmarkFeedback(existing ? '已取消书签' : '已落签')
+    }
+  } catch (error) {
+    readerError.value = errorMessage(error)
+  } finally {
+    bookmarkBusy.value = false
+  }
 }
 
 function jumpToBookmark(bookmark: Bookmark) {
@@ -1264,39 +1375,62 @@ function launchPresetResearch(payload: { title: string; question: string; depth:
   pendingResearchPrompt.value = { id: promptCounter, ...payload }
 }
 
-async function applyReadingPreferences(preferences: ReadingPreferences) {
+async function applyReadingPreferences(preferences: ReadingPreferences, closeDialog = true, fontStack?: string) {
+  const normalized = normalizeReadingPreferences(preferences)
   const previous = readingPreferences.value
-  const typographyChanged = previous.font_size !== preferences.font_size
-    || previous.line_spacing !== preferences.line_spacing
-    || previous.font_family !== preferences.font_family
-    || previous.custom_font_name !== preferences.custom_font_name
-    || previous.page_width !== preferences.page_width
+  const typographyChanged = previous.font_size !== normalized.font_size
+    || previous.line_spacing !== normalized.line_spacing
+    || previous.font_family !== normalized.font_family
+    || previous.custom_font_name !== normalized.custom_font_name
+    || previous.page_width !== normalized.page_width
+    || previous.font_size_px !== normalized.font_size_px
+    || previous.line_height !== normalized.line_height
+    || previous.paragraph_spacing !== normalized.paragraph_spacing
+    || previous.letter_spacing !== normalized.letter_spacing
   const currentPage = page.value
   const offset = typographyChanged ? reader.value?.visibleOffset() : undefined
   if (typographyChanged) {
     storeReadingPosition()
     typographyRevision += 1
   }
-  readingPreferences.value = { ...defaultReadingPreferences, ...preferences }
+  readingPreferences.value = normalized
+  if (fontStack) {
+    document.documentElement.style.setProperty('--reader-font-family', fontStack)
+  }
   readingPreferencesLoadFailed.value = false
-  dialog.value = null
+  if (closeDialog) dialog.value = null
   if (offset === undefined) return
   await nextTick()
   if (page.value === currentPage) reader.value?.scrollToOffset(offset)
 }
 
+function previewReadingPreferences(preferences: ReadingPreferences, fontStack?: string) {
+  void applyReadingPreferences(preferences, false, fontStack)
+}
+
+function handleReadingPreferencesSaved(preferences: ReadingPreferences) {
+  readingPreferences.value = normalizeReadingPreferences(preferences)
+  readingPreferencesLoadFailed.value = false
+}
+
+function toggleReadingSettingsDrawer() {
+  dialog.value = dialog.value === 'reading-settings' ? null : 'reading-settings'
+}
+
 async function updateReadingPreferencePatch(patch: Partial<ReadingPreferences>) {
-  const updated: ReadingPreferences = { ...defaultReadingPreferences, ...readingPreferences.value, ...patch }
-  await applyReadingPreferences(updated)
+  const updated = normalizeReadingPreferences({ ...readingPreferences.value, ...patch })
+  await applyReadingPreferences(updated, false)
   try {
     await saveReadingPreferences(updated)
   } catch {
-    // 偏好已在界面即时生效，可在排版设置弹窗中重试保存
+    // 偏好已在界面即时生效，可在排版设置抽屉中重试保存
   }
 }
 
-function handleCommandPaletteCompanion(mode: 'ai' | 'search' | 'toggle' | 'toggle-both' | 'toggle-wide') {
-  if (mode === 'toggle-both') {
+function handleCommandPaletteCompanion(mode: 'ai' | 'search' | 'toggle' | 'toggle-both' | 'toggle-wide' | 'toggle-fullscreen') {
+  if (mode === 'toggle-fullscreen') {
+    void handleToggleWindowFullscreen()
+  } else if (mode === 'toggle-both') {
     toggleBothSidebars()
   } else if (mode === 'toggle') {
     companionCollapsed.value = !companionCollapsed.value
@@ -1356,9 +1490,9 @@ function handleCommandPaletteNewSession() {
 }
 
 async function cycleTheme() {
-  const order: ReadingPreferences['theme'][] = ['paper', 'light', 'dark']
+  const order = readingThemes.map(item => item.value)
   const next = order[(order.indexOf(readingPreferences.value.theme) + 1) % order.length]!
-  const updated = { ...readingPreferences.value, theme: next }
+  const updated = normalizeReadingPreferences({ ...readingPreferences.value, theme: next })
   readingPreferences.value = updated
   try {
     await saveReadingPreferences(updated)
@@ -1776,7 +1910,10 @@ async function confirmAgentTask() {
 function handleRestoredBackup() {
   notice.value = '研究空间已从备份恢复，已重新载入本地书库与快照。'
   void loadLibrary().then(() => {
-    if (book.value?.document_id) void refreshChapterGuideState(book.value.document_id, false)
+    if (book.value?.document_id) {
+      void refreshChapterGuideState(book.value.document_id, false)
+      void refreshBookmarks()
+    }
   })
   semanticRevision.value += 1
 }
@@ -1842,6 +1979,7 @@ onBeforeUnmount(() => {
   stopGuideFinished?.()
   stopPageGuide() // 卸载时取消本页生成和等待中的计时器。
   clearImmersiveHideTimer()
+  if (bookmarkToastTimer !== undefined) window.clearTimeout(bookmarkToastTimer)
   stopBgSyncPoll()
   document.removeEventListener('visibilitychange', saveWhenHidden)
   window.removeEventListener('pagehide', storeReadingPosition)
@@ -1881,7 +2019,7 @@ onBeforeUnmount(() => {
       @discovery="dialog = 'discovery'"
       @engines="openEnginesDialog('engine')"
       @backup="dialog = 'backup'"
-      @reading-settings="dialog = 'reading-settings'"
+      @reading-settings="toggleReadingSettingsDrawer"
       @open-guide="dialog = 'onboarding'"
       @cycle-theme="cycleTheme"
     />
@@ -1913,6 +2051,24 @@ onBeforeUnmount(() => {
             <span class="immersive-peek-dot" aria-hidden="true">·</span>
             <span class="tabular">{{ Math.min(100, Math.round((page.end_offset / book.char_count) * 100)) }}%</span>
           </template>
+        </span>
+        <span class="immersive-peek-actions">
+          <button
+            class="immersive-peek-btn"
+            type="button"
+            title="退出沉浸专注模式（Cmd/Ctrl + \）"
+            @click.stop="toggleBothSidebars"
+          >
+            <Minimize2 aria-hidden="true" />退出专注
+          </button>
+          <button
+            class="immersive-peek-btn"
+            type="button"
+            title="切换操作系统窗口全屏（F11）"
+            @click.stop="handleToggleWindowFullscreen"
+          >
+            <Maximize2 aria-hidden="true" />{{ windowFullscreen ? '退出全屏' : '全屏' }}
+          </button>
         </span>
       </div>
 
@@ -1999,6 +2155,18 @@ onBeforeUnmount(() => {
             @click="companionMode = 'search'; companionCollapsed = false"
           >
             <Search aria-hidden="true" /><span class="topbar-search-label">搜索</span>
+          </button>
+          <button
+            class="btn btn-icon-sm btn-ghost subbar-focus-btn"
+            :class="{ 'is-active': bothSidebarsCollapsed }"
+            :aria-pressed="bothSidebarsCollapsed"
+            type="button"
+            :title="bothSidebarsCollapsed ? '退出专注阅读（恢复左右侧栏，Cmd/Ctrl + \\）' : '专注阅读：一键收起双侧栏（Cmd/Ctrl + \\）'"
+            :aria-label="bothSidebarsCollapsed ? '退出专注阅读' : '进入专注阅读'"
+            @click="toggleBothSidebars"
+          >
+            <Minimize2 v-if="bothSidebarsCollapsed" aria-hidden="true" />
+            <Maximize2 v-else aria-hidden="true" />
           </button>
           <button
             class="btn btn-icon-sm btn-ghost"
@@ -2140,6 +2308,10 @@ onBeforeUnmount(() => {
             :catalog="catalog"
             :selected-match="selectedMatch"
             :annotations="annotations"
+            :bookmarks="bookmarks"
+            :bookmark-busy="bookmarkBusy"
+            :bookmark-toast="bookmarkToast"
+            :reading-settings-open="dialog === 'reading-settings'"
             :page-references="pageReferences"
             :page-media="pageMedia"
             :total-media-count="totalMediaCount"
@@ -2155,11 +2327,13 @@ onBeforeUnmount(() => {
             :guide-partial="guideLoading ? guidePartial : null"
             :guide-error="guideError"
             @turn-page="turnPage"
+            @jump-to-offset="jumpToOffset"
             @return-to-reading="returnToReading"
             @open-bookmarks="openBookmarks"
+            @toggle-quick-bookmark="toggleQuickBookmark"
             @open-annotations="openAnnotationsModal($event, '')"
             @annotations-changed="annotations = $event"
-            @open-reading-settings="dialog = 'reading-settings'"
+            @open-reading-settings="toggleReadingSettingsDrawer"
             @reading-scroll="scheduleReadingPosition"
             @analyze-selection="openPassage($event, true)"
             @attach-to-research="attachToResearch"
@@ -2318,7 +2492,8 @@ onBeforeUnmount(() => {
       :current="readingPreferences"
       :load-failed="readingPreferencesLoadFailed"
       @close="dialog = null"
-      @saved="applyReadingPreferences"
+      @preview="previewReadingPreferences"
+      @saved="handleReadingPreferencesSaved"
     />
     <OnboardingGuide
       v-if="dialog === 'onboarding'"
@@ -2447,6 +2622,7 @@ onBeforeUnmount(() => {
       :offset="bookmarkOffset"
       @close="dialog = null"
       @jump="jumpToBookmark"
+      @changed="bookmarks = $event"
     />
     <ReadingAnnotations
       v-if="dialog === 'annotations' && book"

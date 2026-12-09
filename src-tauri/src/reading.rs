@@ -21,6 +21,26 @@ pub(crate) struct ReadingPreferences {
     custom_font_name: String,
     #[serde(default = "default_page_width")]
     page_width: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    font_size_px: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paragraph_spacing: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    letter_spacing: Option<f64>,
+}
+
+#[tauri::command]
+pub(crate) fn toggle_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let next = !window.is_fullscreen().map_err(|e| e.to_string())?;
+    window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+pub(crate) fn is_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_fullscreen().map_err(|e| e.to_string())
 }
 
 fn default_font_family() -> String {

@@ -356,6 +356,8 @@ fn main() {
             delete_document,
             reading::load_reading_preferences,
             reading::save_reading_preferences,
+            reading::toggle_window_fullscreen,
+            reading::is_window_fullscreen,
             fonts::list_system_fonts,
             reading::load_reading_position,
             reading::save_reading_position,

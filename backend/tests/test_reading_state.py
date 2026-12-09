@@ -58,24 +58,45 @@ class ReadingStateTests(unittest.TestCase):
             "font_family": "songti",
             "custom_font_name": "",
             "page_width": "standard",
+            "font_size_px": 18.0,
+            "line_height": 1.9,
+            "paragraph_spacing": 0.4,
+            "letter_spacing": 0.015,
         }
         custom = {
             "font_size": "extra-large",
             "line_spacing": "relaxed",
-            "theme": "dark",
+            "theme": "celadon",
             "font_family": "lxgw-wenkai",
             "custom_font_name": "",
             "page_width": "wide",
+            "font_size_px": 22.0,
+            "line_height": 2.05,
+            "paragraph_spacing": 0.8,
+            "letter_spacing": 0.04,
         }
         self.assertEqual(self.data("load_preferences"), default)
         self.data("save_position", page_start=0, offset=4)
         self.assertEqual(self.data("save_preferences", preferences=custom), custom)
         self.assertEqual(self.data("load_preferences"), custom)
 
-        # 本机自定义字体保存与 CSS 注入字符拦截
-        custom_sys = {**custom, "font_family": "system_custom", "custom_font_name": "FZShuSong-Z01S"}
+        # 新护眼色卡与本机自定义字体保存与 CSS 注入字符拦截
+        custom_sys = {**custom, "theme": "slate", "font_family": "system_custom", "custom_font_name": "FZShuSong-Z01S"}
         self.assertEqual(self.data("save_preferences", preferences=custom_sys), custom_sys)
         self.assertEqual(self.data("load_preferences"), custom_sys)
+
+        # 仅含旧字段的保存请求应自动补齐合理的连续数值字段
+        legacy_saved = self.data("save_preferences", preferences={
+            "font_size": "small",
+            "line_spacing": "compact",
+            "theme": "parchment",
+        })
+        self.assertEqual(legacy_saved["font_size_px"], 15.5)
+        self.assertEqual(legacy_saved["line_height"], 1.65)
+        self.assertEqual(legacy_saved["paragraph_spacing"], 0.4)
+        self.assertEqual(legacy_saved["letter_spacing"], 0.015)
+
+        self.assertEqual(self.data("save_preferences", preferences=custom_sys), custom_sys)
 
         # 无效输入不得部分覆盖已保存的偏好。
         for invalid in (
@@ -86,6 +107,11 @@ class ReadingStateTests(unittest.TestCase):
             {**custom, "font_family": "system_custom", "custom_font_name": ""},
             {**custom, "font_family": "system_custom", "custom_font_name": "Bad; color: red"},
             {**custom, "page_width": "ultra-wide"},
+            {**custom, "font_size_px": 99},
+            {**custom, "font_size_px": True},
+            {**custom, "line_height": 0.5},
+            {**custom, "paragraph_spacing": -0.2},
+            {**custom, "letter_spacing": 0.5},
         ):
             self.assertEqual(self.call("save_preferences", preferences=invalid)["status"], "failure")
             self.assertEqual(self.data("load_preferences"), custom_sys)
@@ -122,6 +148,10 @@ class ReadingStateTests(unittest.TestCase):
         self.assertEqual(migrated_prefs["font_size"], "large")
         self.assertEqual(migrated_prefs["font_family"], "songti")
         self.assertEqual(migrated_prefs["page_width"], "standard")
+        self.assertEqual(migrated_prefs["font_size_px"], 20.5)
+        self.assertEqual(migrated_prefs["line_height"], 1.65)
+        self.assertEqual(migrated_prefs["paragraph_spacing"], 0.4)
+        self.assertEqual(migrated_prefs["letter_spacing"], 0.015)
 
         # 保存多色语义高亮与原地切色
         saved, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="伏笔一", color="amber")

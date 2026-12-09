@@ -7,7 +7,10 @@ import {
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { formatCharCount, type Book, type Catalog, type Chapter } from '../library'
-import { fontFamilies, fontSizes, readingThemes, type ReadingPreferences } from '../readingPreferences'
+import {
+  FONT_SIZE_PX_MAX, FONT_SIZE_PX_MIN, fontFamilies, fontSizePxToPreset, isDarkTheme,
+  readingThemes, type ReadingPreferences,
+} from '../readingPreferences'
 
 const props = defineProps<{
   books: Book[]
@@ -32,7 +35,7 @@ const emit = defineEmits<{
   jumpChapter: [offset: number]
   switchTab: [tab: 'overview' | 'reader' | 'research']
   openTopicMaps: []
-  setCompanion: [mode: 'ai' | 'search' | 'toggle' | 'toggle-both' | 'toggle-wide']
+  setCompanion: [mode: 'ai' | 'search' | 'toggle' | 'toggle-both' | 'toggle-wide' | 'toggle-fullscreen']
   newResearchSession: []
   returnToReading: []
   readerSelectionAction: [action: 'dict' | 'annotate' | 'research']
@@ -298,11 +301,21 @@ const commandItems = computed<PaletteItem[]>(() => {
   items.push({
     id: 'dlg-reading-settings',
     group: '排版、字体与主题',
-    title: '打开阅读排版、本机字体与词表设置…',
-    subtitle: '切换正文字体、本机字库、字号、行距、版心宽度',
+    title: '打开右侧实时排版抽屉（字号、行距、段距、字距、色卡）',
+    subtitle: '无遮罩实时预览正文排版、本机字库与扩展词表',
     icon: Type,
-    keywords: 'font typography settings 排版 字体 字号 行距 版心 本机字体 词表',
+    keywords: 'font typography settings 排版 字体 字号 行距 段距 字距 版心 本机字体 词表 色卡',
     run: () => { emit('openDialog', 'reading-settings'); emit('close') },
+  })
+
+  items.push({
+    id: 'view-window-fullscreen',
+    group: '排版、字体与主题',
+    title: '切换窗口全屏（F11）',
+    subtitle: '进入或退出操作系统全屏窗口',
+    icon: Maximize2,
+    keywords: 'fullscreen window 全屏 窗口 沉浸 专注 f11',
+    run: () => { emit('setCompanion', 'toggle-fullscreen'); emit('close') },
   })
 
   for (const th of readingThemes) {
@@ -310,9 +323,10 @@ const commandItems = computed<PaletteItem[]>(() => {
       id: `theme-${th.value}`,
       group: '排版、字体与主题',
       title: `切换主题：${th.label}`,
+      subtitle: th.hint,
       badge: props.preferences.theme === th.value ? '当前' : undefined,
-      icon: th.value === 'dark' ? Moon : (th.value === 'light' ? Sun : Palette),
-      keywords: `theme ${th.value} ${th.label} 主题 纸色 浅色 深色 夜间 暗色`,
+      icon: isDarkTheme(th.value) ? Moon : (th.value === 'light' ? Sun : Palette),
+      keywords: `theme ${th.value} ${th.label} ${th.hint} 主题 纸色 浅色 深色 夜间 暗色 护眼 羊皮 竹青 豆沙绿 夜青`,
       run: () => { emit('updatePreference', { theme: th.value }); emit('close') },
     })
   }
@@ -330,27 +344,27 @@ const commandItems = computed<PaletteItem[]>(() => {
     })
   }
 
-  const curSizeIdx = fontSizes.findIndex(s => s.value === props.preferences.font_size)
-  if (curSizeIdx < fontSizes.length - 1) {
-    const nextSize = fontSizes[curSizeIdx + 1]!
+  const curPx = props.preferences.font_size_px
+  if (curPx < FONT_SIZE_PX_MAX) {
+    const nextPx = Math.min(FONT_SIZE_PX_MAX, curPx + 1)
     items.push({
       id: 'font-size-up',
       group: '排版、字体与主题',
-      title: `增大正文字号（至「${nextSize.label}」）`,
+      title: `增大正文字号（至 ${nextPx}px）`,
       icon: Type,
       keywords: 'font size zoom in 增大 放大 字号 大字',
-      run: () => { emit('updatePreference', { font_size: nextSize.value }); emit('close') },
+      run: () => { emit('updatePreference', { font_size_px: nextPx, font_size: fontSizePxToPreset(nextPx) }); emit('close') },
     })
   }
-  if (curSizeIdx > 0) {
-    const prevSize = fontSizes[curSizeIdx - 1]!
+  if (curPx > FONT_SIZE_PX_MIN) {
+    const prevPx = Math.max(FONT_SIZE_PX_MIN, curPx - 1)
     items.push({
       id: 'font-size-down',
       group: '排版、字体与主题',
-      title: `减小正文字号（至「${prevSize.label}」）`,
+      title: `减小正文字号（至 ${prevPx}px）`,
       icon: Type,
       keywords: 'font size zoom out 减小 缩小 字号 小字',
-      run: () => { emit('updatePreference', { font_size: prevSize.value }); emit('close') },
+      run: () => { emit('updatePreference', { font_size_px: prevPx, font_size: fontSizePxToPreset(prevPx) }); emit('close') },
     })
   }
 

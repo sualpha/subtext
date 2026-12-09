@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import {
-  Bookmark as BookmarkIcon, BookOpen, ChevronLeft, ChevronRight, CornerUpLeft,
-  Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, MessageSquarePlus, MoreHorizontal, Sparkles, Type, X,
+  Bookmark as BookmarkIcon, BookOpen, ChevronDown, ChevronLeft, ChevronRight, CornerUpLeft,
+  Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, MessageSquarePlus,
+  MoreHorizontal, SkipBack, SkipForward, Sparkles, Type, X,
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
@@ -11,7 +12,7 @@ import {
 import { mediaDisplayTitle, type EpubMediaItem } from '../epubMedia'
 import {
   ANNOTATION_COLORS, chapterAt, documentMeta, formatCharCount, saveReadingAnnotation,
-  type AnnotationColor, type Book, type Catalog, type Match, type Page, type QuotedRange, type ReadingAnnotation, type TextRange,
+  type AnnotationColor, type Book, type Bookmark, type Catalog, type Chapter, type Match, type Page, type QuotedRange, type ReadingAnnotation, type TextRange,
 } from '../library'
 import { MAX_PASSAGE_SELECTION } from '../passage'
 import {
@@ -31,6 +32,10 @@ const props = defineProps<{
   catalog: Catalog | null
   selectedMatch: Match | null
   annotations: ReadingAnnotation[]
+  bookmarks?: Bookmark[]
+  bookmarkBusy?: boolean
+  bookmarkToast?: string
+  readingSettingsOpen?: boolean
   pageReferences: ReferenceLink[]
   pageMedia?: EpubMediaItem[]
   totalMediaCount?: number
@@ -49,8 +54,10 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   turnPage: [offset: number]
+  jumpToOffset: [offset: number]
   returnToReading: []
   openBookmarks: []
+  toggleQuickBookmark: [offset: number]
   openAnnotations: [selection: QuotedRange | null]
   annotationsChanged: [annotations: ReadingAnnotation[]]
   openReadingSettings: []
@@ -96,7 +103,23 @@ let lastScrollTop = 0
 let popoverScrollOrigin = 0
 const showToc = ref(false)
 const scrollVisibleOffset = ref<number | null>(null)
+const isScrubbing = ref(false)
+const scrubOffset = ref(0)
+const swipeHint = ref<{ dir: 'prev' | 'next'; label: string; progress: number; blocked: boolean } | null>(null)
 let controlledScrollTop: number | undefined
+let swipeAccumX = 0
+let swipeLocked = false
+let swipeCooldownUntil = 0
+let swipeResetTimer: number | undefined
+let swipeUnlockTimer: number | undefined
+let swipeHintClearTimer: number | undefined
+
+const readerTypographyStyle = computed(() => ({
+  '--reader-font-size': `${props.preferences.font_size_px}px`,
+  '--reader-line-height': String(props.preferences.line_height),
+  '--reader-para-gap': `${props.preferences.paragraph_spacing}em`,
+  '--reader-letter-spacing': `${props.preferences.letter_spacing}em`,
+}))
 
 const PAGE_SEGMENT_SIZE = 6000
 const currentSegment = computed(() => (props.page ? Math.floor(props.page.start_offset / PAGE_SEGMENT_SIZE) + 1 : 1))
@@ -167,6 +190,7 @@ type TextPart = {
   annotation: ReadingAnnotation | null
   refLink: ReferenceLink | null
   mediaBefore: EpubMediaItem[]
+  paraLeadBefore: boolean
 }
 
 const pageMediaByOffset = computed(() => {
@@ -218,7 +242,18 @@ const textParts = computed<TextPart[]>(() => {
   const inlineMediaOffsets = Array.from(pageMediaByOffset.value.keys()).filter(
     off => off >= page.start_offset && off < page.end_offset,
   )
-  if (!visibleAnnotations.length && !active && !visibleRefs.length && !inlineMediaOffsets.length) {
+  const paraGapEnabled = (props.preferences.paragraph_spacing ?? 0) > 0.001
+  const points = Array.from(page.text)
+  const pageStart = page.start_offset
+  const paraLeadOffsets = new Set<number>()
+  if (paraGapEnabled) {
+    for (let i = 1; i < points.length; i += 1) {
+      if (points[i - 1] === '\n' && points[i] !== '\n') {
+        paraLeadOffsets.add(pageStart + i)
+      }
+    }
+  }
+  if (!visibleAnnotations.length && !active && !visibleRefs.length && !inlineMediaOffsets.length && !paraLeadOffsets.size) {
     return [{
       start: page.start_offset,
       end: page.end_offset,
@@ -227,10 +262,11 @@ const textParts = computed<TextPart[]>(() => {
       annotation: null,
       refLink: null,
       mediaBefore: [],
+      paraLeadBefore: false,
     }]
   }
 
-  // 统一边界点正交切分：确保任意重叠的批注/命中高亮/文内引用/插图锚点零字符增删（INV-02）
+  // 统一边界点正交切分：确保任意重叠的批注/命中高亮/文内引用/插图锚点/段距撑杆零字符增删（INV-02）
   const cutSet = new Set<number>([page.start_offset, page.end_offset])
   if (active) {
     cutSet.add(active.start)
@@ -247,10 +283,11 @@ const textParts = computed<TextPart[]>(() => {
   for (const off of inlineMediaOffsets) {
     cutSet.add(off)
   }
+  for (const off of paraLeadOffsets) {
+    cutSet.add(off)
+  }
   const cuts = Array.from(cutSet).sort((a, b) => a - b)
 
-  const pageStart = page.start_offset
-  const points = Array.from(page.text)
   const parts: TextPart[] = []
   for (let i = 0; i + 1 < cuts.length; i += 1) {
     const s = cuts[i]!
@@ -270,6 +307,7 @@ const textParts = computed<TextPart[]>(() => {
       chosenAnn = matchingAnns[0]!.note
     }
     const refHit = visibleRefs.find(r => s >= r.start && e <= r.end)?.link ?? null
+    const mediaBefore = pageMediaByOffset.value.get(s) ?? []
     parts.push({
       start: s,
       end: e,
@@ -277,7 +315,8 @@ const textParts = computed<TextPart[]>(() => {
       active: isAct,
       annotation: chosenAnn,
       refLink: refHit,
-      mediaBefore: pageMediaByOffset.value.get(s) ?? [],
+      mediaBefore,
+      paraLeadBefore: paraLeadOffsets.has(s) && mediaBefore.length === 0,
     })
   }
   return parts
@@ -673,6 +712,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', handleGlobalPointerUp)
   window.removeEventListener('pointercancel', handleGlobalPointerUp)
   window.removeEventListener('keydown', handleReaderKeydown)
+  if (swipeResetTimer !== undefined) window.clearTimeout(swipeResetTimer)
+  if (swipeUnlockTimer !== undefined) window.clearTimeout(swipeUnlockTimer)
+  if (swipeHintClearTimer !== undefined) window.clearTimeout(swipeHintClearTimer)
 })
 watch([() => props.page, () => props.loading, () => props.book?.document_id], () => {
   selectionRange.value = null
@@ -683,6 +725,7 @@ watch([() => props.page, () => props.loading, () => props.book?.document_id], ()
   isPointerSelecting.value = false
   subbarDimmed.value = false
   lastScrollTop = 0
+  swipeAccumX = 0
 })
 
 function setScroll(top: number) {
@@ -736,7 +779,7 @@ function measureCharacters() {
     range.setStart(text.node, start - text.start)
     range.setEnd(text.node, end - text.start)
     const rects = Array.from(range.getClientRects())
-    return rects.find(rect => rect.width > 0) ?? rects.at(-1)
+    return rects.find(rect => rect.width > 0) ?? rects.at(-1) ?? range.getBoundingClientRect()
   }
 }
 
@@ -773,6 +816,228 @@ const progressPercent = computed(() => {
   if (!props.book || !props.page || !props.book.char_count) return 0
   return Math.min(100, Math.round((props.page.end_offset / props.book.char_count) * 100))
 })
+
+const currentViewportBookmark = computed<Bookmark | null>(() => {
+  const list = props.bookmarks ?? []
+  if (!list.length || !props.page) return null
+  const off = readingOffset.value
+  let best: Bookmark | null = null
+  let bestDist = Infinity
+  for (const bm of list) {
+    const dist = Math.abs(bm.start_offset - off)
+    if (dist <= 200 && dist < bestDist) {
+      best = bm
+      bestDist = dist
+    }
+  }
+  return best
+})
+
+function handleQuickBookmarkClick() {
+  if (!props.page || props.loading || props.bookmarkBusy) return
+  const target = currentViewportBookmark.value?.start_offset ?? visibleOffset() ?? readingOffset.value
+  emit('toggleQuickBookmark', target)
+}
+
+const orderedChapters = computed<Chapter[]>(() => {
+  const raw = props.catalog?.chapters ?? []
+  if (!raw.length) return []
+  const seen = new Set<number>()
+  const list: Chapter[] = []
+  for (const ch of raw) {
+    if (!seen.has(ch.start_offset)) {
+      seen.add(ch.start_offset)
+      list.push(ch)
+    }
+  }
+  return list.sort((a, b) => a.start_offset - b.start_offset)
+})
+
+const activeChapterIndex = computed(() => {
+  const list = orderedChapters.value
+  if (!list.length) return -1
+  const off = readingOffset.value
+  let idx = -1
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i]!.start_offset <= off) idx = i
+    else break
+  }
+  return idx
+})
+
+const prevChapter = computed<Chapter | null>(() => {
+  const idx = activeChapterIndex.value
+  if (idx > 0) return orderedChapters.value[idx - 1] ?? null
+  return null
+})
+
+const nextChapter = computed<Chapter | null>(() => {
+  const list = orderedChapters.value
+  if (!list.length) return null
+  const idx = activeChapterIndex.value
+  return idx + 1 < list.length ? list[idx + 1] ?? null : null
+})
+
+const hasChapters = computed(() => orderedChapters.value.length > 0)
+const canJumpPrev = computed(() =>
+  hasChapters.value ? prevChapter.value !== null : props.page?.previous_offset !== null && props.page?.previous_offset !== undefined,
+)
+const canJumpNext = computed(() =>
+  hasChapters.value ? nextChapter.value !== null : props.page?.next_offset !== null && props.page?.next_offset !== undefined,
+)
+
+function jumpPrevStep() {
+  if (props.loading || !props.page) return
+  if (hasChapters.value && prevChapter.value) {
+    emit('turnPage', prevChapter.value.start_offset)
+  } else if (!hasChapters.value && props.page.previous_offset !== null) {
+    emit('turnPage', props.page.previous_offset)
+  }
+}
+
+function jumpNextStep() {
+  if (props.loading || !props.page) return
+  if (hasChapters.value && nextChapter.value) {
+    emit('turnPage', nextChapter.value.start_offset)
+  } else if (!hasChapters.value && props.page.next_offset !== null) {
+    emit('turnPage', props.page.next_offset)
+  }
+}
+
+const maxBookOffset = computed(() => Math.max(1, (props.book?.char_count ?? 1) - 1))
+const displayedOffset = computed(() => (isScrubbing.value ? scrubOffset.value : readingOffset.value))
+const scrubPercentNum = computed(() => {
+  if (!props.book || props.book.char_count <= 1) return 0
+  return Math.max(0, Math.min(100, (displayedOffset.value / maxBookOffset.value) * 100))
+})
+const scrubPercentText = computed(() => {
+  const v = scrubPercentNum.value
+  if (v <= 0) return '0.0%'
+  if (v >= 99.95) return '100%'
+  return `${v.toFixed(1)}%`
+})
+const scrubPreviewChapter = computed(() => {
+  const ch = chapterAt(props.catalog, scrubOffset.value)
+  if (ch) return ch.title
+  return scrubOffset.value === 0 ? '书籍开头' : '正文'
+})
+const scrubPreviewSegment = computed(() => Math.floor(scrubOffset.value / PAGE_SEGMENT_SIZE) + 1)
+
+function onScrubInput(event: Event) {
+  const val = Number((event.target as HTMLInputElement).value)
+  if (!Number.isFinite(val)) return
+  isScrubbing.value = true
+  scrubOffset.value = Math.max(0, Math.min(maxBookOffset.value, Math.round(val)))
+}
+
+function onScrubChange(event: Event) {
+  const val = Number((event.target as HTMLInputElement).value)
+  isScrubbing.value = false
+  if (!Number.isFinite(val) || !props.book) return
+  const clamped = Math.max(0, Math.min(maxBookOffset.value, Math.round(val)))
+  emit('jumpToOffset', clamped)
+}
+
+const SWIPE_TRIGGER_PX = 95
+const SWIPE_HINT_DEADZONE = 18
+const SWIPE_IDLE_RESET_MS = 180
+const SWIPE_MIN_COOLDOWN_MS = 480
+
+function isHorizontallyScrollableTarget(target: EventTarget | null): boolean {
+  let el = target instanceof HTMLElement ? target : null
+  const boundary = scrollRegion.value
+  while (el && el !== boundary) {
+    if (el.scrollWidth > el.clientWidth + 2) {
+      const overflowX = window.getComputedStyle(el).overflowX
+      if (overflowX === 'auto' || overflowX === 'scroll') return true
+    }
+    el = el.parentElement
+  }
+  return false
+}
+
+function scheduleSwipeReset() {
+  if (swipeResetTimer !== undefined) window.clearTimeout(swipeResetTimer)
+  swipeResetTimer = window.setTimeout(() => {
+    swipeResetTimer = undefined
+    swipeAccumX = 0
+    if (swipeHintClearTimer === undefined) swipeHint.value = null
+    const remaining = swipeCooldownUntil - Date.now()
+    if (remaining <= 0) {
+      swipeLocked = false
+    } else {
+      if (swipeUnlockTimer !== undefined) window.clearTimeout(swipeUnlockTimer)
+      swipeUnlockTimer = window.setTimeout(() => {
+        swipeUnlockTimer = undefined
+        swipeLocked = false
+      }, remaining)
+    }
+  }, SWIPE_IDLE_RESET_MS)
+}
+
+function handleReaderWheel(event: WheelEvent) {
+  if (!props.book || !props.page || props.loading) return
+  if (popoverTarget.value || annotationPopoverTarget.value || isScrubbing.value) return
+  if (event.ctrlKey || event.metaKey || event.altKey) return
+  if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
+
+  const rawDx = event.deltaMode === 1 ? event.deltaX * 24 : event.deltaX
+  const rawDy = event.deltaMode === 1 ? event.deltaY * 24 : event.deltaY
+  const absX = Math.abs(rawDx)
+  const absY = Math.abs(rawDy)
+  // 仅响应明显的双指水平滑动，严防纵向滚屏误触
+  if (absX < 2 || absX <= absY * 1.5) return
+  if (isHorizontallyScrollableTarget(event.target)) return
+
+  event.preventDefault()
+  scheduleSwipeReset()
+  if (swipeLocked) return
+
+  if (swipeAccumX !== 0 && Math.sign(rawDx) !== Math.sign(swipeAccumX)) {
+    swipeAccumX = 0
+  }
+  swipeAccumX += rawDx
+
+  // macOS 自然滚动下双指左滑 deltaX > 0 → 下一章；右滑 deltaX < 0 → 上一章
+  const dir: 'prev' | 'next' = swipeAccumX > 0 ? 'next' : 'prev'
+  const canGo = dir === 'next' ? canJumpNext.value : canJumpPrev.value
+  const label = dir === 'next'
+    ? (hasChapters.value
+      ? (nextChapter.value ? `下一章 · ${nextChapter.value.title}` : '已是最后一章')
+      : (canGo ? '下一段' : '已是最后一段'))
+    : (hasChapters.value
+      ? (prevChapter.value ? `上一章 · ${prevChapter.value.title}` : '已是第一章')
+      : (canGo ? '上一段' : '已是第一段'))
+
+  const absAccum = Math.abs(swipeAccumX)
+  if (absAccum >= SWIPE_HINT_DEADZONE) {
+    if (swipeHintClearTimer !== undefined) {
+      window.clearTimeout(swipeHintClearTimer)
+      swipeHintClearTimer = undefined
+    }
+    swipeHint.value = {
+      dir,
+      label,
+      progress: Math.min(1, absAccum / SWIPE_TRIGGER_PX),
+      blocked: !canGo,
+    }
+  }
+
+  if (absAccum >= SWIPE_TRIGGER_PX) {
+    swipeLocked = true
+    swipeCooldownUntil = Date.now() + SWIPE_MIN_COOLDOWN_MS
+    swipeAccumX = 0
+    if (swipeHintClearTimer !== undefined) window.clearTimeout(swipeHintClearTimer)
+    swipeHintClearTimer = window.setTimeout(() => {
+      swipeHintClearTimer = undefined
+      swipeHint.value = null
+    }, canGo ? 260 : 480)
+    if (canGo) {
+      if (dir === 'next') jumpNextStep()
+      else jumpPrevStep()
+    }
+  }
+}
 
 defineExpose({
   getScroll: () => scrollRegion.value?.scrollTop ?? 0,
@@ -870,11 +1135,36 @@ defineExpose({
             <Sparkles aria-hidden="true" />{{ guideEnabled ? 'AI 导览 · 开' : 'AI 导览' }}
           </button>
           <span v-if="page" class="muted tabular" style="font-size: 11.5px;">
-            {{ progressPercent }}%
+            {{ scrubPercentText }}
           </span>
-          <button class="btn btn-sm btn-ghost" type="button" :disabled="!page || loading" @click="emit('openBookmarks')">
-            <BookmarkIcon aria-hidden="true" />书签
-          </button>
+        </div>
+
+        <div class="reader-subbar-right">
+          <span v-if="bookmarkToast" class="subbar-bookmark-toast" role="status">{{ bookmarkToast }}</span>
+          <div class="subbar-split-btn">
+            <button
+              class="btn btn-sm btn-ghost subbar-split-main"
+              :class="{ 'is-bookmarked': Boolean(currentViewportBookmark) }"
+              :aria-pressed="Boolean(currentViewportBookmark)"
+              type="button"
+              :disabled="!page || loading || bookmarkBusy"
+              :title="currentViewportBookmark ? '当前位置已落签，点击移除此书签' : '一键给当前阅读位置加书签'"
+              @click="handleQuickBookmarkClick"
+            >
+              <BookmarkIcon aria-hidden="true" />{{ currentViewportBookmark ? '已落签' : '书签' }}
+            </button>
+            <button
+              class="subbar-split-more"
+              type="button"
+              :disabled="!page || loading"
+              :title="`查看本书全部书签（共 ${bookmarks?.length ?? 0} 条）`"
+              aria-label="打开全部书签列表"
+              @click="emit('openBookmarks')"
+            >
+              <span v-if="bookmarks?.length" class="tabular">{{ bookmarks.length }}</span>
+              <ChevronDown aria-hidden="true" />
+            </button>
+          </div>
           <button
             v-if="(totalMediaCount ?? 0) > 0"
             class="btn btn-sm btn-ghost"
@@ -893,7 +1183,15 @@ defineExpose({
           >
             <Highlighter aria-hidden="true" />批注
           </button>
-          <button class="btn btn-sm btn-ghost" type="button" @click="emit('openReadingSettings')">
+          <button
+            class="btn btn-sm btn-ghost"
+            :class="{ 'is-active': readingSettingsOpen }"
+            :aria-pressed="Boolean(readingSettingsOpen)"
+            data-prefs-trigger="true"
+            type="button"
+            title="打开右侧实时预览排版抽屉"
+            @click="emit('openReadingSettings')"
+          >
             <Type aria-hidden="true" />排版
           </button>
         </div>
@@ -914,7 +1212,9 @@ defineExpose({
         :data-reader-font="preferences.font_size"
         :data-reader-spacing="preferences.line_spacing"
         :data-reader-width="preferences.page_width || 'standard'"
+        :style="readerTypographyStyle"
         @scroll.passive="reportScroll"
+        @wheel="handleReaderWheel"
       >
         <div v-if="!book" class="welcome-stage">
           <div class="welcome-card">
@@ -975,7 +1275,7 @@ defineExpose({
               @pointerdown="handleProsePointerDown"
               @dblclick="handleProseDblClick"
             >
-              <p class="reading-text"><template v-for="part in textParts" :key="part.start"><span v-for="media in part.mediaBefore" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span><span v-if="part.refLink" class="corpus-ref-link" :class="[part.refLink.ref_kind === 'footnote' ? 'is-footnote' : 'is-chapter-ref', { 'active-passage': part.active, 'annotation-highlight': Boolean(part.annotation) && !part.active, 'has-note': Boolean(part.annotation?.body) }]" :data-ann-color="part.annotation?.color || undefined" role="button" tabindex="0" :data-ref-id="part.refLink.ref_id" :title="part.refLink.target_label" @click="openReferencePopover(part.refLink, $event)" @keydown.enter.prevent="openReferencePopover(part.refLink, $event)" @keydown.space.prevent="openReferencePopover(part.refLink, $event)">{{ part.text }}</span><mark v-else-if="part.active" class="active-passage" :class="{ 'annotation-highlight': Boolean(part.annotation), 'has-note': Boolean(part.annotation?.body) }" :data-ann-color="part.annotation?.color || undefined" tabindex="-1" @click="part.annotation && openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><mark v-else-if="part.annotation" class="annotation-highlight is-interactive" :class="{ 'has-note': Boolean(part.annotation.body) }" :data-ann-color="part.annotation.color || 'jade'" :title="part.annotation.body ? `个人批注：${part.annotation.body.slice(0, 60)}` : '点击查看或编辑高亮与批注'" @click="openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><span v-else>{{ part.text }}</span></template><span v-for="media in trailingPageMedia" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span></p>
+              <p class="reading-text"><template v-for="part in textParts" :key="part.start"><span v-for="media in part.mediaBefore" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span><span v-if="part.paraLeadBefore" class="corpus-para-lead" data-non-corpus="true" aria-hidden="true"></span><span v-if="part.refLink" class="corpus-ref-link" :class="[part.refLink.ref_kind === 'footnote' ? 'is-footnote' : 'is-chapter-ref', { 'active-passage': part.active, 'annotation-highlight': Boolean(part.annotation) && !part.active, 'has-note': Boolean(part.annotation?.body) }]" :data-ann-color="part.annotation?.color || undefined" role="button" tabindex="0" :data-ref-id="part.refLink.ref_id" :title="part.refLink.target_label" @click="openReferencePopover(part.refLink, $event)" @keydown.enter.prevent="openReferencePopover(part.refLink, $event)" @keydown.space.prevent="openReferencePopover(part.refLink, $event)">{{ part.text }}</span><mark v-else-if="part.active" class="active-passage" :class="{ 'annotation-highlight': Boolean(part.annotation), 'has-note': Boolean(part.annotation?.body) }" :data-ann-color="part.annotation?.color || undefined" tabindex="-1" @click="part.annotation && openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><mark v-else-if="part.annotation" class="annotation-highlight is-interactive" :class="{ 'has-note': Boolean(part.annotation.body) }" :data-ann-color="part.annotation.color || 'jade'" :title="part.annotation.body ? `个人批注：${part.annotation.body.slice(0, 60)}` : '点击查看或编辑高亮与批注'" @click="openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><span v-else>{{ part.text }}</span></template><span v-for="media in trailingPageMedia" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span></p>
             </div>
 
             <nav class="reader-pager" aria-label="分段翻页">
@@ -1008,6 +1308,82 @@ defineExpose({
           </template>
         </article>
       </main>
+
+      <!-- 触控板双指左滑/右滑切章反馈胶囊 -->
+      <div
+        v-if="swipeHint"
+        class="reader-swipe-hint"
+        :class="[`is-${swipeHint.dir}`, { 'is-ready': swipeHint.progress >= 1 && !swipeHint.blocked, 'is-blocked': swipeHint.blocked }]"
+        :style="{ opacity: Math.max(0.45, swipeHint.progress) }"
+        role="status"
+        data-non-corpus="true"
+      >
+        <ChevronLeft v-if="swipeHint.dir === 'prev'" aria-hidden="true" />
+        <span class="reader-swipe-hint-label">{{ swipeHint.label }}</span>
+        <ChevronRight v-if="swipeHint.dir === 'next'" aria-hidden="true" />
+      </div>
+
+      <!-- 底部章节进度跳转条（支持上一章/下一章直跳、拖拽实时预览章节名并保留原位置返回） -->
+      <footer
+        v-if="book && page"
+        class="reader-progress-dock"
+        :class="{ 'is-dimmed': subbarDimmed && !isScrubbing, 'is-scrubbing': isScrubbing }"
+        aria-label="章节进度跳转栏"
+        data-non-corpus="true"
+      >
+        <button
+          class="progress-chap-btn"
+          type="button"
+          :disabled="loading || !canJumpPrev"
+          :title="hasChapters ? (prevChapter ? `上一章：${prevChapter.title}` : '已是第一章') : '上一段'"
+          :aria-label="hasChapters ? '上一章' : '上一段'"
+          @click="jumpPrevStep"
+        >
+          <SkipBack aria-hidden="true" /><span>{{ hasChapters ? '上一章' : '上一段' }}</span>
+        </button>
+
+        <div class="progress-scrubber-wrap">
+          <div
+            v-if="isScrubbing"
+            class="progress-scrub-tooltip"
+            :style="{ '--scrub-pct': `${scrubPercentNum.toFixed(1)}%` }"
+            role="status"
+          >
+            <span class="progress-scrub-chapter">{{ scrubPreviewChapter }}</span>
+            <span class="progress-scrub-meta tabular">{{ scrubPercentText }} · 第 {{ scrubPreviewSegment }} / {{ totalSegments }} 段</span>
+          </div>
+          <input
+            class="progress-scrubber"
+            type="range"
+            :min="0"
+            :max="maxBookOffset"
+            :value="displayedOffset"
+            :disabled="loading || book.char_count <= 1"
+            :style="{ '--scrub-pct': `${scrubPercentNum.toFixed(1)}%` }"
+            aria-label="拖动跳转全书阅读进度"
+            @input="onScrubInput"
+            @change="onScrubChange"
+          />
+        </div>
+
+        <button
+          class="progress-chap-btn"
+          type="button"
+          :disabled="loading || !canJumpNext"
+          :title="hasChapters ? (nextChapter ? `下一章：${nextChapter.title}` : '已是最后一章') : '下一段'"
+          :aria-label="hasChapters ? '下一章' : '下一段'"
+          @click="jumpNextStep"
+        >
+          <span>{{ hasChapters ? '下一章' : '下一段' }}</span><SkipForward aria-hidden="true" />
+        </button>
+
+        <span
+          class="progress-dock-readout tabular"
+          :title="`第 ${currentSegment} / ${totalSegments} 段 · 当前进度 ${scrubPercentText}`"
+        >
+          {{ currentSegment }}/{{ totalSegments }} 段 · {{ scrubPercentText }}
+        </span>
+      </footer>
 
       <!-- 唯一统一选区浮动操作栏（松手后浮现；短选区高频外露查词/百科/AI语境/批注，长选区优先无遮罩带入右侧研究） -->
       <div

@@ -9,7 +9,7 @@ const props = defineProps<{
   catalog: Catalog | null
   offset: number
 }>()
-const emit = defineEmits<{ close: []; jump: [bookmark: Bookmark] }>()
+const emit = defineEmits<{ close: []; jump: [bookmark: Bookmark]; changed: [bookmarks: Bookmark[]] }>()
 const bookmarks = ref<Bookmark[]>([])
 const loading = ref(true)
 const changing = ref(false)
@@ -17,6 +17,7 @@ const error = ref('')
 
 async function refresh() {
   bookmarks.value = await listBookmarks(props.documentId)
+  emit('changed', bookmarks.value)
 }
 
 async function load() {

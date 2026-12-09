@@ -1,4 +1,5 @@
 import json
+import math
 import sqlite3
 import sys
 from contextlib import closing
@@ -20,14 +21,35 @@ DEFAULT_READING_PREFERENCES = {
     "font_family": "songti",
     "custom_font_name": "",
     "page_width": "standard",
+    "font_size_px": 18.0,
+    "line_height": 1.9,
+    "paragraph_spacing": 0.4,
+    "letter_spacing": 0.015,
+}
+FONT_SIZE_TO_PX = {
+    "small": 15.5,
+    "standard": 18.0,
+    "large": 20.5,
+    "extra-large": 23.5,
+}
+LINE_SPACING_TO_RATIO = {
+    "compact": 1.65,
+    "standard": 1.9,
+    "relaxed": 2.2,
 }
 REQUIRED_PREFERENCE_KEYS = ("font_size", "line_spacing", "theme")
 READING_PREFERENCE_OPTIONS = {
     "font_size": {"small", "standard", "large", "extra-large"},
     "line_spacing": {"compact", "standard", "relaxed"},
-    "theme": {"paper", "light", "dark"},
+    "theme": {"paper", "light", "parchment", "celadon", "slate", "dark"},
     "font_family": {"songti", "lxgw-wenkai", "heiti", "kaiti", "fangsong", "system_custom"},
     "page_width": {"narrow", "standard", "wide"},
+}
+NUMERIC_PREFERENCE_SPECS = {
+    "font_size_px": (13.0, 30.0, 1),
+    "line_height": (1.3, 2.5, 2),
+    "paragraph_spacing": (0.0, 1.5, 2),
+    "letter_spacing": (0.0, 0.15, 3),
 }
 ANNOTATION_COLOR_LABELS = {
     "jade": "人物线索 / 伏笔",
@@ -48,6 +70,15 @@ def is_valid_custom_font_name(value):
     if trimmed and trimmed[0] in (".", "@", "#"):
         return False
     return not any(ch in UNSAFE_FONT_CHARS or ord(ch) < 32 for ch in trimmed)
+
+
+def parse_preference_float(raw, minimum, maximum, precision):
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if not math.isfinite(value) or value < minimum or value > maximum:
+        return None
+    return round(value, precision)
 
 
 class ReadingStateError(Exception):
@@ -88,7 +119,11 @@ def prepare_tables(db):
             theme TEXT NOT NULL,
             font_family TEXT NOT NULL DEFAULT 'songti',
             custom_font_name TEXT NOT NULL DEFAULT '',
-            page_width TEXT NOT NULL DEFAULT 'standard'
+            page_width TEXT NOT NULL DEFAULT 'standard',
+            font_size_px REAL,
+            line_height REAL,
+            paragraph_spacing REAL NOT NULL DEFAULT 0.4,
+            letter_spacing REAL NOT NULL DEFAULT 0.015
         );
     """)
     ann_cols = {r[1] for r in db.execute("PRAGMA table_info(reading_annotations)").fetchall()}
@@ -101,6 +136,14 @@ def prepare_tables(db):
         db.execute("ALTER TABLE reading_preferences ADD COLUMN custom_font_name TEXT NOT NULL DEFAULT ''")
     if "page_width" not in pref_cols:
         db.execute("ALTER TABLE reading_preferences ADD COLUMN page_width TEXT NOT NULL DEFAULT 'standard'")
+    if "font_size_px" not in pref_cols:
+        db.execute("ALTER TABLE reading_preferences ADD COLUMN font_size_px REAL")
+    if "line_height" not in pref_cols:
+        db.execute("ALTER TABLE reading_preferences ADD COLUMN line_height REAL")
+    if "paragraph_spacing" not in pref_cols:
+        db.execute("ALTER TABLE reading_preferences ADD COLUMN paragraph_spacing REAL NOT NULL DEFAULT 0.4")
+    if "letter_spacing" not in pref_cols:
+        db.execute("ALTER TABLE reading_preferences ADD COLUMN letter_spacing REAL NOT NULL DEFAULT 0.015")
 
 
 def is_offset(offset, char_count):
@@ -221,7 +264,9 @@ def update_annotations(db, request, scope, char_count):
 
 def load_preferences(db):
     row = db.execute(
-        "SELECT font_size, line_spacing, theme, font_family, custom_font_name, page_width FROM reading_preferences WHERE id = 1"
+        """SELECT font_size, line_spacing, theme, font_family, custom_font_name, page_width,
+                  font_size_px, line_height, paragraph_spacing, letter_spacing
+           FROM reading_preferences WHERE id = 1"""
     ).fetchone()
     if row is None:
         return DEFAULT_READING_PREFERENCES.copy()
@@ -233,6 +278,16 @@ def load_preferences(db):
     prefs["custom_font_name"] = raw_custom.strip()
     if prefs["font_family"] == "system_custom" and not prefs["custom_font_name"]:
         prefs["font_family"] = DEFAULT_READING_PREFERENCES["font_family"]
+
+    fallback_numeric = {
+        "font_size_px": FONT_SIZE_TO_PX.get(prefs["font_size"], DEFAULT_READING_PREFERENCES["font_size_px"]),
+        "line_height": LINE_SPACING_TO_RATIO.get(prefs["line_spacing"], DEFAULT_READING_PREFERENCES["line_height"]),
+        "paragraph_spacing": DEFAULT_READING_PREFERENCES["paragraph_spacing"],
+        "letter_spacing": DEFAULT_READING_PREFERENCES["letter_spacing"],
+    }
+    for key, (minimum, maximum, precision) in NUMERIC_PREFERENCE_SPECS.items():
+        parsed = parse_preference_float(row[key], minimum, maximum, precision)
+        prefs[key] = parsed if parsed is not None else fallback_numeric[key]
     return prefs
 
 
@@ -254,16 +309,42 @@ def save_preferences(db, preferences):
     values["custom_font_name"] = raw_custom.strip()
     if values["font_family"] == "system_custom" and not values["custom_font_name"]:
         raise ReadingStateError("请选择一款本机已安装的字体。")
+
+    fallback_numeric = {
+        "font_size_px": FONT_SIZE_TO_PX[values["font_size"]],
+        "line_height": LINE_SPACING_TO_RATIO[values["line_spacing"]],
+        "paragraph_spacing": DEFAULT_READING_PREFERENCES["paragraph_spacing"],
+        "letter_spacing": DEFAULT_READING_PREFERENCES["letter_spacing"],
+    }
+    for key, (minimum, maximum, precision) in NUMERIC_PREFERENCE_SPECS.items():
+        if key not in preferences or preferences[key] is None:
+            values[key] = fallback_numeric[key]
+        else:
+            parsed = parse_preference_float(preferences[key], minimum, maximum, precision)
+            if parsed is None:
+                raise ReadingStateError("阅读设置无效。")
+            values[key] = parsed
+
     db.execute("""
-        INSERT INTO reading_preferences (id, font_size, line_spacing, theme, font_family, custom_font_name, page_width)
-        VALUES (1, :font_size, :line_spacing, :theme, :font_family, :custom_font_name, :page_width)
+        INSERT INTO reading_preferences (
+            id, font_size, line_spacing, theme, font_family, custom_font_name, page_width,
+            font_size_px, line_height, paragraph_spacing, letter_spacing
+        )
+        VALUES (
+            1, :font_size, :line_spacing, :theme, :font_family, :custom_font_name, :page_width,
+            :font_size_px, :line_height, :paragraph_spacing, :letter_spacing
+        )
         ON CONFLICT (id) DO UPDATE SET
             font_size = excluded.font_size,
             line_spacing = excluded.line_spacing,
             theme = excluded.theme,
             font_family = excluded.font_family,
             custom_font_name = excluded.custom_font_name,
-            page_width = excluded.page_width
+            page_width = excluded.page_width,
+            font_size_px = excluded.font_size_px,
+            line_height = excluded.line_height,
+            paragraph_spacing = excluded.paragraph_spacing,
+            letter_spacing = excluded.letter_spacing
     """, values)
     return values
 

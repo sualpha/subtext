@@ -7,7 +7,7 @@ import { computed, ref } from 'vue'
 import type { BookCoverEntry } from '../bookCovers'
 import { documentFormatName, formatCharCount, type Book } from '../library'
 import { sortBooks, splitBookTitle, type BookTaskBadge } from '../libraryShelf'
-import type { ReadingPreferences } from '../readingPreferences'
+import { getThemeMeta, isDarkTheme, type ReadingPreferences } from '../readingPreferences'
 import BookCover from './BookCover.vue'
 
 export interface TaskDockSummary {
@@ -97,11 +97,7 @@ const hiddenCount = computed(() =>
   normalizedQuery.value ? 0 : Math.max(0, orderedBooks.value.length - visibleBooks.value.length),
 )
 
-const themeLabel = computed(() => ({
-  paper: '宣纸',
-  light: '素白',
-  dark: '墨韵',
-}[props.theme]))
+const themeLabel = computed(() => getThemeMeta(props.theme).label)
 
 function bookTooltip(item: Book): string {
   const parts = [item.title]
@@ -129,7 +125,7 @@ function bookTooltip(item: Book): string {
         :aria-label="`切换阅读主题，当前${themeLabel}`"
         @click="$emit('cycleTheme')"
       >
-        <Moon v-if="theme === 'dark'" aria-hidden="true" />
+        <Moon v-if="isDarkTheme(theme)" aria-hidden="true" />
         <Sun v-else aria-hidden="true" />
       </button>
     </div>
@@ -356,6 +352,7 @@ function bookTooltip(item: Book): string {
         </button>
         <button
           class="btn btn-icon-sm btn-ghost"
+          data-prefs-trigger="true"
           type="button"
           title="阅读排版设置"
           aria-label="阅读排版"
