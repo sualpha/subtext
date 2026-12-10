@@ -1273,6 +1273,9 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 .workspace-column.is-immersive-reading .reader-pane {
   padding-top: 54px;
 }
+.workspace-column.is-immersive-reading .toc-drawer {
+  padding-top: 36px;
+}
 .workspace-column.is-immersive-reading .return-banner {
   margin-top: 36px;
 }

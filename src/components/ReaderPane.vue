@@ -630,6 +630,11 @@ function handleReaderKeydown(e: KeyboardEvent) {
       clearSelectionAndPopover()
       return
     }
+    if (showToc.value) {
+      e.preventDefault()
+      showToc.value = false
+      return
+    }
   }
   if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'd') {
     if (document.querySelector('[role="dialog"]')) return
@@ -828,6 +833,15 @@ const currentViewportBookmark = computed<Bookmark | null>(() => {
   const offset = scrollVisibleOffset.value ?? props.page.start_offset
   return props.bookmarks?.find(bookmark => bookmark.start_offset === offset) ?? null
 })
+
+function handleMainWrapClick(event: MouseEvent) {
+  if (!showToc.value) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('[data-toc-toggle="true"]')) return
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+  showToc.value = false
+}
 
 function handleQuickBookmarkClick() {
   if (!props.page || props.loading || props.bookmarkBusy) return
@@ -1097,7 +1111,7 @@ defineExpose({
       </div>
     </aside>
 
-    <div ref="readerMainWrap" class="reader-main-wrap">
+    <div ref="readerMainWrap" class="reader-main-wrap" @click="handleMainWrapClick">
       <div
         v-if="book"
         data-tour="reader-subbar"
@@ -1112,6 +1126,7 @@ defineExpose({
           <button
             v-if="catalog?.chapters.length"
             class="btn btn-sm btn-ghost"
+            data-toc-toggle="true"
             :aria-pressed="showToc"
             type="button"
             @click="showToc = !showToc"
