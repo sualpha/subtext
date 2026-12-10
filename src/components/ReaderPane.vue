@@ -54,6 +54,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   turnPage: [offset: number]
+  jumpChapter: [offset: number]
   jumpToOffset: [offset: number]
   returnToReading: []
   openBookmarks: []
@@ -732,6 +733,7 @@ function setScroll(top: number) {
   if (!scrollRegion.value) return
   scrollRegion.value.scrollTop = top
   controlledScrollTop = scrollRegion.value.scrollTop
+  if (controlledScrollTop === 0) scrollVisibleOffset.value = props.page?.start_offset ?? null
 }
 
 function reportScroll() {
@@ -804,7 +806,11 @@ function visibleOffset() {
 
 function scrollToOffset(offset: number) {
   const region = scrollRegion.value
-  if (!region || !props.page || offset <= props.page.start_offset) return false
+  if (!region || !props.page || offset < props.page.start_offset) return false
+  if (offset === props.page.start_offset) {
+    setScroll(0)
+    return true
+  }
   scrollVisibleOffset.value = offset // 概览打开期间阅读页可能隐藏，仍要记录已加载的续读码点。
   const bounds = measureCharacters()?.(offset - props.page.start_offset)
   if (!bounds) return false
@@ -818,25 +824,16 @@ const progressPercent = computed(() => {
 })
 
 const currentViewportBookmark = computed<Bookmark | null>(() => {
-  const list = props.bookmarks ?? []
-  if (!list.length || !props.page) return null
-  const off = readingOffset.value
-  let best: Bookmark | null = null
-  let bestDist = Infinity
-  for (const bm of list) {
-    const dist = Math.abs(bm.start_offset - off)
-    if (dist <= 200 && dist < bestDist) {
-      best = bm
-      bestDist = dist
-    }
-  }
-  return best
+  if (!props.page) return null
+  const offset = scrollVisibleOffset.value ?? props.page.start_offset
+  return props.bookmarks?.find(bookmark => bookmark.start_offset === offset) ?? null
 })
 
 function handleQuickBookmarkClick() {
   if (!props.page || props.loading || props.bookmarkBusy) return
-  const target = currentViewportBookmark.value?.start_offset ?? visibleOffset() ?? readingOffset.value
-  emit('toggleQuickBookmark', target)
+  const offset = visibleOffset() ?? props.page.start_offset
+  scrollVisibleOffset.value = offset
+  emit('toggleQuickBookmark', offset)
 }
 
 const orderedChapters = computed<Chapter[]>(() => {
@@ -889,7 +886,7 @@ const canJumpNext = computed(() =>
 function jumpPrevStep() {
   if (props.loading || !props.page) return
   if (hasChapters.value && prevChapter.value) {
-    emit('turnPage', prevChapter.value.start_offset)
+    emit('jumpChapter', prevChapter.value.start_offset)
   } else if (!hasChapters.value && props.page.previous_offset !== null) {
     emit('turnPage', props.page.previous_offset)
   }
@@ -898,7 +895,7 @@ function jumpPrevStep() {
 function jumpNextStep() {
   if (props.loading || !props.page) return
   if (hasChapters.value && nextChapter.value) {
-    emit('turnPage', nextChapter.value.start_offset)
+    emit('jumpChapter', nextChapter.value.start_offset)
   } else if (!hasChapters.value && props.page.next_offset !== null) {
     emit('turnPage', props.page.next_offset)
   }
@@ -1080,7 +1077,7 @@ defineExpose({
           class="toc-item"
           :class="{ active: !currentChapter }"
           :disabled="loading"
-          @click="emit('turnPage', 0)"
+          @click="emit('jumpChapter', 0)"
         >
           书籍开头
         </button>
@@ -1093,7 +1090,7 @@ defineExpose({
           :class="{ active: currentChapter?.start_offset === chapter.start_offset && currentChapter?.title === chapter.title && currentChapter?.level === chapter.level }"
           :style="{ paddingLeft: `${10 + Math.min(chapter.level - 1, 5) * 12}px` }"
           :disabled="loading"
-          @click="emit('turnPage', chapter.start_offset)"
+          @click="emit('jumpChapter', chapter.start_offset)"
         >
           {{ chapter.title }}
         </button>

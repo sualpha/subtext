@@ -38,6 +38,11 @@ export const VISUAL_FORM_MAP: Record<TopicVisualForm, VisualFormMeta> = Object.f
 ) as Record<TopicVisualForm, VisualFormMeta>
 
 export interface TopicMapEvidence {
+  document_id?: string
+  source_kind?: 'work' | 'reference'
+  ref_id?: string | null
+  snapshot_hash?: string
+  work_title?: string
   start_offset: number
   end_offset: number
   quote_hash: string

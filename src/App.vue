@@ -761,6 +761,10 @@ async function openBook(document: Book, force = false) {
   progressError.value = ''
   positionDirty = false
   knownPosition = null
+  if (book.value?.document_id !== document.document_id) {
+    focusedStudy.value = undefined
+    focusedWikiTarget.value = null
+  }
   book.value = document
   annotations.value = []
   bookmarks.value = []
@@ -819,11 +823,28 @@ async function turnPage(offset: number) {
   storeReadingPosition()
   if (await openPage(offset)) {
     selectedMatch.value = null
-    returnPosition.value = null
     await nextTick()
     positionDirty = true
     storeReadingPosition()
   }
+}
+
+async function jumpToChapter(offset: number) {
+  if (!page.value || reading.value) return
+  storeReadingPosition()
+  const previous = returnPosition.value
+  returnPosition.value ??= {
+    page: page.value,
+    scrollTop: reader.value?.getScroll() ?? 0,
+    offset: reader.value?.visibleOffset(),
+    typographyRevision,
+  }
+  const savedReturn = returnPosition.value
+  if (!(await openPage(offset))) {
+    if (!previous && returnPosition.value === savedReturn) returnPosition.value = null
+    return
+  }
+  selectedMatch.value = null
 }
 
 async function jumpToOffset(targetOffset: number) {
@@ -923,6 +944,7 @@ async function citeFromSidebar(payload: { start_offset: number; end_offset: numb
     if (!targetBook) return
     await openBook(targetBook)
   }
+  if (book.value?.document_id !== payload.documentId) return
   await goToMatch({
     start_offset: payload.start_offset,
     end_offset: payload.end_offset,
@@ -1408,18 +1430,13 @@ function previewReadingPreferences(preferences: ReadingPreferences, fontStack?: 
   void applyReadingPreferences(preferences, false, fontStack)
 }
 
-function handleReadingPreferencesSaved(preferences: ReadingPreferences) {
-  readingPreferences.value = normalizeReadingPreferences(preferences)
-  readingPreferencesLoadFailed.value = false
-}
-
 function toggleReadingSettingsDrawer() {
   dialog.value = dialog.value === 'reading-settings' ? null : 'reading-settings'
 }
 
 async function updateReadingPreferencePatch(patch: Partial<ReadingPreferences>) {
   const updated = normalizeReadingPreferences({ ...readingPreferences.value, ...patch })
-  await applyReadingPreferences(updated, false)
+  void applyReadingPreferences(updated, false)
   try {
     await saveReadingPreferences(updated)
   } catch {
@@ -1447,17 +1464,8 @@ function handleCommandPaletteCompanion(mode: 'ai' | 'search' | 'toggle' | 'toggl
 
 function handleCommandPaletteJumpChapter(offset: number) {
   shelfOpen.value = false
-  if (activeTab.value === 'reader' && page.value) {
-    storeReadingPosition()
-    returnPosition.value ??= {
-      page: page.value,
-      scrollTop: reader.value?.getScroll() ?? 0,
-      offset: reader.value?.visibleOffset(),
-      typographyRevision,
-    }
-  }
   activeTab.value = 'reader'
-  void turnPage(offset)
+  void jumpToChapter(offset)
 }
 
 function handleCommandPaletteExactSearch(q: string) {
@@ -1609,15 +1617,38 @@ async function startWorkspaceWikiCompile(input: Parameters<typeof startLlmWikiCo
   } // 其余生命周期由轮询管理。
 } // 任务中心和两个视图使用同一入口。
 
-async function startCurrentWikiCompile() { // 从概览或侧栏启动本书预编译。
-  const documentId = book.value?.document_id // 获取当前打开的原文快照。
-  if (!documentId || wikiCompile.value) return // 快速连点只发起一个任务。
-  try { // 保留两处快捷入口的按次授权。
-    await startWorkspaceWikiCompile({ documentId, authorized: true }) // 通过共享入口发起。
-  } catch (error) { // 快捷入口通过任务结果显示错误。
-    wikiCompileOutcome.value = { documentId, status: { state: 'failed', error: errorMessage(error) } } // 错误仅展示在对应作品。
-  } // 任务启动成功后由轮询反馈进度。
-} // 两处按钮复用同一操作。
+const wikiCompilePreview = ref<Awaited<ReturnType<typeof previewLlmWikiCompile>> & { documentId: string; title: string }>()
+const wikiCompilePreviewLoading = ref(false)
+
+async function startCurrentWikiCompile() {
+  const current = book.value
+  if (!current || wikiCompile.value || wikiCompilePreviewLoading.value) return
+  wikiCompilePreviewLoading.value = true
+  try {
+    const preview = await previewLlmWikiCompile(current.document_id)
+    if (book.value?.document_id === current.document_id) {
+      wikiCompilePreview.value = { ...preview, documentId: current.document_id, title: current.title }
+    }
+  } catch (error) {
+    wikiCompileOutcome.value = { documentId: current.document_id, status: { state: 'failed', error: errorMessage(error) } }
+  } finally {
+    wikiCompilePreviewLoading.value = false
+  }
+}
+
+async function confirmWikiCompile() {
+  const preview = wikiCompilePreview.value
+  if (!preview || preview.engine_error || !preview.chapter_indices.length || wikiCompile.value) return
+  try {
+    await startWorkspaceWikiCompile({
+      documentId: preview.documentId, chapterIndices: preview.chapter_indices,
+      previewId: preview.preview_id, authorized: true,
+    })
+    wikiCompilePreview.value = undefined
+  } catch (error) {
+    wikiCompilePreview.value = { ...preview, engine_error: errorMessage(error) }
+  }
+}
 
 async function stopWorkspaceWikiCompile() { // 两处停止按钮指向同一个任务。
   const current = wikiCompile.value // 保存发出停止请求时的任务状态。
@@ -2327,6 +2358,7 @@ onBeforeUnmount(() => {
             :guide-partial="guideLoading ? guidePartial : null"
             :guide-error="guideError"
             @turn-page="turnPage"
+            @jump-chapter="jumpToChapter"
             @jump-to-offset="jumpToOffset"
             @return-to-reading="returnToReading"
             @open-bookmarks="openBookmarks"
@@ -2357,6 +2389,7 @@ onBeforeUnmount(() => {
 
           <MyResearchPane
             v-if="activeTab === 'research'"
+            :key="book.document_id"
             :book="book"
             :catalog="catalog"
             :annotations="annotations"
@@ -2365,6 +2398,10 @@ onBeforeUnmount(() => {
             :current-offset="page?.start_offset ?? 0"
             :initial-study-id="focusedStudy"
             :initial-wiki-target="focusedWikiTarget"
+            :wiki-compile="wikiCompile"
+            :wiki-compile-outcome="wikiCompileOutcome"
+            @start-wiki-compile="startCurrentWikiCompile"
+            @stop-wiki-compile="stopWorkspaceWikiCompile"
             @cite="citePassage"
             @recheck="openRecheck"
             @jump-annotation="jumpToAnnotation"
@@ -2493,7 +2530,6 @@ onBeforeUnmount(() => {
       :load-failed="readingPreferencesLoadFailed"
       @close="dialog = null"
       @preview="previewReadingPreferences"
-      @saved="handleReadingPreferencesSaved"
     />
     <OnboardingGuide
       v-if="dialog === 'onboarding'"
@@ -2577,6 +2613,21 @@ onBeforeUnmount(() => {
           {{ guideConfirmIsReconfirm ? '确认并继续' : '确认开启本页导览' }}
         </button>
       </div>
+    </DialogFrame>
+
+    <DialogFrame v-if="wikiCompilePreview" title="确认 Wiki 预编译" :busy="!!wikiCompile"
+      @close="wikiCompilePreview = undefined">
+      <p>《{{ wikiCompilePreview.title }}》</p>
+      <template v-if="wikiCompilePreview.chapter_indices.length">
+        <p class="field-help">本次章节 {{ wikiCompilePreview.chapter_indices.join('、') }}</p>
+        <p class="field-help">目标模型 {{ [wikiCompilePreview.provider, wikiCompilePreview.model, wikiCompilePreview.endpoint].filter(Boolean).join(' · ') || '未配置' }}</p>
+        <p>确认后将把上述章节中构建所需的原文片段发送给此模型。</p>
+      </template>
+      <p v-else>当前快照没有待编译章节。</p>
+      <p v-if="wikiCompilePreview.engine_error" class="callout callout-danger" role="alert">{{ wikiCompilePreview.engine_error }}</p>
+      <button type="button" class="btn btn-primary"
+        :disabled="!!wikiCompile || !!wikiCompilePreview.engine_error || !wikiCompilePreview.chapter_indices.length"
+        @click="confirmWikiCompile">确认发送并编译</button>
     </DialogFrame>
 
     <DialogFrame v-if="taskReview" :title="`确认${agentTaskLabels[taskReview.kind]}`"

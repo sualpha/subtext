@@ -189,7 +189,7 @@ pub fn start_llm_wiki_compile(
     document_id: String,
     chapter_indices: Option<Vec<u32>>,
     focus_aspect: Option<String>,
-    preview_id: Option<String>,
+    preview_id: String,
     resume_task_id: Option<String>,
     authorized: bool,
 ) -> Result<u64, String> {

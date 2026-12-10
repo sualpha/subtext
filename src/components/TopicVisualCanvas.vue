@@ -2283,7 +2283,7 @@ onBeforeUnmount(() => {
             </section>
 
             <section v-if="selectedNode.evidence?.length" class="tm-detail-section">
-              <div class="tm-detail-sec-title">原著依据（{{ selectedNode.evidence.length }} 处，点击直达正文）</div>
+              <div class="tm-detail-sec-title">引用依据（{{ selectedNode.evidence.length }} 处）</div>
               <div class="tm-detail-ev-list">
                 <button
                   v-for="(ev, idx) in selectedNode.evidence"
@@ -2295,7 +2295,7 @@ onBeforeUnmount(() => {
                 >
                   <div class="tm-detail-ev-top">
                     <BookOpen aria-hidden="true" />
-                    <span class="tm-detail-ev-ch">{{ ev.chapter_title || '原文片段' }}</span>
+                    <span class="tm-detail-ev-ch">{{ ev.source_kind === 'reference' ? (ev.work_title || '外部考据') : (ev.chapter_title || '原文片段') }}</span>
                   </div>
                   <span class="tm-detail-ev-quote">「{{ ev.quote }}」</span>
                 </button>

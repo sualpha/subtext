@@ -814,7 +814,7 @@ async def _cancellable_compile_llm_wiki(db_path, document_id, chapter_indices, f
     with closing(sqlite3.connect(db_path, timeout=30)) as db:
         db.row_factory = sqlite3.Row
         preview, routed = _wiki_compile_preview(db, document_id, chapter_indices, focus_aspect)
-        if preview_id is not None and preview["preview_id"] != preview_id:
+        if preview["preview_id"] != preview_id:
             raise WikiTopicError("Wiki 预编译范围或模型配置已变化，请重新确认。")
         if not preview["chapter_indices"]:  # 全部覆盖时直接返回，避免不必要的模型调用。
             return {"ok": True, "document_id": document_id, "compiled_chapters": 0, "updated_pages": []}  # 保留与正常批次一致的结果结构。
@@ -828,6 +828,11 @@ async def _cancellable_compile_llm_wiki(db_path, document_id, chapter_indices, f
     async def _run():
         with closing(sqlite3.connect(db_path, timeout=30)) as db:
             db.row_factory = sqlite3.Row
+            current = db.execute(
+                "SELECT text_hash FROM source_documents WHERE document_id = ?", (document_id,),
+            ).fetchone()
+            if current is None or current["text_hash"] != preview["snapshot_hash"]:
+                raise WikiTopicError("Wiki 预编译原文快照已变化，请重新确认。")
             return await compile_llm_wiki_chapters(
                 db, document_id, preview["chapter_indices"], metered,  # 执行本次预览锁定的章回。
                 focus_aspect=focus_aspect, report_progress=report_progress,

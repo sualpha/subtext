@@ -205,6 +205,7 @@ def prepare_semantic_tables(db):
             snapshot_hash TEXT NOT NULL,
             backend TEXT NOT NULL,
             model TEXT NOT NULL,
+            embedding_space TEXT NOT NULL DEFAULT '',
             vector_dim INTEGER NOT NULL DEFAULT 512,
             chunk_size INTEGER NOT NULL,
             chunk_overlap INTEGER NOT NULL,
@@ -239,6 +240,12 @@ def prepare_semantic_tables(db):
             tokenize = 'unicode61'
         );
     """)
+
+    if "embedding_space" not in _table_columns(db, "semantic_indices"):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "embedding_space" not in _table_columns(db, "semantic_indices"):
+                db.execute("ALTER TABLE semantic_indices ADD COLUMN embedding_space TEXT NOT NULL DEFAULT ''")
 
 
 def read_embedding_config(db):
@@ -883,6 +890,11 @@ def embedding_endpoint(db, backend):
     return read_compat_config(db)
 
 
+def embedding_space_key(compat):
+    # A legacy external index has no recorded endpoint and must be rebuilt.
+    return hashlib.sha256(compat["base_url"].encode("utf-8")).hexdigest() if compat else ""
+
+
 def checked_embedding_endpoint(db, backend, expected_external_endpoint):
     compat = embedding_endpoint(db, backend)
     external = compat["base_url"] if compat and not compat["is_local"] else None
@@ -920,8 +932,8 @@ def semantic_status(db, document_id, *, config=None):
     exact = db.execute("""
         SELECT index_id, backend, model, vector_dim, chunk_count, l1_enriched_count, created_at
         FROM semantic_indices
-        WHERE document_id = ? AND snapshot_hash = ? AND backend = ? AND model = ?
-    """, (document_id, source["text_hash"], backend, model)).fetchone()
+        WHERE document_id = ? AND snapshot_hash = ? AND backend = ? AND model = ? AND embedding_space = ?
+    """, (document_id, source["text_hash"], backend, model, embedding_space_key(compat))).fetchone()
     if exact is not None:
         dense_count = int(db.execute(
             "SELECT COUNT(*) FROM semantic_chunks WHERE index_id = ? AND vector_blob IS NOT NULL",
@@ -947,7 +959,7 @@ def semantic_status(db, document_id, *, config=None):
     """, (document_id,)).fetchone()
     if other is not None:
         reason = (
-            f"已有索引使用 {other['backend']} / {other['model']}，与当前配置的 {backend} / {model} 不兼容；"
+            f"已有索引与当前快照或向量配置（{backend} / {model} / 当前端点）不兼容；"
             "不同向量空间不混用，请安全重建索引（不改变原文坐标）。"
         )
         return {
@@ -980,7 +992,7 @@ def semantic_status(db, document_id, *, config=None):
     }
 
 
-def _load_reusable_blobs(db, backend, model, document_ids):
+def _load_reusable_blobs(db, backend, model, embedding_space, document_ids):
     """从同 (backend, model) 的现有或前序追更快照中加载可复用的 vector_blob（按 chunk_hash 精确匹配）。"""
     doc_ids = [d for d in dict.fromkeys(document_ids) if d]
     if not doc_ids:
@@ -990,10 +1002,10 @@ def _load_reusable_blobs(db, backend, model, document_ids):
         SELECT c.chunk_hash, c.vector_blob, i.vector_dim
         FROM semantic_chunks c
         JOIN semantic_indices i ON i.index_id = c.index_id
-        WHERE i.backend = ? AND i.model = ?
+        WHERE i.backend = ? AND i.model = ? AND i.embedding_space = ?
           AND c.document_id IN ({placeholders})
           AND c.vector_blob IS NOT NULL
-    """, (backend, model, *doc_ids)).fetchall()
+    """, (backend, model, embedding_space, *doc_ids)).fetchall()
     cached = {}
     cached_dim = None
     for row in rows:
@@ -1079,6 +1091,7 @@ def build_semantic_index(
     cfg = config if config is not None else read_embedding_config(db)
     backend, model = _normalize_backend_and_model(cfg["backend"], cfg["model"])
     compat = checked_embedding_endpoint(db, backend, expected_external_endpoint)
+    embedding_space = embedding_space_key(compat)
 
     _check_cancelled(cancel_token)
     _emit_index_progress("chunking", 0, 1, on_progress=on_progress)
@@ -1088,7 +1101,7 @@ def build_semantic_index(
     total_chunks = len(chunks)
 
     # 增量缓存复用：同快照重建或追更追加新章时跳过未变更切片的向量推理。
-    cached_blobs, cached_dim = _load_reusable_blobs(db, backend, model, [document_id, reuse_from_document_id])
+    cached_blobs, cached_dim = _load_reusable_blobs(db, backend, model, embedding_space, [document_id, reuse_from_document_id])
     missing_indices = []
     missing_inputs = []
     blobs = [None] * total_chunks
@@ -1142,11 +1155,11 @@ def build_semantic_index(
 
         db.execute("""
             INSERT INTO semantic_indices (
-                index_id, document_id, snapshot_hash, backend, model, vector_dim,
+                index_id, document_id, snapshot_hash, backend, model, embedding_space, vector_dim,
                 chunk_size, chunk_overlap, chunk_count, l1_enriched_count, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            index_id, document_id, source["text_hash"], backend, model, vector_dim,
+            index_id, document_id, source["text_hash"], backend, model, embedding_space, vector_dim,
             CHUNK_SIZE, CHUNK_OVERLAP, len(chunks), l1_count, now,
         ))
 
@@ -1296,16 +1309,15 @@ def resolve_active_index_row(db, document_id, snapshot_hash, *, prefer_configure
     backend, model = cfg["backend"], cfg["model"]
 
     if prefer_configured:
+        compat = checked_embedding_endpoint(db, backend, expected_external_endpoint) if strict else embedding_endpoint(db, backend)
         exact = db.execute("""
             SELECT * FROM semantic_indices
-            WHERE document_id = ? AND snapshot_hash = ? AND backend = ? AND model = ?
+            WHERE document_id = ? AND snapshot_hash = ? AND backend = ? AND model = ? AND embedding_space = ?
             ORDER BY created_at DESC LIMIT 1
-        """, (document_id, snapshot_hash, backend, model)).fetchone()
+        """, (document_id, snapshot_hash, backend, model, embedding_space_key(compat))).fetchone()
         if exact is not None:
-            compat = checked_embedding_endpoint(db, backend, expected_external_endpoint) if strict else embedding_endpoint(db, backend)
             return exact, compat
         if strict:
-            checked_embedding_endpoint(db, backend, expected_external_endpoint)
             st = semantic_status(db, document_id)
             if st["status"] == "incompatible":
                 raise SemanticError(st["incompatible_reason"])

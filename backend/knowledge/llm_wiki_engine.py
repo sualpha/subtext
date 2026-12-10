@@ -202,16 +202,18 @@ def _lw_merge_anchors(old_anchors, new_anchors):
     for anc in list(old_anchors or []) + list(new_anchors or []):
         if not isinstance(anc, dict):
             continue
-        key = (int(anc.get("start_offset", -1)), int(anc.get("end_offset", -1)), str(anc.get("quote_hash") or ""))
+        claim_type = anc.get("claim_type") or "interpretation"
+        attribution = anc.get("attribution") or ""
+        proposition = str(anc.get("proposition") or "")[:360]
+        key = (
+            int(anc.get("start_offset", -1)), int(anc.get("end_offset", -1)),
+            str(anc.get("quote_hash") or ""), claim_type, attribution, proposition,
+        )
         if key[0] < 0 or key[1] <= key[0] or not key[2]:
             continue
         if key in seen:
-            # 若新锚点已验证，升级既有条目的状态
-            idx = seen[key]
             if anc.get("verification_status") == "supported":
-                merged[idx]["verification_status"] = "supported"
-            if anc.get("proposition") and len(str(anc["proposition"])) > len(str(merged[idx].get("proposition") or "")):
-                merged[idx]["proposition"] = anc["proposition"]
+                merged[seen[key]]["verification_status"] = "supported"
             continue
         seen[key] = len(merged)
         merged.append({
@@ -220,9 +222,9 @@ def _lw_merge_anchors(old_anchors, new_anchors):
             "end_offset": key[1],
             "quote_hash": key[2],
             "quote": anc.get("quote"),
-            "claim_type": anc.get("claim_type") or "interpretation",
-            "attribution": anc.get("attribution") or "",
-            "proposition": str(anc.get("proposition") or "")[:360],
+            "claim_type": claim_type,
+            "attribution": attribution,
+            "proposition": proposition,
             "verification_status": anc.get("verification_status") or "navigational_candidate",
         })
     return merged[:40]

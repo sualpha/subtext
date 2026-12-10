@@ -29,6 +29,7 @@ from zlib import error as CompressionError
 
 if "open_library" not in globals():
     from corpus import (
+        EpubBody,
         MAX_EPUB_TEXT_BYTES,
         MAX_FILE_BYTES,
         CorpusError,
@@ -41,7 +42,7 @@ if "open_library" not in globals():
     )
 
 
-EPUB_MEDIA_PARSER_VERSION = 1
+EPUB_MEDIA_PARSER_VERSION = 2
 MAX_EPUB_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_MEDIA_ANCHORS_PER_DOC = 2_000
 MAX_BATCH_MEDIA_READ = 8
@@ -187,12 +188,9 @@ def _resolve_image_member(member_path, raw_src):
 class _EpubMediaBody(HTMLParser):
     """严格与 corpus.EpubBody 同步推进段落偏移，同时无损提取 <img>、<svg><image/></svg> 与图注。"""
 
-    headings = {f"h{level}": level for level in range(1, 7)}
-    blocks = {
-        "address", "article", "aside", "blockquote", "div", "dl", "dt", "dd",
-        "figcaption", "footer", "header", "li", "main", "p", "pre", "section", "td", "th", "tr",
-    }
-    skipped = {"iframe", "noscript", "object", "script", "style", "svg", "template"}
+    headings = EpubBody.headings
+    blocks = EpubBody.blocks
+    skipped = EpubBody.skipped
 
     def __init__(self, member_path, start_offset):
         super().__init__(convert_charrefs=True)
@@ -219,7 +217,10 @@ class _EpubMediaBody(HTMLParser):
         return collapsed.strip(" \t\n\r\f")
 
     def flush(self):
-        text = self._clean_text("".join(self.parts))
+        raw = "".join(self.parts)
+        collapsed = re.sub(r"[ \t]+", " ", raw)
+        text = collapsed.strip(" \t\n\r\f")
+        leading = len(collapsed) - len(collapsed.lstrip(" \t\n\r\f"))
         para_start = self.text_offset
         if text:
             self.paragraphs.append(text)
@@ -240,10 +241,11 @@ class _EpubMediaBody(HTMLParser):
                         break
 
         for item in self._pending_para_media:
-            # 对齐到当前段尾（若当前段为空块，则对齐到当前累计段起点 para_start）
-            item["offset"] = para_end
+            prefix = re.sub(r"[ \t]+", " ", raw[:item.pop("raw_offset")])
+            item["offset"] = para_start + min(len(text), max(0, len(prefix) - leading))
             if text and len(text) <= 140 and not item["caption"] and (self._in_figcaption or self._para_is_caption_hint):
                 item["caption"] = text
+                item["offset"] = para_end
             self.media_items.append(item)
 
         self._pending_para_media.clear()
@@ -279,7 +281,7 @@ class _EpubMediaBody(HTMLParser):
                             "member": resolved,
                             "alt": (attr_map.get("alt") or attr_map.get("title") or "").strip(),
                             "caption": "",
-                            "offset": self.text_offset,
+                            "raw_offset": sum(map(len, self.parts)),
                             "role": (attr_map.get("role") or "").strip().lower(),
                             "figure_id": self._active_figure_id,
                         })
@@ -288,7 +290,6 @@ class _EpubMediaBody(HTMLParser):
             return
 
         if tag_clean == "figure":
-            self.flush()
             self._figure_depth += 1
             self._figure_seq += 1
             self._active_figure_id = self._figure_seq
@@ -322,7 +323,7 @@ class _EpubMediaBody(HTMLParser):
                     "member": resolved,
                     "alt": alt[:240],
                     "caption": "",
-                    "offset": self.text_offset,
+                    "raw_offset": sum(map(len, self.parts)),
                     "role": role,
                     "figure_id": self._active_figure_id,
                 })
@@ -348,7 +349,6 @@ class _EpubMediaBody(HTMLParser):
             return
 
         if tag_clean == "figure":
-            self.flush()
             if self._figure_depth > 0:
                 self._figure_depth -= 1
             if self._figure_depth == 0:

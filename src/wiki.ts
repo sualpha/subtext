@@ -205,7 +205,7 @@ export const startLlmWikiCompile = (input: {
   documentId: string
   chapterIndices?: number[] | null
   focusAspect?: string
-  previewId?: string
+  previewId: string
   resumeTaskId?: string
   authorized: true
 }) =>
@@ -213,7 +213,7 @@ export const startLlmWikiCompile = (input: {
     documentId: input.documentId,
     chapterIndices: input.chapterIndices ?? null,
     focusAspect: input.focusAspect ?? 'auto',
-    previewId: input.previewId ?? null,
+    previewId: input.previewId,
     resumeTaskId: input.resumeTaskId ?? null,
     authorized: input.authorized,
   })

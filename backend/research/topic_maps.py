@@ -78,34 +78,40 @@ def _tm_load_doc(db, document_id):
     return dict(row)
 
 
-def _tm_reverify_map_evidence(source_text, snapshot_hash, map_data, stored_snapshot_hash):
-    """读取时校验原文锚点是否仍与当前快照逐字一致（INV-02）。"""
-    same_snap = (snapshot_hash == stored_snapshot_hash)
+def _tm_reverify_map_evidence(db, source, map_data, stored_snapshot_hash):
+    """核对锚点的来源与实际快照，外部资料的坐标始终独立于原著。"""
+    has_references = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name = 'external_references' AND type = 'table'"
+    ).fetchone()
     nodes = []
-    for n in map_data.get("nodes") or []:
-        node_copy = dict(n)
-        evs = []
-        for ev in node_copy.get("evidence") or []:
-            ev_c = dict(ev)
-            s = ev_c.get("start_offset")
-            e = ev_c.get("end_offset")
-            qh = ev_c.get("quote_hash") or ""
-            if same_snap and isinstance(s, int) and isinstance(e, int) and 0 <= s < e <= len(source_text):
-                actual = source_text[s:e]
-                ev_c["valid"] = (_tm_sha256(actual) == qh) if qh else True
-                if ev_c["valid"]:
-                    ev_c["quote"] = actual[:200]
+    for node in map_data.get("nodes") or []:
+        evidence = []
+        for ev in node.get("evidence") or []:
+            item = {**ev, "valid": False}
+            start, end = ev.get("start_offset"), ev.get("end_offset")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                evidence.append(item)
+                continue
+            if ev.get("source_kind") == "reference":
+                row = db.execute("""
+                    SELECT text_hash, substr(normalized_text, ?, ?) AS quote
+                    FROM external_references WHERE ref_id = ?
+                """, (start + 1, end - start, ev.get("ref_id"))).fetchone() if has_references else None
+                actual = row["quote"] if row and row["text_hash"] == ev.get("snapshot_hash") else ""
+            elif ev.get("document_id", source["document_id"]) == source["document_id"]:
+                expected = ev.get("snapshot_hash") or stored_snapshot_hash
+                actual = source["normalized_text"][start:end] if expected == source["text_hash"] else ""
+                item["document_id"] = source["document_id"]
             else:
-                ev_c["valid"] = False
-            evs.append(ev_c)
-        node_copy["evidence"] = evs
-        nodes.append(node_copy)
-    out = dict(map_data)
-    out["nodes"] = nodes
-    return out
+                actual = ""
+            if len(actual) == end - start and _tm_sha256(actual) == ev.get("quote_hash"):
+                item.update(valid=True, quote=actual)
+            evidence.append(item)
+        nodes.append({**node, "evidence": evidence})
+    return {**map_data, "nodes": nodes}
 
 
-def _tm_row_to_dict(row, *, source_text=None, current_snapshot_hash=None):
+def _tm_row_to_dict(db, row, source):
     try:
         analysis = json.loads(row["analysis_json"] or "{}")
     except ValueError:
@@ -114,8 +120,7 @@ def _tm_row_to_dict(row, *, source_text=None, current_snapshot_hash=None):
         map_data = json.loads(row["map_json"] or "{}")
     except ValueError:
         map_data = {}
-    if source_text is not None and current_snapshot_hash is not None:
-        map_data = _tm_reverify_map_evidence(source_text, current_snapshot_hash, map_data, row["snapshot_hash"])
+    map_data = _tm_reverify_map_evidence(db, source, map_data, row["snapshot_hash"])
     return {
         "map_id": row["map_id"],
         "document_id": row["document_id"],
@@ -185,7 +190,7 @@ def get_topic_map(db, document_id, map_id):
     """, (document_id, map_id)).fetchone()
     if row is None:
         raise TopicMapError("未找到指定主题导图。")
-    return _tm_row_to_dict(row, source_text=source["normalized_text"], current_snapshot_hash=source["text_hash"])
+    return _tm_row_to_dict(db, row, source)
 
 
 def delete_topic_map(db, document_id, map_id):
@@ -280,7 +285,7 @@ def render_topic_map_markdown(db, document_id, map_id):
         lines.append("```")
     lines.append("")
 
-    lines.extend(["## 三、导图节点与原著依据", ""])
+    lines.extend(["## 三、导图节点与引用依据", ""])
 
     def _walk_outline(nid, level):
         node = next((x for x in nodes if x["id"] == nid), None)
@@ -291,7 +296,10 @@ def render_topic_map_markdown(db, document_id, map_id):
             tag = f" `{node['tag']}`" if node.get("tag") else ""
             lines.append(f"{prefix} **{markdown_text(node['label'])}**{tag}：{markdown_text(node.get('summary') or '')}")
             for ev in node.get("evidence") or []:
-                ch = ev.get("chapter_title") or chapter_title_at(db, document_id, ev.get("start_offset", 0)) or "正文"
+                if ev.get("source_kind") == "reference":
+                    ch = f"外部考据 · {ev.get('work_title') or '本地资料'}"
+                else:
+                    ch = ev.get("chapter_title") or chapter_title_at(db, document_id, ev.get("start_offset", 0)) or "正文"
                 if ev.get("valid", True) and ev.get("quote"):
                     lines.append(f"{'  ' * level}> 「{markdown_quote(ev['quote'])}」 —— {markdown_text(ch)}")
                 else:

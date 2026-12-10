@@ -14,10 +14,10 @@ import {
   type PassagePoint, type SavedStudy, type StudySummary,
 } from '../passage'
 import {
-  activeLlmWikiCompile, cancelLlmWikiCompile, exportLlmWikiNotebook, exportWikiCard,
+  exportLlmWikiNotebook, exportWikiCard,
   generateWikiCard, getLlmWikiIndex, getLlmWikiPage, getWikiCard,
-  listWikiCards, llmWikiCompileStatus, startLlmWikiCompile,
-  type LlmWikiCompileProgress, type LlmWikiIndex, type LlmWikiPageDetail, type LlmWikiPageType,
+  listWikiCards, wikiCompileSummary,
+  type LlmWikiCompileOutcome, type LlmWikiCompileRun, type LlmWikiIndex, type LlmWikiPageDetail, type LlmWikiPageType,
   type WikiCardDetail, type WikiCardSummary,
 } from '../wiki'
 import PassagePoints from './PassagePoints.vue'
@@ -32,6 +32,8 @@ const props = defineProps<{
   currentOffset: number
   initialStudyId?: string
   initialWikiTarget?: { id: number; slug?: string } | null
+  wikiCompile?: LlmWikiCompileRun
+  wikiCompileOutcome?: LlmWikiCompileOutcome
 }>()
 
 const emit = defineEmits<{
@@ -42,6 +44,8 @@ const emit = defineEmits<{
   annotationsChanged: [annotations: ReadingAnnotation[]]
   reloadAnnotations: []
   studiesCountChanged: [count: number]
+  startWikiCompile: []
+  stopWikiCompile: []
 }>()
 
 const isNovel = computed(() => (props.book.primary_genre || 'fiction_narrative') === 'fiction_narrative')
@@ -56,10 +60,22 @@ const llmWikiFilterType = ref<'all' | LlmWikiPageType>('all')
 const llmWikiSearch = ref('')
 const llmWikiError = ref('')
 const llmWikiNotice = ref('')
-const llmWikiCompiling = ref(false)
-const llmWikiCompileJobId = ref<number>()
-const llmWikiProgress = ref<LlmWikiCompileProgress | null>(null)
-let llmWikiTimer: ReturnType<typeof setTimeout> | undefined
+const currentWikiCompile = computed(() =>
+  props.wikiCompile?.documentId === props.book.document_id ? props.wikiCompile : undefined,
+)
+
+watch(() => props.wikiCompileOutcome, async outcome => {
+  if (!outcome || outcome.documentId !== props.book.document_id) return
+  const { status } = outcome
+  if (status.state === 'failed') {
+    llmWikiError.value = status.error
+    return
+  }
+  await loadLlmWiki()
+  llmWikiNotice.value = status.state === 'finished'
+    ? wikiCompileSummary(status.data)
+    : '已取消编译，已完成的章节页面已保留。'
+})
 
 const filteredLlmPages = computed(() => {
   const pages = llmWikiIndex.value?.pages ?? []
@@ -81,13 +97,6 @@ async function loadLlmWiki() {
     if (!activeLlmPage.value && idx.pages.length) {
       await openLlmWikiPage(idx.pages[0]!.slug)
     }
-    const active = await activeLlmWikiCompile(props.book.document_id)
-    if (active) {
-      llmWikiCompileJobId.value = active.job_id
-      llmWikiCompiling.value = true
-      llmWikiProgress.value = active.progress ?? null
-      void pollLlmWikiCompile(active.job_id)
-    }
   } catch (err) {
     llmWikiError.value = errorMessage(err)
   }
@@ -100,56 +109,6 @@ async function openLlmWikiPage(slug: string) {
     activeLlmPage.value = await getLlmWikiPage(props.book.document_id, slug)
   } catch (err) {
     llmWikiError.value = errorMessage(err)
-  }
-}
-
-async function runLlmWikiCompile() {
-  if (llmWikiCompiling.value) return
-  llmWikiError.value = ''
-  llmWikiNotice.value = ''
-  llmWikiCompiling.value = true
-  llmWikiProgress.value = { phase: 'starting', completed: 0, total: 0 }
-  try {
-    const jobId = await startLlmWikiCompile({ documentId: props.book.document_id, authorized: true })
-    llmWikiCompileJobId.value = jobId
-    void pollLlmWikiCompile(jobId)
-  } catch (err) {
-    llmWikiCompiling.value = false
-    llmWikiError.value = errorMessage(err)
-  }
-}
-
-async function pollLlmWikiCompile(jobId: number) {
-  try {
-    const st = await llmWikiCompileStatus(jobId)
-    if (st.state === 'running' || st.state === 'cancelling') {
-      llmWikiProgress.value = st.progress ?? null
-      llmWikiTimer = setTimeout(() => { void pollLlmWikiCompile(jobId) }, 450)
-      return
-    }
-    llmWikiCompiling.value = false
-    llmWikiCompileJobId.value = undefined
-    llmWikiProgress.value = null
-    if (st.state === 'finished') {
-      llmWikiNotice.value = `已完成 ${st.data.compiled_chapters} 个章回的 LLM-Wiki 骨架编译。`
-      await loadLlmWiki()
-    } else if (st.state === 'failed') {
-      llmWikiError.value = st.error
-    } else if (st.state === 'cancelled') {
-      llmWikiNotice.value = '已取消编译，已完成的章节页面已保留。'
-      await loadLlmWiki()
-    }
-  } catch (err) {
-    llmWikiCompiling.value = false
-    llmWikiCompileJobId.value = undefined
-    llmWikiError.value = errorMessage(err)
-  }
-}
-
-async function stopLlmWikiCompile() {
-  if (llmWikiTimer !== undefined) clearTimeout(llmWikiTimer)
-  if (llmWikiCompileJobId.value !== undefined) {
-    await cancelLlmWikiCompile(llmWikiCompileJobId.value).catch(() => {})
   }
 }
 
@@ -388,26 +347,33 @@ const bookmarksLoading = ref(false)
 const bookmarksBusy = ref(false)
 const bookmarksError = ref('')
 
+let bookmarkRequest = 0
+
 async function loadBookmarks() {
+  const documentId = props.book.document_id
+  const request = ++bookmarkRequest
   bookmarksLoading.value = true
   bookmarksError.value = ''
   try {
-    bookmarks.value = await listBookmarks(props.book.document_id)
+    const items = await listBookmarks(documentId)
+    if (request === bookmarkRequest && documentId === props.book.document_id) bookmarks.value = items
   } catch (err) {
-    bookmarksError.value = errorMessage(err)
+    if (request === bookmarkRequest && documentId === props.book.document_id) bookmarksError.value = errorMessage(err)
   } finally {
-    bookmarksLoading.value = false
+    if (request === bookmarkRequest && documentId === props.book.document_id) bookmarksLoading.value = false
   }
 }
 
 async function changeBookmark(offset: number, present: boolean) {
+  if (bookmarksBusy.value || bookmarksLoading.value) return
+  const documentId = props.book.document_id
   bookmarksBusy.value = true
   bookmarksError.value = ''
   try {
-    await setBookmark(props.book.document_id, offset, present)
-    bookmarks.value = await listBookmarks(props.book.document_id)
+    await setBookmark(documentId, offset, present)
+    if (documentId === props.book.document_id) await loadBookmarks()
   } catch (err) {
-    bookmarksError.value = errorMessage(err)
+    if (documentId === props.book.document_id) bookmarksError.value = errorMessage(err)
   } finally {
     bookmarksBusy.value = false
   }
@@ -420,6 +386,7 @@ watch(() => props.book.document_id, () => {
   activeWikiCard.value = null
   activeLlmPage.value = null
   llmWikiIndex.value = null
+  bookmarks.value = []
   if (isNovel.value && tab.value === 'llm_wiki') {
     tab.value = 'studies'
   } else if (!isNovel.value && tab.value === 'studies') {
@@ -653,18 +620,20 @@ onMounted(() => {
             </p>
             <div style="display: flex; gap: 6px; flex-wrap: wrap;">
               <button
-                v-if="llmWikiCompiling"
+                v-if="currentWikiCompile"
                 class="btn btn-sm btn-danger"
                 type="button"
-                @click="stopLlmWikiCompile"
+                @click="emit('stopWikiCompile')"
+                :disabled="currentWikiCompile.jobId === undefined || currentWikiCompile.cancelling"
               >
-                停止预编译（{{ llmWikiProgress?.completed ?? 0 }}/{{ llmWikiProgress?.total ?? 0 }}）
+                停止预编译（{{ currentWikiCompile.progress?.completed ?? 0 }}/{{ currentWikiCompile.progress?.total ?? 0 }}）
               </button>
               <button
                 v-else
                 class="btn btn-sm btn-primary"
                 type="button"
-                @click="runLlmWikiCompile"
+                @click="emit('startWikiCompile')"
+                :disabled="!!wikiCompile"
               >
                 <RefreshCw aria-hidden="true" />预编译全书骨架
               </button>

@@ -993,8 +993,6 @@ async def execute_cross_work_harness(db_path, context, primary_model, review_mod
     points = []
     for sec in result["sections"]:
         cites = [ev_by_id[eid] for eid in sec.get("evidence_ids", []) if eid in ev_by_id]
-        if not cites and ev_by_id:
-            cites = list(ev_by_id.values())[:4]
         points.append({
             "dimension": sec.get("heading") or "综合要点",
             "analysis": sec.get("content") or "",

@@ -79,6 +79,13 @@ jobs:
       - name: Verify bundled reading font
         run: npm run check:fonts -- --required
 
+      - name: Test Windows backend and desktop code
+        run: |
+          $env:SUBTEXT_PYTHON = (Resolve-Path src-tauri/resources/python/python.exe).Path
+          npm run test:backend
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build Subtext Windows EXE installer # 使用 NSIS 生成单个 EXE 安装包。
         run: npm run desktop:build -- --bundles nsis # 仅构建 Windows 的 NSIS 目标。
 

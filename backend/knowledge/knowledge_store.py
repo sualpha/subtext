@@ -742,6 +742,14 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
     if expected_snapshot_hash is not None and expected_snapshot_hash != snapshot_hash:
         raise KnowledgeError("原文快照在评估后已变更，陈旧评估快照不得提交（INV-13）。")
 
+    curated_candidate = source_kind == "curated_bundle"
+
+    def resolve_scoped_anchor(item):
+        anchor = resolve_quote_anchor(db, source, item.get("quote", ""), item.get("start_offset"), item.get("end_offset"))
+        if anchor is not None and scope_start <= anchor["start_offset"] < anchor["end_offset"] <= scope_end:
+            return anchor
+        return None
+
     grounded_entities = []
     rejected = 0
 
@@ -768,10 +776,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
             if not content:
                 rejected += 1
                 continue
-            anchor = resolve_quote_anchor(
-                db, source, fact.get("quote", ""),
-                fact.get("start_offset"), fact.get("end_offset"),
-            )
+            anchor = resolve_scoped_anchor(fact)
             if anchor is None:
                 rejected += 1
                 continue
@@ -829,10 +834,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
             continue
         if claim_type not in CLAIM_TYPES_ALLOWED:
             claim_type = "inference"
-        anchor = resolve_quote_anchor(
-            db, source, rel.get("quote", ""),
-            rel.get("start_offset"), rel.get("end_offset"),
-        )
+        anchor = resolve_scoped_anchor(rel)
         if anchor is None:
             rejected += 1
             continue
@@ -866,10 +868,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
         if not title or not summary or kind not in EVENT_KINDS:
             rejected += 1
             continue
-        anchor = resolve_quote_anchor(
-            db, source, ev.get("quote", ""),
-            ev.get("start_offset"), ev.get("end_offset"),
-        )
+        anchor = resolve_scoped_anchor(ev)
         if anchor is None:
             rejected += 1
             continue
@@ -897,10 +896,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
         if not entity_name or state_cat not in STATE_CATEGORIES or not state_key or not state_val:
             rejected += 1
             continue
-        anchor = resolve_quote_anchor(
-            db, source, st.get("quote", ""),
-            st.get("start_offset"), st.get("end_offset"),
-        )
+        anchor = resolve_scoped_anchor(st)
         if anchor is None:
             rejected += 1
             continue
@@ -935,7 +931,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
         + len(grounded_events)
         + len(grounded_states)
     )
-    has_id_links = bool(proposal.get("identity_links"))
+    has_id_links = not curated_candidate and bool(proposal.get("identity_links"))
     if total_grounded == 0 and not has_id_links:
         if allow_empty:
             if record_fulltext_range and scope_end > scope_start:
@@ -964,7 +960,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
             assessment_id, document_id, snapshot_hash, KNOWLEDGE_METHOD_VERSION,
-            "passed",
+            "pending" if curated_candidate else "passed",
             f"通过原文逐字接地校验 {total_grounded} 条，排除无充分定位或未通过条目 {rejected} 条。",
             now,
         ))
@@ -1084,6 +1080,8 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
             return eid
 
         def attach_anchor_if_new(assertion_id, anchor):
+            if curated_candidate:
+                return
             dup_link = db.execute("""
                 SELECT 1 FROM knowledge_evidence_links
                 WHERE assertion_id = ? AND start_offset = ? AND end_offset = ? AND quote_hash = ?
@@ -1106,6 +1104,8 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
                 ))
 
         def insert_assertion(subject_kind, subject_id, claim_type, verification, attribution, content, anchor):
+            if curated_candidate:
+                verification = "unverified"
             aid = uuid4().hex
             db.execute("""
                 INSERT INTO knowledge_assertions (
@@ -1130,7 +1130,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
             return aid
 
         for ent in grounded_entities:
-            eid = ensure_entity(
+            eid = ensure_entity(ent["name"]) if curated_candidate else ensure_entity(
                 ent["name"], ent["aliases"], ent["role_summary"],
                 entity_kind=ent.get("entity_kind", "person"),
                 alias_reveals=ent.get("alias_reveals"),
@@ -1196,11 +1196,12 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
                 attach_anchor_if_new(existing_rel["assertion_id"], rel["anchor"])
                 continue
             # Graphiti 时态边失效：同对人物同可变维度出现更晚阶段关系时，自动封口前序活跃边的 valid_to_offset
-            apply_graphiti_edge_invalidation(
-                db, document_id, snapshot_hash, src_id, dst_id,
-                rel["rel_category"], rel["anchor"]["start_offset"],
-                symmetric=not rel.get("directed", False),
-            )
+            if not curated_candidate:
+                apply_graphiti_edge_invalidation(
+                    db, document_id, snapshot_hash, src_id, dst_id,
+                    rel["rel_category"], rel["anchor"]["start_offset"],
+                    symmetric=not rel.get("directed", False),
+                )
             rel_id = uuid4().hex
             aid = insert_assertion(
                 "relationship", rel_id, rel["claim_type"], rel["verification"],
@@ -1254,7 +1255,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
                 attach_anchor_if_new(dup_st["assertion_id"], st["anchor"])
                 continue
             # 当同一人物/伏笔在更晚章回产生新状态时，自动封口旧记录的有效期（或将待解伏笔标为已回收）
-            if st["state_category"] in {"vital_status", "faction", "inventory", "foreshadowing"}:
+            if not curated_candidate and st["state_category"] in {"vital_status", "faction", "inventory", "foreshadowing"}:
                 db.execute("""
                     UPDATE knowledge_state_ledger
                     SET valid_to_chapter = ?,
@@ -1294,7 +1295,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
                 (document_id,),
             ).fetchall()
         }
-        for id_lk in (proposal.get("identity_links") or []):
+        for id_lk in (() if curated_candidate else (proposal.get("identity_links") or [])):
             ea = str(id_lk.get("entity_a") or "").strip()[:60]
             eb = str(id_lk.get("entity_b") or "").strip()[:60]
             ltype = str(id_lk.get("link_type") or "must").strip()
@@ -1306,10 +1307,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
                 continue
             lk_aid = None
             if id_lk.get("quote"):
-                lk_anchor = resolve_quote_anchor(
-                    db, source, id_lk.get("quote", ""),
-                    id_lk.get("start_offset"), id_lk.get("end_offset"),
-                )
+                lk_anchor = resolve_scoped_anchor(id_lk)
                 if lk_anchor is not None:
                     lk_aid = insert_assertion(
                         "identity_link", f"{eid_a}:{eid_b}", "explicit_fact", "supported",
@@ -1328,7 +1326,7 @@ def commit_knowledge_proposal(db, document_id, proposal, *, source_kind, coverag
             )
             identity_links_count += 1
 
-        for rf in (proposal.get("rule_flags") or []):
+        for rf in (() if curated_candidate else (proposal.get("rule_flags") or [])):
             record_rule_flag(
                 db, document_id, snapshot_hash,
                 str(rf.get("subject_kind") or "relationship"),

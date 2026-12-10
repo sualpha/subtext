@@ -10,6 +10,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import corpus
+import book_sources
+import wiki_topics
 import engine_settings
 import markdown_export
 import passage_research as research
@@ -49,6 +51,22 @@ class SavedStudiesTests(unittest.TestCase):
         reply = self.call(command, **arguments)
         self.assertEqual(reply["status"], "success", reply)
         return reply["data"]
+
+    def test_append_only_carries_study_and_topic_note(self):
+        with closing(corpus.open_library(self.fixture.db)) as db:
+            saved_studies.save_study(db, self.result)
+            topic = wiki_topics.create_topic(db, self.document, "研究专题")
+            wiki_topics.add_topic_item(db, self.document, topic["topic_id"], "note", "", "专题札记")
+            path = self.fixture.root / "续篇.txt"
+            path.write_text(self.fixture.text + "\n\n第二章 续篇\n新正文。", encoding="utf-8")
+            revised_id = corpus.import_document(db, path)["document"]["document_id"]
+            with db:
+                self.assertTrue(book_sources.carry_forward_append_only_snapshot(db, self.document, revised_id))
+            detail = saved_studies.get_study(db, revised_id, self.study_id)
+            self.assertEqual(detail["points"][0]["quote"], self.result["points"][0]["quote"])
+            updated_topic = wiki_topics.get_topic(db, revised_id, topic["topic_id"])
+            self.assertEqual(updated_topic["items"][0]["personal_note"], "专题札记")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_recheck_preview_binds_original_scope_question_and_approval(self):
         self.data("save", result=self.result)

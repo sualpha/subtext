@@ -5,11 +5,12 @@ import {
   Pin, Sparkles, Trash2,
 } from '@lucide/vue'
 import {
-  VISUAL_FORM_MAP, exportTopicMapMarkdown,
+  VISUAL_FORM_MAP, exportTopicMapMarkdown, getTopicMap,
   type TopicMapEdge, type TopicMapEvidence, type TopicMapNode,
   type TopicVisualForm,
 } from '../topicMaps'
 import TopicVisualCanvas from './TopicVisualCanvas.vue'
+import DialogFrame from './DialogFrame.vue'
 
 export interface TopicMapLike {
   map_id?: string
@@ -48,6 +49,7 @@ const emit = defineEmits<{
 const selectedNodeId = ref<string | null>(null)
 const exporting = ref(false)
 const statusTip = ref('')
+const referenceEvidence = ref<TopicMapEvidence>()
 
 const resolvedForm = computed<TopicVisualForm>(
   () => (props.map.visual_form as TopicVisualForm) || 'tree',
@@ -62,13 +64,32 @@ watch(
 
 const resolvedMapId = computed(() => props.map.map_id || props.map.diagram_id || '')
 
-function handleJump(ev: TopicMapEvidence) {
+async function handleJump(ev: TopicMapEvidence) {
   if (ev.valid === false) return
+  if (ev.source_kind === 'reference' && ev.ref_id) {
+    const mapId = resolvedMapId.value
+    if (!mapId) return
+    try {
+      const map = await getTopicMap(props.documentId, mapId)
+      if (resolvedMapId.value !== mapId) return
+      const match = map.nodes.flatMap(node => node.evidence).find(anchor =>
+        anchor?.ref_id === ev.ref_id && anchor?.snapshot_hash === ev.snapshot_hash
+        && anchor?.start_offset === ev.start_offset && anchor?.end_offset === ev.end_offset
+        && anchor?.quote_hash === ev.quote_hash && anchor?.valid === true,
+      )
+      if (match) referenceEvidence.value = match
+      else statusTip.value = '原资料快照或引文已不可用。'
+    } catch {
+      statusTip.value = '无法打开原资料引文。'
+    }
+    return
+  }
+  if (!ev.document_id) return
   emit('cite', {
     start_offset: ev.start_offset,
     end_offset: ev.end_offset,
     quote: ev.quote,
-    documentId: props.map.document_id || props.documentId,
+    documentId: ev.document_id,
   })
 }
 

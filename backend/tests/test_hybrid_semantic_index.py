@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import backend.tests  # noqa: F401  # 自动挂载四大领域模块目录
 
@@ -61,6 +62,31 @@ class HybridSemanticIndexTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_external_endpoint_switch_requires_new_vectors(self):
+        endpoint_a = "https://first.example/v1"
+        endpoint_b = "https://second.example/v1"
+        with closing(corpus.open_library(self.db_path)) as db:
+            sem.save_embedding_config(db, "openai_compat", "test-model")
+            with patch.object(sem, "read_compat_config", return_value={"base_url": endpoint_a, "is_local": False}):
+                sem.build_semantic_index(db, self.doc_id, _semantic_mock_embed, expected_external_endpoint=endpoint_a)
+            with patch.object(sem, "read_compat_config", return_value={"base_url": endpoint_b, "is_local": False}):
+                self.assertEqual(sem.semantic_status(db, self.doc_id)["status"], "incompatible")
+                with patch.object(sem, "_embed_passage_texts", wraps=sem._embed_passage_texts) as embed:
+                    sem.build_semantic_index(db, self.doc_id, _semantic_mock_embed, expected_external_endpoint=endpoint_b)
+                    embed.assert_called_once()
+                self.assertEqual(sem.semantic_status(db, self.doc_id)["status"], "ready")
+
+    def test_wiki_keeps_verdict_attached_to_the_reviewed_claim(self):
+        anchor = {"start_offset": 0, "end_offset": 6, "quote_hash": "anchor"}
+        approved = {**anchor, "proposition": "甲到家。", "verification_status": "supported"}
+        candidate = {**anchor, "proposition": "甲在离家二十年后才回到家。", "verification_status": "navigational_candidate"}
+        for first, second in ((approved, candidate), (candidate, approved)):
+            result = lwe._lw_merge_anchors([first], [second])
+            self.assertEqual(
+                {item["proposition"]: item["verification_status"] for item in result},
+                {item["proposition"]: item["verification_status"] for item in (approved, candidate)},
+            )
 
     def test_fts5_handles_single_char_proper_noun_and_natural_language(self):
         """验证 FTS5 预切 1/2-gram 对单字、专名与含疑问虚词自然语言长句均不发生零命中。"""

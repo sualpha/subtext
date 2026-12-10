@@ -173,8 +173,16 @@ export function resolveReaderFontStack(
 export const loadReadingPreferences = async () =>
   normalizeReadingPreferences(await invoke<ReadingPreferences>('load_reading_preferences'))
 
-export const saveReadingPreferences = async (preferences: ReadingPreferences) =>
-  normalizeReadingPreferences(await invoke<ReadingPreferences>('save_reading_preferences', { preferences }))
+let readingPreferencesWrites: Promise<unknown> = Promise.resolve()
+
+export function saveReadingPreferences(preferences: ReadingPreferences) {
+  const snapshot = normalizeReadingPreferences(preferences)
+  const write = readingPreferencesWrites.then(async () =>
+    normalizeReadingPreferences(await invoke<ReadingPreferences>('save_reading_preferences', { preferences: snapshot })),
+  )
+  readingPreferencesWrites = write.catch(() => {})
+  return write
+}
 
 export const listSystemFonts = () =>
   invoke<SystemFontInfo[]>('list_system_fonts')

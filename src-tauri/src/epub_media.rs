@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tauri::AppHandle;
 
-const EPUB_MEDIA_PARSER_VERSION: i64 = 1;
+const EPUB_MEDIA_PARSER_VERSION: i64 = 2;
 
 const EPUB_MEDIA_ENGINE: &str = concat!(
     include_str!("../../backend/library/book_profiler.py"),

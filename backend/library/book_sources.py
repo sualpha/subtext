@@ -869,16 +869,19 @@ def carry_forward_append_only_snapshot(db, prev_doc_id, new_doc_id):
     # 3) 历史研究轮次、阅读书签/批注/收藏、知识图谱、已扫区间、Wiki、封面与用量记录统一无损迁移
     migrate_tables = (
         "research_turns",
+        "research_turn_feedback",
         "reading_bookmarks",
         "reading_annotations",
         "document_covers",
         "chapter_guides",
         "quick_lookup_cache",
         "passage_studies",
+        "saved_passage_studies",
         "knowledge_assessments",
         "knowledge_builds",
         "knowledge_entities",
         "knowledge_assertions",
+        "knowledge_identity_revisions",
         "knowledge_evidence_links",
         "knowledge_relationships",
         "knowledge_events",
@@ -894,6 +897,7 @@ def carry_forward_append_only_snapshot(db, prev_doc_id, new_doc_id):
         "llm_wiki_page_revisions",
         "llm_wiki_links",
         "research_topics",
+        "research_topic_items",
         "ai_usage_records",
         "stylistics_computations",
         "study_group_works",
@@ -913,6 +917,34 @@ def carry_forward_append_only_snapshot(db, prev_doc_id, new_doc_id):
                 f"UPDATE {tbl} SET document_id = ? WHERE document_id = ?",
                 (new_doc_id, prev_doc_id),
             )
+
+    def rebind_diagram_anchors(item):
+        if isinstance(item, list):
+            for value in item:
+                rebind_diagram_anchors(value)
+        elif isinstance(item, dict):
+            if item.get("document_id") == prev_doc_id and item.get("source_kind") != "reference":
+                item["document_id"] = new_doc_id
+                if item.get("snapshot_hash") == prev_row["text_hash"]:
+                    item["snapshot_hash"] = new_hash
+            for value in item.values():
+                rebind_diagram_anchors(value)
+
+    for table, key, column in (
+        ("research_turns", "turn_id", "diagrams_json"),
+        ("topic_maps", "map_id", "map_json"),
+        ("topic_maps", "map_id", "analysis_json"),
+    ):
+        if column not in _cols(table):
+            continue
+        for row in db.execute(f"SELECT {key}, {column} FROM {table} WHERE document_id = ?", (new_doc_id,)).fetchall():
+            try:
+                payload = json.loads(row[column])
+            except (TypeError, ValueError):
+                continue
+            rebind_diagram_anchors(payload)
+            db.execute(f"UPDATE {table} SET {column} = ? WHERE {key} = ?",
+                       (json.dumps(payload, ensure_ascii=False), row[key]))
 
     # 4) 若旧快照未被跨版本对读（edition_alignments）显式引用，则清理已替代的旧快照，保持书库单本干净；
     #    同时将旧快照的语义切片挂靠到新文档 ID（保留原 snapshot_hash），供新快照建索引时按 chunk_hash 无损复用前序章节向量。

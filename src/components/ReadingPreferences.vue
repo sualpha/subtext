@@ -22,7 +22,6 @@ const props = defineProps<{ current: ReadingPreferences; loadFailed: boolean }>(
 const emit = defineEmits<{
   close: []
   preview: [preferences: ReadingPreferences, fontStack?: string]
-  saved: [preferences: ReadingPreferences]
 }>()
 
 const drawerEl = ref<HTMLElement | null>(null)
@@ -49,8 +48,14 @@ const lexiconError = ref('')
 
 // 当外部（例如命令面板或顶栏切换主题）更新偏好时同步抽屉内部状态
 watch(() => props.current, next => {
-  if (saveState.value === 'pending' || saveState.value === 'saving') return
-  draft.value = normalizeReadingPreferences(next)
+  const normalized = normalizeReadingPreferences(next)
+  if ((Object.keys(normalized) as (keyof ReadingPreferences)[]).every(key => normalized[key] === draft.value[key])) return
+  clearTimers()
+  saveSeq += 1
+  dirty = false
+  saving.value = false
+  saveState.value = 'idle'
+  draft.value = normalized
 }, { deep: true })
 
 function pct(value: number, min: number, max: number): string {
@@ -144,9 +149,8 @@ async function persistNow() {
   error.value = ''
   dirty = false
   try {
-    const saved = await saveReadingPreferences(snapshot)
+    await saveReadingPreferences(snapshot)
     if (seq !== saveSeq) return
-    emit('saved', saved)
     saveState.value = 'saved'
     savedHintTimer = window.setTimeout(() => {
       if (saveState.value === 'saved') saveState.value = 'idle'
@@ -162,6 +166,7 @@ async function persistNow() {
 }
 
 function scheduleSave(immediate = false) {
+  saveSeq += 1
   if (saveTimer !== undefined) window.clearTimeout(saveTimer)
   dirty = true
   saveState.value = 'pending'

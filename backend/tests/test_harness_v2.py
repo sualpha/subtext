@@ -4,6 +4,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import agent_runtime
 import book_profiler
@@ -717,8 +718,8 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("眼神微冷", rag_res["windows"][0]["text"])
             self.assertIn("留了个心眼", rag_res["windows"][0]["text"])
 
-    async def test_quick_mode_single_turn_prefetch_pin_and_finish(self):
-        """验证快速模式下首轮预检索直喂 + 单轮 finish 同带 pin_evidence + 确定性快速核验仅耗 1 次模型调用。"""
+    async def test_quick_mode_prefetch_pin_and_independent_review(self):
+        """快速档首轮直接锁证，随后仍执行独立语义复核。"""
         filler = "秋风吹过长街，灯笼在檐下摇晃，远处的更鼓声沉闷地敲了三下。" * 45
         target = "第三回 密信\n沈砚拆开火漆密信，冷声道：「这封信里的印章是假的。」说完便将信纸投入炭盆烧成灰烬。"
         text = "第一回 启程\n" + filler + "\n" + target + "\n" + filler
@@ -741,18 +742,20 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                             "arguments_json": json.dumps({
                                 "claim_type": "attribution",
                                 "attribution": "沈砚",
-                                "proposition": "沈砚认出火漆密信上的印章是假的并当场烧毁。",
+                                "proposition": "沈砚说信里的印章是假的。",
                                 "quote": "这封信里的印章是假的。",
                             }),
                         }
                     ],
                     "final_answer": {
-                        "summary": "沈砚在第三回拆开火漆密信后，立刻识破印章是假的，并将信纸投入炭盆烧毁。",
+                        "summary": "沈砚说信里的印章是假的。",
                         "limitations": "已基于首轮预检索命中的第三回正文逐字核验。",
                         "sections": [],
                         "follow_up_suggestions": ["这封假密信是谁寄来的？"],
                     },
-                }
+                },
+                {"supported_evidence_ids": ["E1"], "supported_section_indices": [0],
+                 "summary_supported": True, "needs_revision": False},
             ])
             # 不传独立 reviewer（review_model=None），模拟未单独配置复核模型的默认快速对话场景
             res = await research_harness.run_harness_research(
@@ -760,11 +763,78 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                 strategy_mode="hybrid_rag",
             )
             self.assertEqual(res["status"], "completed")
-            # 全程仅 1 次 LLM 调用！
-            self.assertEqual(res["attempts"], 1)
+            self.assertEqual(res["attempts"], 2)
+            self.assertEqual(primary.calls[-1][0], research_harness_spec.HARNESS_VERIFY_PROMPT)
             self.assertEqual(len(res["verified_evidences"]), 1)
             self.assertEqual(res["verified_evidences"][0]["quote"], "这封信里的印章是假的。")
             self.assertTrue(any(step["tool"] == "zero_step_prefetch" for step in res["trace"]))
+
+
+    async def test_wiki_compile_cannot_send_without_matching_preview(self):
+        with closing(corpus.open_library(self.db_path)) as db:
+            preview, _ = wiki_topics._wiki_compile_preview(db, self.philo_id, None, "auto")
+            self.assertTrue(preview["chapter_indices"])
+        with patch.object(wiki_topics, "_WikiCompileModel") as model:
+            for preview_id in (None, "stale"):
+                with self.subTest(preview_id=preview_id):
+                    with self.assertRaisesRegex(wiki_topics.WikiTopicError, "重新确认"):
+                        await wiki_topics._cancellable_compile_llm_wiki(
+                            self.db_path, self.philo_id, preview["chapter_indices"], "auto", None, preview_id,
+                        )
+            model.assert_not_called()
+
+    async def test_refused_or_timed_out_map_never_reaches_delivery(self):
+        with closing(corpus.open_library(self.db_path)) as db:
+            manifest = research_harness.build_single_doc_manifest(
+                db, self.short_id, 0, len(self.short_novel), "全书范围",
+            )
+
+            async def draft_map(runtime, *args, **kwargs):
+                pin = runtime.dispatch("pin_evidence", {
+                    "quote": "当年未回头，如今倒念旧了。", "proposition": "人物说自己念旧。",
+                    "claim_type": "attribution", "attribution": "林知远",
+                })
+                self.assertTrue(pin["ok"])
+                drawn = runtime.dispatch("render_topic_map", {
+                    "title": "夜雪和铜炉", "visual_form": "tree",
+                    "nodes": [
+                        {"id": "root", "label": "铜炉"},
+                        {"id": "return", "parent_id": "root", "label": "铜炉引发返乡",
+                         "evidence_ids": [pin["evidence_id"]]},
+                    ],
+                })
+                self.assertTrue(drawn["ok"], drawn)
+                return {"summary": "人物说自己念旧。"}, 1, []
+
+            def time_out(_payload):
+                raise research_harness.EngineError("复核超时。")
+
+            declined = {
+                "supported_evidence_ids": ["E1"], "supported_section_indices": [0],
+                "summary_supported": True, "needs_revision": True, "critique": "删除没有依据的返乡情节。",
+            }
+            with patch.object(research_harness, "_run_structured_action_loop", draft_map):
+                for review in (declined, time_out):
+                    outcome = await research_harness.run_harness_research(
+                        db, manifest, "画一张铜炉的思维导图", [], object(), _FakeAsyncModel([review]),
+                        enable_wiki_writeback=False,
+                    )
+                    self.assertEqual(outcome["diagrams"], [])
+                    self.assertIn("导图尚未通过", outcome["limitations"])
+
+    async def test_no_pins_withholds_model_summary(self):
+        with closing(corpus.open_library(self.db_path)) as db:
+            manifest = research_harness.build_single_doc_manifest(
+                db, self.short_id, 0, len(self.short_novel), "全书范围",
+            )
+            runtime = research_harness.ResearchHarnessRuntime(db, manifest)
+            model = _FakeAsyncModel([])
+            draft = {"summary": "主角登上了月球。", "limitations": "原文明确记载登月。"}
+            outcome = await research_harness.verify_harness_deliverable(runtime, "主角的结局？", draft, model)
+            self.assertEqual(outcome["status"], "insufficient_evidence")
+            self.assertNotIn("月球", outcome["summary"])
+            self.assertNotIn("登月", outcome["limitations"])
+            self.assertEqual(model.calls, [])
 
 
 if __name__ == "__main__":

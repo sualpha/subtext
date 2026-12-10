@@ -953,7 +953,9 @@ async function pollJob(state: ResearchExecution, jobId: number) {
       } else if ('report' in update) {
         if (isMultiBook.value) activeMultiReport.value = update.report
         void refreshMultiReports()
-        state.statusNotice = '多书自主研究已完成独立证据复核并保存。'
+        state.statusNotice = update.report.status === 'partial'
+          ? '多书研究已中断，已保存阶段性依据与覆盖缺口。'
+          : '多书研究报告已保存。'
       }
       if (execution.value === state) scrollStreamToBottom()
     } else if (update.state === 'failed') {

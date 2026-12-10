@@ -5,6 +5,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import corpus
@@ -93,6 +94,41 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'ai_policy_settings'").fetchone())
             self.assertEqual(engine_settings.read_preferences(db)["active"], "codex")
             self.assertEqual(engine_settings.document_usage_summary(db, self.doc_id)["completion_tokens"], 35)
+
+    def test_oversized_export_leaves_previous_archive(self):
+        archive = self.root / "backup.zip"
+        backup.create_backup(self.db_path, archive)
+        old_content = archive.read_bytes()
+        for limit in ("MAX_MEMBER_BYTES", "MAX_ARCHIVE_BYTES"):
+            with self.subTest(limit=limit), patch.object(backup, limit, 1024):
+                with self.assertRaises(backup.BackupError):
+                    backup.create_backup(self.db_path, archive)
+                self.assertEqual(archive.read_bytes(), old_content)
+
+    def test_restore_sqlite_full_keeps_existing_wal_records(self):
+        archive = self.root / "backup.zip"
+        backup.create_backup(self.db_path, archive)
+        target = self.root / "current.sqlite3"
+        connect = sqlite3.connect
+        with closing(connect(target)) as current:
+            current.execute("PRAGMA journal_mode=WAL")
+            current.execute("PRAGMA wal_autocheckpoint=0")
+            with current:
+                current.execute("CREATE TABLE original_notes (body TEXT)")
+                current.execute("INSERT INTO original_notes VALUES ('本机笔记')")
+
+            def limit_restore_destination(path, *args, **kwargs):
+                db = connect(path, *args, **kwargs)
+                if path == target:
+                    db.execute("PRAGMA max_page_count=2")
+                return db
+
+            draft = backup.inspect_backup(target, archive)
+            with patch.object(backup.sqlite3, "connect", side_effect=limit_restore_destination):
+                with self.assertRaisesRegex(backup.BackupError, "保留原有数据"):
+                    backup.restore_backup(target, archive, draft["archive_sha256"])
+            self.assertEqual(current.execute("SELECT body FROM original_notes").fetchone()[0], "本机笔记")
+            self.assertEqual(current.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_corrupted_or_tampered_backup_preserves_existing_workspace(self):
         archive = self.root / "tampered.zip"

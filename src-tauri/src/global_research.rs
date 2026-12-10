@@ -257,8 +257,8 @@ pub fn cross_work_status(jobs: State<'_, CrossWorkJobs>, job_id: u64) -> Result<
     Ok(match &job.outcome {
         None if job.cancelled => json!({ "state": "cancelling", "phase": job.phase, "trace": job.trace, "rlm_progress": job.rlm_progress }),
         None => json!({ "state": "running", "phase": job.phase, "trace": job.trace, "rlm_progress": job.rlm_progress }),
-        Some(_) if job.cancelled => json!({ "state": "cancelled" }),
         Some(Ok(report)) => json!({ "state": "finished", "report": report }),
+        Some(Err(_)) if job.cancelled => json!({ "state": "cancelled" }),
         Some(Err(error)) => json!({ "state": "failed", "error": error }),
     })
 }

@@ -16,6 +16,7 @@ for sub in ("backend/core", "backend/library", "backend/knowledge", "backend/res
 
 import book_sources as bs
 import corpus
+import global_research
 import research_harness as rh
 import research_harness_spec as rhs
 import research_sessions as rs
@@ -330,7 +331,6 @@ class TopicMapsTests(unittest.TestCase):
                     "帮我画主角的人物关系图",
                     {"summary": "已绘制塔拉核心人物关系图。", "sections": [{"heading": "关系概览", "content": "父亲反对求学[E1]", "evidence_ids": [e1]}]},
                     _FakeReviewer(),
-                    dedicated_reviewer=False,
                 )
             )
             self.assertEqual(len(captured_payloads), 1)
@@ -338,6 +338,57 @@ class TopicMapsTests(unittest.TestCase):
             self.assertEqual(len(captured_payloads[0]["topic_maps"][0]["edges"]), 5)
             self.assertTrue(verified["needs_revision"])
             self.assertIn("剑桥导师", verified["critique"])
+
+            self.assertFalse(verified.get("verified_topic_maps"))
+
+            class PassingReviewer:
+                async def request(self, prompt, payload, schema):
+                    return {
+                        "supported_evidence_ids": list(rt2.pinned),
+                        "supported_section_indices": [0],
+                        "summary_supported": True,
+                        "needs_revision": False,
+                    }
+
+            accepted = asyncio.run(rh.verify_harness_deliverable(
+                rt2, "帮我画主角的人物关系图",
+                {"summary": "父亲反对求学。"}, PassingReviewer(),
+            ))
+            self.assertEqual(accepted["verified_topic_maps"], rt2.diagrams)
+
+    def test_external_map_anchor_is_verified_against_its_reference(self):
+        reference_path = self.book_file.with_name("书评.txt")
+        quote = "评者认为大学象征新的可能。"
+        reference_path.write_text(quote, encoding="utf-8")
+        with closing(corpus.open_library(self.db_path)) as db:
+            ref = global_research.import_external_reference(
+                db, reference_path, author="评论者", source_edition="测试稿", license_note="测试原创",
+                linked_document_ids=[self.doc_id],
+            )
+            manifest = rh.build_single_doc_manifest(
+                db, self.doc_id, 0, len(self.book_text), "全书范围", include_external_refs=True,
+            )
+            runtime = rh.ResearchHarnessRuntime(db, manifest)
+            pin = runtime.dispatch("pin_evidence", {
+                "source_kind": "reference", "ref_id": ref["ref_id"], "quote": quote, "proposition": quote,
+            })
+            self.assertTrue(pin["ok"])
+            result = runtime.dispatch("render_topic_map", {
+                "title": "大学主题", "visual_form": "tree",
+                "nodes": [
+                    {"id": "root", "label": "大学"},
+                    {"id": "study", "parent_id": "root", "label": "评论者的观点", "evidence_ids": [pin["evidence_id"]]},
+                ],
+            })
+            self.assertTrue(result["ok"], result)
+            source = tm._tm_load_doc(db, self.doc_id)
+            diagram = runtime.diagrams[0]
+            evidence = tm._tm_reverify_map_evidence(db, source, diagram, source["text_hash"])["nodes"][1]["evidence"][0]
+            self.assertTrue(evidence["valid"])
+            self.assertEqual(evidence["source_kind"], "reference")
+            self.assertEqual(evidence["ref_id"], ref["ref_id"])
+            self.assertEqual(evidence["quote"], quote)
+            self.assertNotEqual(evidence["quote"], self.book_text[:len(quote)])
 
     def test_3_snapshot_carry_forward_cascade_delete_and_bootstrap_ipc(self):
         """验证追更无损继承、删书级联清理，以及经 engine_bootstrap.py 启动的轻量化 IPC 正常响应。"""

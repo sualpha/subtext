@@ -181,6 +181,12 @@ class KnowledgeEngineTests(unittest.TestCase):
             res = ke.import_curated_bundle(db, self.doc_id, bundle_file)
             self.assertEqual(res["grounded_count"], 1)
 
+            verification = db.execute("SELECT verification FROM knowledge_assertions").fetchone()[0]
+            self.assertEqual(verification, "unverified")
+            corpus.delete_document(db, self.doc_id)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM knowledge_assertions").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

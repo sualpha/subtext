@@ -1259,7 +1259,7 @@ def persist_turn(db, preview, outcome):
         # 对话中通过 render_topic_map 生成的主题导图自动沉淀到本书 topic_maps 库，方便右侧「主题导图」栏随读查阅
         topic_maps_to_save = [d for d in diagrams_data if isinstance(d, dict) and d.get("kind") == "topic_map"]
         if topic_maps_to_save:
-            db.executescript("""
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS topic_maps (
                     map_id TEXT PRIMARY KEY,
                     document_id TEXT NOT NULL REFERENCES source_documents(document_id),
@@ -1275,7 +1275,9 @@ def persist_turn(db, preview, outcome):
                     model TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
-                );
+                )
+            """)
+            db.execute("""
                 CREATE INDEX IF NOT EXISTS topic_maps_by_doc
                 ON topic_maps (document_id, snapshot_hash, updated_at DESC);
             """)

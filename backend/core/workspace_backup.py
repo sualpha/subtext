@@ -7,6 +7,7 @@ import platform
 import shutil
 import sqlite3
 import sys
+from time import monotonic
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -117,6 +118,8 @@ def create_backup(db_path, destination):
             "documents": documents,
         }
         manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+        if max(len(manifest_bytes), manifest["library_bytes"]) > MAX_MEMBER_BYTES:
+            raise BackupError("研究空间超过当前备份格式支持的解压大小上限。")
 
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +130,8 @@ def create_backup(db_path, destination):
                 with ZipFile(temp_zip, "w", compression=ZIP_DEFLATED) as archive:
                     archive.writestr("manifest.json", manifest_bytes)
                     archive.write(snapshot_path, arcname="library.sqlite3")
+                if temp_zip.stat().st_size > MAX_ARCHIVE_BYTES:
+                    raise BackupError("研究空间超过当前备份格式支持的压缩包大小上限。")
                 os.replace(temp_zip, destination)
             finally:
                 temp_zip.unlink(missing_ok=True)
@@ -248,32 +253,20 @@ def restore_backup(db_path, archive_path, expected_archive_sha256):
             prepare_backup_task_records(restored_db, restoring=True)
 
         db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        staged = db_path.with_name(f".{db_path.name}.restoring")
-        rollback = db_path.with_name(f".{db_path.name}.rollback")
-        had_existing = db_path.is_file()
+        # SQLite copies into a destination write transaction and rolls it back on
+        # failure. Keep the live database and its journals under SQLite control.
+        deadline = monotonic() + 30
+
+        def check_restore_progress(status, _remaining, _total):
+            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and monotonic() >= deadline:
+                raise BackupError("当前书库仍在使用，请等待写入完成后重试恢复。")
+
         try:
-            shutil.copyfile(extracted_db, staged)
-            if had_existing:
-                shutil.copyfile(db_path, rollback)
-            os.replace(staged, db_path)
-            # 清理可能残留的旧 WAL/SHM 文件并验证新库可打开。
-            for suffix in ("-wal", "-shm"):
-                side = db_path.with_name(db_path.name + suffix)
-                side.unlink(missing_ok=True)
-            with closing(sqlite3.connect(db_path, timeout=30)) as verify_db:
-                integrity = verify_db.execute("PRAGMA integrity_check").fetchone()
-                if not integrity or integrity[0] != "ok":
-                    raise BackupError("恢复后校验失败，已回滚原有数据。")
-        except Exception as error:
-            staged.unlink(missing_ok=True)
-            if had_existing and rollback.is_file():
-                os.replace(rollback, db_path)
-            if isinstance(error, BackupError):
-                raise
+            with closing(sqlite3.connect(extracted_db, timeout=30)) as source_db:
+                with closing(sqlite3.connect(db_path, timeout=30)) as destination_db:
+                    source_db.backup(destination_db, pages=256, progress=check_restore_progress)
+        except (OSError, sqlite3.Error) as error:
             raise BackupError("恢复过程中出现磁盘或权限错误，已保留原有数据。") from error
-        finally:
-            staged.unlink(missing_ok=True)
-            rollback.unlink(missing_ok=True)
 
     return {
         "restored": True,

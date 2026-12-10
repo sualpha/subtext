@@ -1716,6 +1716,10 @@ class ResearchHarnessRuntime:
                 evs.append({
                     "evidence_id": eid,
                     "document_id": pinned.get("document_id") or "",
+                    "source_kind": pinned["source_kind"],
+                    "ref_id": pinned.get("ref_id"),
+                    "snapshot_hash": pinned["snapshot_hash"],
+                    "work_title": pinned["work_title"],
                     "start_offset": int(pinned["start_offset"]),
                     "end_offset": int(pinned["end_offset"]),
                     "quote_hash": str(pinned.get("quote_hash") or ""),
@@ -2834,7 +2838,7 @@ async def _run_structured_action_loop(runtime, question, history, attached_conte
 
 
 async def verify_harness_deliverable(
-    runtime, question, raw_answer, reviewer, report_phase=None, *, dedicated_reviewer=False,
+    runtime, question, raw_answer, reviewer, report_phase=None,
 ):
     """独立 Evidence Engine 严格复核闸门（INV-06/07/10/11/18），并输出可驱动自动纠偏的 critique。"""
     summary, limitations, sections, followups = _normalize_final_answer(raw_answer, runtime)
@@ -2843,8 +2847,8 @@ async def verify_harness_deliverable(
     if not pinned_list and not pinned_web_list:
         return {
             "status": "insufficient_evidence",
-            "summary": summary or "在本次自主检索与精读的原文范围内，暂未找到足以支撑正式结论的可靠依据；欢迎补充大致章节、人物别称或相关桥段，我再帮你继续深挖。",
-            "limitations": limitations or "已通过目录导航与检索排查当前授权范围，建议补充具体线索或扩大研究范围。",
+            "summary": "本次研究暂未找到足以支撑结论的可靠依据。",
+            "limitations": "可以补充具体线索，或调整研究范围后再试。",
             "sections": [],
             "follow_up_suggestions": followups or [
                 "帮我换几个同义词或相近情节再全书搜一遍",
@@ -2870,35 +2874,6 @@ async def verify_harness_deliverable(
 
     topic_maps = [d for d in getattr(runtime, "diagrams", []) if d.get("kind") == "topic_map"]
     requires_topic_map = "[导图要求：" in str(question or "")
-
-    # 快速模式零延迟确定性复核通道：
-    # 当处于 quick 档且未配置独立复核分工模型、且本轮未要求或绘制主题导图时，直接完成引用闭环检查；
-    # 只要本轮开启了画导图或绘制了 topic_map，一律强制经过独立 AI 复核员自检！
-    if (
-        runtime.manifest.depth == "quick"
-        and not dedicated_reviewer
-        and not topic_maps
-        and not requires_topic_map
-        and summary
-        and all(ev.get("quote") and ev.get("quote_hash") for ev in pinned_list)
-        and all(ev.get("snippet") and ev.get("snippet_hash") for ev in pinned_web_list)
-        and all(sec.get("evidence_ids") for sec in sections)
-    ):
-        return {
-            "status": "completed",
-            "summary": summary,
-            "limitations": limitations or "以上结论已通过原文逐字坐标与外部考据快照确定性核验（快速模式）。",
-            "sections": sections,
-            "follow_up_suggestions": followups,
-            "verified_evidences": pinned_list,
-            "verified_web_evidences": pinned_web_list,
-            "omitted": 0,
-            "review_attempts": 0,
-            "needs_revision": False,
-            "critique": "",
-            "missing_angles": [],
-            "rejected_evidence_ids": [],
-        }
 
     if report_phase:
         report_phase("reviewing")
@@ -2953,6 +2928,7 @@ async def verify_harness_deliverable(
                 "title": tm.get("title") or "",
                 "visual_form": tm.get("visual_form") or "tree",
                 "form_reason": tm.get("form_reason") or "",
+                "thesis": (tm.get("analysis") or {}).get("thesis") or "",
                 "nodes": [
                     {
                         "id": n.get("id"),
@@ -2960,6 +2936,7 @@ async def verify_harness_deliverable(
                         "label": n.get("label"),
                         "summary": n.get("summary"),
                         "tag": n.get("tag"),
+                        "claim_type": n.get("claim_type"),
                         "evidence_ids": n.get("evidence_ids") or [],
                     }
                     for n in (tm.get("nodes") or [])
@@ -3002,7 +2979,7 @@ async def verify_harness_deliverable(
         if idx not in supported_sec_raw:
             continue
         kept_ids = [eid for eid in sec["evidence_ids"] if eid in supported_id_set]
-        if kept_ids or verified_evidences or verified_web_evidences:
+        if kept_ids:
             verified_sections.append({
                 "heading": sec["heading"],
                 "content": sec["content"],
@@ -3012,7 +2989,7 @@ async def verify_harness_deliverable(
     critique = str(review.get("critique") or "").strip()[:600]
     raw_missing = review.get("missing_angles")
     missing_angles = [str(m).strip()[:160] for m in raw_missing if str(m).strip()][:4] if isinstance(raw_missing, list) else []
-    explicit_revise = bool(review.get("needs_revision", False))
+    explicit_revise = review.get("needs_revision") is not False
     omitted = max(0, (len(pinned_list) + len(pinned_web_list)) - (len(verified_evidences) + len(verified_web_evidences)))
 
     substantive_flaw = (
@@ -3072,6 +3049,9 @@ async def verify_harness_deliverable(
         "limitations": limitations,
         "sections": verified_sections,
         "follow_up_suggestions": followups,
+        # Retain only the diagrams from this completed review round. Subsequent
+        # tool calls can replace entries in runtime.diagrams.
+        "verified_topic_maps": topic_maps if not needs_revision else [],
         "verified_evidences": verified_evidences,
         "verified_web_evidences": verified_web_evidences,
         "omitted": omitted,
@@ -3085,8 +3065,10 @@ async def verify_harness_deliverable(
 
 def _build_partial_outcome(runtime, reason):
     """中断或超时后，仅保留已通过确定性原著锚定的阶段性发现，并明确标注未完成复核缺口（U10 / U19）。"""
-    pinned_list = list(runtime.pinned.values())
-    pinned_web_list = list(getattr(runtime, "pinned_web", {}).values())
+    pinned_list = [{**ev, "proposition": ev["quote"]} for ev in runtime.pinned.values()]
+    pinned_web_list = [
+        {**ev, "note": ev["snippet"]} for ev in getattr(runtime, "pinned_web", {}).values()
+    ]
     if not pinned_list and not pinned_web_list:
         return None
     return {
@@ -3244,7 +3226,6 @@ async def run_harness_research(db, manifest, question, history, primary_model, r
         except Exception:
             initial_prefetch = None
 
-    dedicated_reviewer = (review_model is not None and review_model is not primary_model)
 
     extra_prompt_tokens = 0
     extra_completion_tokens = 0
@@ -3291,7 +3272,7 @@ async def run_harness_research(db, manifest, question, history, primary_model, r
 
         verified = await verify_harness_deliverable(
             runtime, effective_question, raw_answer, reviewer,
-            report_phase=report_phase, dedicated_reviewer=dedicated_reviewer,
+            report_phase=report_phase,
         )
         attempts += verified["review_attempts"]
 
@@ -3360,7 +3341,7 @@ async def run_harness_research(db, manifest, question, history, primary_model, r
 
             verified = await verify_harness_deliverable(
                 runtime, effective_question, raw_answer, reviewer,
-                report_phase=report_phase, dedicated_reviewer=dedicated_reviewer,
+                report_phase=report_phase,
             )
             attempts += verified["review_attempts"]
 
@@ -3473,35 +3454,16 @@ async def run_harness_research(db, manifest, question, history, primary_model, r
 
     cov_note = _coverage_summary(runtime, strategy_info=strategy_info)
     limitations = verified["limitations"] or cov_note
+    if has_drawn_topic_map and not verified.get("verified_topic_maps"):
+        limitations = f"{limitations} 本轮主题导图尚未通过独立复核。"
     if cov_note not in limitations and verified["status"] == "completed":
         limitations = f"{limitations}（{cov_note}）" if limitations else cov_note
 
     # 独立证据守门过滤主题导图：按已通过复核的证据 ID 过滤每个节点挂接的原文锚点（INV-11 / INV-18）
-    verified_diagrams = []
+    verified_diagrams = list(verified.get("verified_topic_maps", []))
     supported_eid_set = {ev["evidence_id"] for ev in (verified.get("verified_evidences") or [])}
     for diag in getattr(runtime, "diagrams", []):
-        if diag.get("kind") == "topic_map":
-            clean_nodes = []
-            for n in (diag.get("nodes") or []):
-                kept_evs = [
-                    ev for ev in (n.get("evidence") or [])
-                    if not ev.get("evidence_id") or ev.get("evidence_id") in supported_eid_set
-                ]
-                clean_nodes.append({
-                    **n,
-                    "evidence_ids": [ev["evidence_id"] for ev in kept_evs if ev.get("evidence_id")],
-                    "evidence": kept_evs,
-                })
-            if len(clean_nodes) >= 2:
-                verified_diagrams.append({
-                    **diag,
-                    "nodes": clean_nodes,
-                    "stats": {
-                        "node_count": len(clean_nodes),
-                        "edge_count": len(diag.get("edges") or []),
-                        "grounded_nodes": sum(1 for n in clean_nodes if n.get("evidence")),
-                    },
-                })
+        if diag.get("kind") == "topic_map" or verified["status"] != "completed":
             continue
         kept_edges = []
         for edge in (diag.get("edges") or []):

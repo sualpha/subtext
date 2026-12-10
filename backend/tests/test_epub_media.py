@@ -112,6 +112,17 @@ class EpubMediaTests(unittest.TestCase):
         self.epub_file = self.root / "大观园考据图志.epub"
         self.epub_file.write_bytes(build_illustrated_epub())
 
+    def test_figure_between_text_keeps_corpus_offset(self):
+        html = '<body>甲乙丙<figure><img src="../Images/map.png" alt="图"/></figure>丁戊己</body>'
+        body = corpus.EpubBody()
+        media = epub_media._EpubMediaBody("OEBPS/Text/plate.xhtml", 0)
+        for parser in (body, media):
+            parser.feed(html)
+            parser.close()
+            parser.flush()
+        self.assertEqual(media.paragraphs, [text for text, _ in body.paragraphs])
+        self.assertEqual(media.media_items[0]["offset"], body.paragraphs[0][0].index("丁"))
+
     def test_extracts_valid_images_preserves_text_hash_and_blocks_unsafe_payloads(self):
         with closing(corpus.open_library(self.library)) as db:
             imported = corpus.import_document(db, self.epub_file)
