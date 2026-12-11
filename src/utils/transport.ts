@@ -11,17 +11,19 @@ export type { UnlistenFn } from '@tauri-apps/api/event'
 export const isTauriDesktop = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 export const companionOnline = ref(false)
 export const companionAuthRequired = ref(false)
+export const companionAccessRequired = ref(false)
 export const companionSyncError = ref('')
 export const companionConflicts = ref<Record<string, ReadingPosition | null>>({})
 const PREFS_KEY = 'subtext.companion.reading-preferences'
 const PAIRED_KEY = 'subtext.companion.paired'
+const SESSION_PATH = '/api/auth/session'
 const activePositions = new Map<string, ReadingPosition | null>()
 
 class Offline extends Error {
-  constructor() { super('离线伴读（电脑未连接）。可以继续阅读已缓存的正文。') }
+  constructor(message = '离线伴读（电脑未连接）。可以继续阅读已缓存的正文。') { super(message) }
 }
 class AuthRequired extends Error {
-  constructor() { super('需要完成伴读配对。若外层登录失效，请重新打开伴读地址。') }
+  constructor() { super('需要重新完成 Subtext 伴读配对。') }
 }
 export const isCompanionConnectionError = (error: unknown) => error instanceof Offline || error instanceof AuthRequired
 
@@ -33,7 +35,7 @@ type RequestOptions = { upload?: boolean; keepalive?: boolean; signal?: AbortSig
 let restoringSession: Promise<void> | undefined
 
 function restoreSession() {
-  restoringSession ??= request<void>('/api/auth/session', {}, {}, false)
+  restoringSession ??= request<void>(SESSION_PATH, {}, {}, false)
     .finally(() => { restoringSession = undefined })
   return restoringSession
 }
@@ -57,21 +59,28 @@ async function request<T>(path: string, body: unknown, options: RequestOptions =
   }
   const isPairing = path === '/api/auth/pair'
   const payload = await response.json().catch(() => null)
-  if (canRestore && !isPairing && response.status === 401 && payload?.code === 'companion_session_required') {
-    await restoreSession()
-    return request<T>(path, body, options, false)
-  }
-  if (response.type === 'opaqueredirect' || (!isPairing && response.status === 401)) {
+  if (response.status === 401 && payload?.code === 'companion_session_required') {
+    if (canRestore && !isPairing) {
+      await restoreSession()
+      return request<T>(path, body, options, false)
+    }
     companionOnline.value = false
-    companionAuthRequired.value = true
-    throw new AuthRequired()
+    if (path === SESSION_PATH) {
+      companionAccessRequired.value = false
+      companionAuthRequired.value = true
+      try { localStorage.removeItem(PAIRED_KEY) } catch { /* 浏览器可禁用存储。 */ }
+      throw new AuthRequired()
+    }
+    // A newly restored session can be invalidated if the gateway restarts again before the retry arrives.
+    throw new Offline('正在恢复伴读连接，可以继续阅读已缓存的正文。')
   }
-  if ((!payload && response.status === 403) || (response.ok && !payload)) {
+  if (response.type === 'opaqueredirect'
+    || ([401, 403].includes(response.status) && payload?.status !== 'failure')) {
     companionOnline.value = false
-    companionAuthRequired.value = true
-    throw new AuthRequired()
+    companionAccessRequired.value = true
+    throw new Offline('Cloudflare Access 需要重新登录。可以继续阅读已缓存的正文。')
   }
-  if (response.status === 503 || (response.status >= 500 && !payload)) {
+  if (response.status === 503 || (response.status >= 500 && !payload) || (response.ok && !payload)) {
     companionOnline.value = false
     throw new Offline()
   }
@@ -79,6 +88,7 @@ async function request<T>(path: string, body: unknown, options: RequestOptions =
     throw new RpcError(payload?.error || (response.status === 413 ? '单文件上限为 50 MiB。' : '伴读请求未完成。'), response.status)
   }
   companionOnline.value = true
+  companionAccessRequired.value = false
   companionAuthRequired.value = false
   return payload.data as T
 }
@@ -99,7 +109,7 @@ export async function bootstrapCompanion() {
     try { localStorage.setItem(PAIRED_KEY, '1') } catch { /* 浏览器可禁用存储。 */ }
     return true
   } catch (error) {
-    if (!(error instanceof Offline)) return false
+    if (error instanceof AuthRequired) return false
     try { return localStorage.getItem(PAIRED_KEY) === '1' } catch { return false }
   }
 }

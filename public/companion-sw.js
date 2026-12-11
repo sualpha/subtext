@@ -1,4 +1,4 @@
-const CACHE = 'subtext-companion-shell-v3'
+const CACHE = 'subtext-companion-shell-v8'
 const SHELL = [
   '/', '/app-icon.png', '/manifest.webmanifest', '/fonts/lxgw-wenkai/font.css',
   '/companion-icon-180.png', '/companion-icon-192.png', '/companion-icon-512.png',

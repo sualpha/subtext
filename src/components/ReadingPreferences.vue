@@ -390,6 +390,28 @@ onBeforeUnmount(() => {
         <button class="btn btn-xs btn-secondary" type="button" :disabled="saving" @click="persistNow">重试</button>
       </div>
 
+      <section class="prefs-section" aria-label="翻页模式">
+        <span class="prefs-section-label"><BookOpen aria-hidden="true" />翻页模式</span>
+        <div class="prefs-width-seg" role="radiogroup" aria-label="翻页模式">
+          <button
+            v-for="option in readingModes"
+            :key="option.value"
+            type="button"
+            role="radio"
+            class="prefs-width-btn"
+            :class="{ active: draft.reading_mode === option.value }"
+            :aria-checked="draft.reading_mode === option.value"
+            :title="option.hint"
+            @click="selectReadingMode(option.value)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+        <span v-if="activeReadingModeHint" class="muted" style="font-size: 11px; line-height: 1.45;">
+          {{ activeReadingModeHint }}
+        </span>
+      </section>
+
       <!-- 1. 背景色卡 -->
       <section class="prefs-section" aria-label="背景纸张主题">
         <span class="prefs-section-label"><Palette aria-hidden="true" />背景</span>
@@ -574,29 +596,6 @@ onBeforeUnmount(() => {
             <span class="prefs-slider-val tabular">{{ formattedLetterGap }}</span>
           </div>
         </div>
-      </section>
-
-      <!-- 3. 翻页模式（上下滚动 / 单页翻页 / 双页书本） -->
-      <section class="prefs-section" aria-label="翻页模式">
-        <span class="prefs-section-label"><BookOpen aria-hidden="true" />翻页模式</span>
-        <div class="prefs-width-seg" role="radiogroup" aria-label="翻页模式">
-          <button
-            v-for="option in readingModes"
-            :key="option.value"
-            type="button"
-            role="radio"
-            class="prefs-width-btn"
-            :class="{ active: draft.reading_mode === option.value }"
-            :aria-checked="draft.reading_mode === option.value"
-            :title="option.hint"
-            @click="selectReadingMode(option.value)"
-          >
-            {{ option.label }}
-          </button>
-        </div>
-        <span v-if="activeReadingModeHint" class="muted" style="font-size: 11px; line-height: 1.45;">
-          {{ activeReadingModeHint }}
-        </span>
       </section>
 
       <!-- 4. 版心宽度 -->

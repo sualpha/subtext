@@ -4,7 +4,7 @@ import {
   Library, Maximize2, Minimize2, PanelLeft, PanelRight, Search, ShieldCheck, Sparkles, X,
 } from '@lucide/vue'
 import {
-  acceptCompanionPosition, companionConflicts, companionOnline, companionSyncError, fetchCompanionPosition, isCompanionConnectionError, isTauriDesktop,
+  acceptCompanionPosition, companionAccessRequired, companionConflicts, companionOnline, companionSyncError, fetchCompanionPosition, isCompanionConnectionError, isTauriDesktop,
   listen, prefetchReadingPages, refreshCompanionConnection, resolveCompanionPosition,
   syncCompanionWrites, type UnlistenFn,
 } from './utils/transport'
@@ -103,6 +103,7 @@ const landscapeCompanion = ref(companionWeb && mobileLandscapeQuery.matches)
 const compactCompanion = ref(companionWeb && (mobilePortraitQuery.matches || mobileLandscapeQuery.matches))
 const overlayWeb = ref(webOverlayQuery.matches)
 const mobileDrawer = ref<'library' | 'research' | null>(null)
+const mobileNavRevealed = ref(false)
 const mobileFocus = ref(false)
 const incomingPosition = ref<ReadingPosition | null>(null)
 const syncConflict = computed(() => Boolean(book.value && book.value.document_id in companionConflicts.value))
@@ -138,6 +139,7 @@ function toggleMobileDrawer(drawer: 'library' | 'research') {
 
 function showMobileReader() {
   mobileDrawer.value = null
+  mobileNavRevealed.value = false
   shelfOpen.value = false
   activeTab.value = 'reader'
 }
@@ -147,7 +149,41 @@ const canFocusMobileReader = computed(() =>
   compactCompanion.value && activeTab.value === 'reader' && !shelfOpen.value && Boolean(page.value) && !mobileDrawer.value,
 )
 const mobileReaderFocused = computed(() => mobileFocus.value && canFocusMobileReader.value)
+const mobileNavVisible = computed(() => compactCompanion.value && !mobileReaderFocused.value
+  && (mobileNavRevealed.value || mobileDrawer.value !== null))
 watch([compactCompanion, activeTab, shelfOpen, () => book.value?.document_id], () => { mobileFocus.value = false })
+watch([compactCompanion, mobileReaderFocused, mobileDrawer], ([compact, focused, drawer]) => {
+  if (!compact || focused || !drawer) mobileNavRevealed.value = false
+})
+
+let navDrag: PointerEvent | undefined
+let navDraggedAt = -Infinity
+
+function startMobileNavDrag(event: PointerEvent) {
+  if (!event.isPrimary || event.button !== 0) return
+  navDrag = event
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture(event.pointerId)
+}
+
+function endMobileNavDrag(event: PointerEvent) {
+  const start = navDrag
+  navDrag = undefined
+  if (!start || start.pointerId !== event.pointerId) return
+  const dy = event.clientY - start.clientY
+  if (Math.abs(dy) < 24 || Math.abs(dy) <= Math.abs(event.clientX - start.clientX)) return
+  navDraggedAt = performance.now()
+  setMobileNav(dy < 0)
+}
+
+function setMobileNav(open: boolean) {
+  mobileNavRevealed.value = open
+  if (!open) mobileDrawer.value = null
+}
+
+function toggleMobileNav(event: MouseEvent) {
+  if (event.detail === 0 || performance.now() - navDraggedAt > 400) setMobileNav(!mobileNavVisible.value)
+}
 const companionMode = ref<CompanionMode>('ai')
 const topicMapCount = ref(0)
 const railCollapsed = ref(companionWeb && !compactCompanion.value && webMediumQuery.matches)
@@ -261,6 +297,7 @@ function clearMobileTaps() {
 }
 
 function handleMobilePointerDown(event: PointerEvent) {
+  if (mobileNavVisible.value && !mobileDrawer.value) mobileNavRevealed.value = false
   if (event.pointerType !== 'touch') return
   if (!event.isPrimary || !isMobileFocusTarget(event.target)) {
     clearMobileTaps()
@@ -1006,14 +1043,23 @@ async function openBook(document: Book, force = false) {
   await openPage(knownPosition.page_start, knownPosition.offset)
 }
 
-async function openPage(offset: number, resumeAt?: number): Promise<boolean> {
+async function openPage(offset: number, resumeAt?: number, endBefore?: number): Promise<boolean> {
   if (!book.value) return false
   const request = ++readRequest
   reading.value = true
   readerError.value = ''
   try {
-    const nextPage = await readDocument(book.value.document_id, offset, catalog.value === null)
+    let nextPage = await readDocument(book.value.document_id, offset, catalog.value === null)
     if (request !== readRequest) return false
+    // After a chapter jump near the start of a book, the previous read can overlap the current section.
+    if (endBefore !== undefined && nextPage.start_offset < endBefore && endBefore < nextPage.end_offset) {
+      nextPage = {
+        ...nextPage,
+        text: Array.from(nextPage.text).slice(0, endBefore - nextPage.start_offset).join(''),
+        end_offset: endBefore,
+        next_offset: endBefore,
+      }
+    }
     page.value = nextPage
     if (nextPage.catalog) catalog.value = nextPage.catalog
     if (companionWeb) void prefetchReadingPages(book.value.document_id, nextPage)
@@ -1030,9 +1076,9 @@ async function openPage(offset: number, resumeAt?: number): Promise<boolean> {
   }
 }
 
-async function turnPage(offset: number, resumeAt?: number) {
+async function turnPage(offset: number, resumeAt?: number, endBefore?: number) {
   storeReadingPosition()
-  if (await openPage(offset, resumeAt)) {
+  if (await openPage(offset, resumeAt, endBefore)) {
     selectedMatch.value = null
     await nextTick()
     positionDirty = true
@@ -2552,6 +2598,11 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <div v-if="companionAccessRequired" class="companion-sync-banner" role="status">
+        <span>Cloudflare Access 需要重新登录。已缓存的正文仍可阅读。</span>
+        <a class="btn btn-sm btn-soft" href="/">重新登录</a>
+      </div>
+
       <div v-if="syncConflict || incomingPosition || companionSyncError" class="companion-sync-banner" role="status">
         <template v-if="syncConflict">
           <span>电脑和手机都有新的阅读进度</span>
@@ -2720,7 +2771,6 @@ onBeforeUnmount(() => {
             @turn-page="turnPage"
             @jump-chapter="jumpToChapter"
             @jump-to-offset="jumpToOffset"
-            @update-reading-mode="mode => updateReadingPreferencePatch({ reading_mode: mode })"
             @return-to-reading="returnToReading"
             @dismiss-return-banner="returnBannerDismissed = true"
             @open-bookmarks="openBookmarks"
@@ -2878,20 +2928,27 @@ onBeforeUnmount(() => {
       />
     </aside>
 
-    <nav v-if="compactCompanion && !mobileReaderFocused" class="mobile-companion-nav" aria-label="伴读导航">
-      <button type="button" :aria-pressed="mobileDrawer === 'library'" @click="toggleMobileDrawer('library')">
-        <span class="mobile-nav-pill"><Library aria-hidden="true" /></span>
-        <span class="mobile-nav-label">书库</span>
-      </button>
-      <button type="button" :aria-pressed="!mobileDrawer && activeTab === 'reader'" @click="showMobileReader">
-        <span class="mobile-nav-pill"><BookOpen aria-hidden="true" /></span>
-        <span class="mobile-nav-label">精读</span>
-      </button>
-      <button type="button" :aria-pressed="mobileDrawer === 'research'" @click="toggleMobileDrawer('research')">
-        <span class="mobile-nav-pill"><Sparkles aria-hidden="true" /></span>
-        <span class="mobile-nav-label">AI 研究</span>
-      </button>
-    </nav>
+    <button v-if="compactCompanion && !mobileReaderFocused" class="mobile-nav-handle" type="button"
+      :aria-label="mobileNavVisible ? '收起伴读导航' : '展开伴读导航'" :aria-expanded="mobileNavVisible"
+      @pointerdown="startMobileNavDrag" @pointerup="endMobileNavDrag" @pointercancel="navDrag = undefined" @click="toggleMobileNav">
+      <span aria-hidden="true" />
+    </button>
+    <Transition name="mobile-nav">
+      <nav v-if="mobileNavVisible" class="mobile-companion-nav" aria-label="伴读导航">
+        <button type="button" :aria-pressed="mobileDrawer === 'library'" @click="toggleMobileDrawer('library')">
+          <span class="mobile-nav-pill"><Library aria-hidden="true" /></span>
+          <span class="mobile-nav-label">书库</span>
+        </button>
+        <button type="button" :aria-pressed="!mobileDrawer && activeTab === 'reader'" @click="showMobileReader">
+          <span class="mobile-nav-pill"><BookOpen aria-hidden="true" /></span>
+          <span class="mobile-nav-label">精读</span>
+        </button>
+        <button type="button" :aria-pressed="mobileDrawer === 'research'" @click="toggleMobileDrawer('research')">
+          <span class="mobile-nav-pill"><Sparkles aria-hidden="true" /></span>
+          <span class="mobile-nav-label">AI 研究</span>
+        </button>
+      </nav>
+    </Transition>
 
     <!-- Focused Dialogs -->
     <CompanionGateway v-if="!companionWeb && dialog === 'companion-gateway'" @close="dialog = null" />
