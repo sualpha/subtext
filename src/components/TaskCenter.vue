@@ -4,6 +4,7 @@ import {
   Layers, Loader2, Pause, Play, Search, Sparkles, Trash2, // 逐条删除任务记录的操作图标。
 } from '@lucide/vue'
 import { computed, ref, watch } from 'vue' // 切换页签时清除尚未提交的删除确认。
+import { isTauriDesktop } from '../utils/transport'
 import { agentTaskLabels, type AgentSuggestion, type AgentTask, type AgentTaskState } from '../agentTasks'
 import type { BookSyncProgress } from '../bookSources'
 import type { Book } from '../library'
@@ -12,6 +13,7 @@ import DialogFrame from './DialogFrame.vue'
 
 type TaskTab = 'active' | 'attention' | 'history'
 
+const desktop = isTauriDesktop()
 const props = defineProps<{
   tasks: AgentTask[]
   suggestions: AgentSuggestion[]
@@ -383,12 +385,13 @@ function progressPercent(task: AgentTask): number {
               <button
                 type="button"
                 class="btn btn-sm btn-primary"
+                v-if="desktop"
                 @click="$emit('resume', task)"
               >
                 <Play aria-hidden="true" />续跑
               </button>
               <!-- 断点任务可从待处理列表逐条删除。 -->
-              <button type="button" class="btn btn-sm btn-ghost" @click="pendingDelete = task">
+              <button v-if="desktop" type="button" class="btn btn-sm btn-ghost" @click="pendingDelete = task">
                 <Trash2 aria-hidden="true" />删除
               </button>
             </div>
@@ -487,7 +490,7 @@ function progressPercent(task: AgentTask): number {
               查看
             </button>
             <!-- 历史任务共用相同的删除确认。 -->
-            <button type="button" class="btn btn-sm btn-ghost" @click="pendingDelete = task">
+            <button v-if="desktop" type="button" class="btn btn-sm btn-ghost" @click="pendingDelete = task">
               <Trash2 aria-hidden="true" />删除
             </button>
           </div>

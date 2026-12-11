@@ -1778,6 +1778,13 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   font-size: 13px;
 }
 
+.return-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
 .reader-pane {
   flex: 1;
   min-height: 0;
@@ -5241,4 +5248,270 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ---------- Koodo 风格仿真分页阅读（单页 / 双页）与 AI 导览浮层 ---------- */
+.reader-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 1px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-rail);
+  margin: 0 2px;
+}
+.reader-mode-seg-btn {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  transition: background var(--transition), color var(--transition), box-shadow var(--transition);
+}
+.reader-mode-seg-btn:hover {
+  color: var(--ink);
+}
+.reader-mode-seg-btn.active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  box-shadow: var(--shadow-xs);
+}
+
+.reader-pane.is-paged {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 10px 8px;
+}
+.workspace-column.is-immersive-reading .reader-pane.is-paged {
+  padding: 22px 14px 44px;
+}
+.reader-article.is-paged {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-inline: 0;
+}
+.reader-article.is-paged.is-continuation {
+  padding-top: 0;
+}
+.reader-pane.is-paged .reader-guide-slot {
+  flex-shrink: 0;
+  max-width: 100%;
+  margin: 0 auto 10px;
+  position: relative;
+  z-index: 18;
+}
+.chapter-guide-card.is-paged-overlay {
+  margin: 0;
+  position: relative;
+}
+.chapter-guide-card.is-paged-overlay .chapter-guide-head {
+  height: 40px;
+  min-height: 40px;
+  align-items: center;
+  padding: 0 9px 0 12px;
+}
+.chapter-guide-card.is-paged-overlay .chapter-guide-title-btn {
+  align-items: center;
+  overflow: hidden;
+}
+.chapter-guide-card.is-paged-overlay .chapter-guide-head .chapter-guide-icon {
+  margin-top: 0;
+}
+.chapter-guide-card.is-paged-overlay .chapter-guide-inline-hook {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.4;
+}
+.chapter-guide-card.is-paged-overlay .chapter-guide-body {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: -1px;
+  right: -1px;
+  z-index: 26;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-left: 2.5px solid var(--accent);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  max-height: min(54vh, 380px);
+  overflow-y: auto;
+  padding: 12px 14px 12px 15px;
+}
+.chapter-guide-overlay-hook {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.reader-paged-canvas-row {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+.reader-paged-viewport {
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.reader-paged-track {
+  box-sizing: border-box;
+  will-change: transform;
+}
+.reader-paged-track.is-animating {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .reader-paged-track.is-animating {
+    transition: none;
+  }
+}
+.reader-paged-spine {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-0.5px);
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    var(--border) 12%,
+    var(--border) 88%,
+    transparent 100%
+  );
+  pointer-events: none;
+  z-index: 2;
+}
+.reader-paged-spine::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -14px;
+  width: 28px;
+  background: linear-gradient(
+    to right,
+    transparent,
+    color-mix(in srgb, var(--ink) 4%, transparent) 50%,
+    transparent
+  );
+  pointer-events: none;
+}
+
+.reader-paged-nav-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  opacity: 0.22;
+  border-radius: var(--radius-md);
+  transition: opacity 160ms var(--ease), background 160ms var(--ease), color 160ms var(--ease);
+  z-index: 6;
+}
+.reader-paged-nav-zone.is-prev {
+  left: 2px;
+}
+.reader-paged-nav-zone.is-next {
+  right: 2px;
+}
+.reader-paged-nav-zone:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--bg-hover) 72%, transparent);
+}
+.reader-paged-nav-zone:disabled {
+  opacity: 0.06;
+  cursor: default;
+}
+.reader-paged-nav-zone svg {
+  width: 20px;
+  height: 20px;
+}
+
+.reader-paged-footer {
+  flex-shrink: 0;
+  max-width: 100%;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 6px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.reader-paged-footer.is-double {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+}
+.paged-folio-side.is-left {
+  text-align: center;
+}
+.paged-folio-side.is-right {
+  text-align: center;
+}
+.paged-folio-center {
+  font-size: 11px;
+  opacity: 0.8;
+}
+.paged-folio-chapter {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+.paged-folio-single {
+  flex-shrink: 0;
+}
+
+.paged-end-sentinel {
+  display: inline-block;
+  width: 1px;
+  height: 1px;
+  vertical-align: baseline;
+  pointer-events: none;
+}
+
+.reader-pane.is-paged .reader-article-head.is-paged-head {
+  break-inside: avoid;
+  -webkit-column-break-inside: avoid;
+  padding-bottom: 14px;
+  margin-bottom: 18px;
+}
+.reader-pane.is-paged .reader-media-figure {
+  break-inside: avoid;
+  -webkit-column-break-inside: avoid;
+  margin: 10px auto;
+  max-height: calc(var(--paged-height, 560px) - 24px);
+}
+.reader-pane.is-paged .reader-media-frame,
+.reader-pane.is-paged .reader-media-img {
+  max-height: min(260px, calc(var(--paged-height, 560px) - 96px));
+}
+.reader-pane.is-paged .reading-text {
+  text-align: justify;
+  text-justify: inter-ideograph;
 }

@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 import { base64ToObjectUrl } from './epubMedia'
 
 export type CoverSourceKind = 'custom' | 'epub' | 'book_source' | 'none'

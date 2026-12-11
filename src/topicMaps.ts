@@ -1,4 +1,6 @@
-import { invoke } from '@tauri-apps/api/core'
+import { CLAIM_TYPE_LABELS } from './research'
+import { invoke, isTauriDesktop } from './utils/transport'
+import { markdownQuote, shareCompanionFile, shareCompanionMarkdown } from './utils/companionExport'
 
 export type TopicVisualForm =
   | 'tree'
@@ -142,24 +144,44 @@ export const getTopicMap = (documentId: string, mapId: string) =>
 export const deleteTopicMap = (documentId: string, mapId: string) =>
   invoke<{ deleted: boolean; map_id: string }>('delete_topic_map', { documentId, mapId })
 
-export const exportTopicMapMarkdown = (
-  documentId: string,
-  mapId: string,
-  suggestedName?: string,
-) =>
-  invoke<{ cancelled: boolean; path?: string; bytes?: number }>('export_topic_map_markdown', {
-    documentId,
-    mapId,
-    suggestedName,
+export async function exportTopicMapMarkdown(documentId: string, mapId: string, suggestedName?: string) {
+  if (isTauriDesktop()) return invoke<{ cancelled: boolean; path?: string; bytes?: number }>('export_topic_map_markdown', {
+    documentId, mapId, suggestedName,
   })
+  const map = await getTopicMap(documentId, mapId)
+  const ids = new Map(map.nodes.map((node, index) => [node.id, `N${index + 1}`]))
+  const escapeLabel = (text: string) => text.replace(/[&"<>|`]/g, char => `&#${char.charCodeAt(0)};`).replace(/\s+/g, ' ')
+  const mermaid = [
+    '```mermaid', 'flowchart TD',
+    ...map.nodes.map(node => `  ${ids.get(node.id)}["${escapeLabel(node.label)}"]`),
+    ...map.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(edge =>
+      `  ${ids.get(edge.source)} -->|"${escapeLabel(edge.label)}"| ${ids.get(edge.target)}`),
+    '```',
+  ].join('\n')
+  const body = [
+    `# ${map.title}`, `原文快照 ${map.document_id} · SHA-256 ${map.snapshot_hash}`,
+    `图形 ${VISUAL_FORM_MAP[map.visual_form].label} · ${map.form_reason}`, map.analysis.thesis ?? '', mermaid,
+    ...map.nodes.flatMap(node => [
+      `## ${node.label} · ${CLAIM_TYPE_LABELS[node.claim_type]}`, node.summary,
+      ...node.evidence.flatMap(evidence => [
+        `原文快照 ${evidence.document_id ?? map.document_id} · 码点 ${evidence.start_offset}–${evidence.end_offset} · SHA-256 ${evidence.quote_hash}`,
+        markdownQuote(evidence.quote),
+      ]),
+    ]),
+  ].filter(Boolean).join('\n\n')
+  const file = await shareCompanionMarkdown(suggestedName ?? map.title, body)
+  return { cancelled: !file, path: file?.filename }
+}
 
-export const saveTopicMapAsset = (
-  format: 'png' | 'svg',
-  content: string,
-  suggestedName?: string,
-) =>
-  invoke<{ cancelled: boolean; path?: string; bytes?: number }>('save_topic_map_asset', {
-    format,
-    content,
-    suggestedName,
+export async function saveTopicMapAsset(format: 'png' | 'svg', content: string, suggestedName?: string) {
+  if (isTauriDesktop()) return invoke<{ cancelled: boolean; path?: string; bytes?: number }>('save_topic_map_asset', {
+    format, content, suggestedName,
   })
+  const name = (suggestedName || 'Subtext-主题导图').split(/[/:\\]/).join('-')
+  const filename = name.endsWith(`.${format}`) ? name : `${name}.${format}`
+  const data = format === 'svg' ? content : Uint8Array.from(atob(content), char => char.charCodeAt(0))
+  const file = await shareCompanionFile(new File([data], filename, {
+    type: format === 'svg' ? 'image/svg+xml' : 'image/png',
+  }))
+  return { cancelled: !file, path: file?.filename }
+}

@@ -58,6 +58,7 @@ class ReadingStateTests(unittest.TestCase):
             "font_family": "songti",
             "custom_font_name": "",
             "page_width": "standard",
+            "reading_mode": "scroll",
             "font_size_px": 18.0,
             "line_height": 1.9,
             "paragraph_spacing": 0.4,
@@ -70,6 +71,7 @@ class ReadingStateTests(unittest.TestCase):
             "font_family": "lxgw-wenkai",
             "custom_font_name": "",
             "page_width": "wide",
+            "reading_mode": "paged-double",
             "font_size_px": 22.0,
             "line_height": 2.05,
             "paragraph_spacing": 0.8,
@@ -95,6 +97,7 @@ class ReadingStateTests(unittest.TestCase):
         self.assertEqual(legacy_saved["line_height"], 1.65)
         self.assertEqual(legacy_saved["paragraph_spacing"], 0.4)
         self.assertEqual(legacy_saved["letter_spacing"], 0.015)
+        self.assertEqual(legacy_saved["reading_mode"], "scroll")
 
         self.assertEqual(self.data("save_preferences", preferences=custom_sys), custom_sys)
 
@@ -107,6 +110,7 @@ class ReadingStateTests(unittest.TestCase):
             {**custom, "font_family": "system_custom", "custom_font_name": ""},
             {**custom, "font_family": "system_custom", "custom_font_name": "Bad; color: red"},
             {**custom, "page_width": "ultra-wide"},
+            {**custom, "reading_mode": "flip-3d"},
             {**custom, "font_size_px": 99},
             {**custom, "font_size_px": True},
             {**custom, "line_height": 0.5},
@@ -148,6 +152,7 @@ class ReadingStateTests(unittest.TestCase):
         self.assertEqual(migrated_prefs["font_size"], "large")
         self.assertEqual(migrated_prefs["font_family"], "songti")
         self.assertEqual(migrated_prefs["page_width"], "standard")
+        self.assertEqual(migrated_prefs["reading_mode"], "scroll")
         self.assertEqual(migrated_prefs["font_size_px"], 20.5)
         self.assertEqual(migrated_prefs["line_height"], 1.65)
         self.assertEqual(migrated_prefs["paragraph_spacing"], 0.4)

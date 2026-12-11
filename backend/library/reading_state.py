@@ -21,6 +21,7 @@ DEFAULT_READING_PREFERENCES = {
     "font_family": "songti",
     "custom_font_name": "",
     "page_width": "standard",
+    "reading_mode": "scroll",
     "font_size_px": 18.0,
     "line_height": 1.9,
     "paragraph_spacing": 0.4,
@@ -44,6 +45,7 @@ READING_PREFERENCE_OPTIONS = {
     "theme": {"paper", "light", "parchment", "celadon", "slate", "dark"},
     "font_family": {"songti", "lxgw-wenkai", "heiti", "kaiti", "fangsong", "system_custom"},
     "page_width": {"narrow", "standard", "wide"},
+    "reading_mode": {"scroll", "paged-single", "paged-double"},
 }
 NUMERIC_PREFERENCE_SPECS = {
     "font_size_px": (13.0, 30.0, 1),
@@ -120,6 +122,7 @@ def prepare_tables(db):
             font_family TEXT NOT NULL DEFAULT 'songti',
             custom_font_name TEXT NOT NULL DEFAULT '',
             page_width TEXT NOT NULL DEFAULT 'standard',
+            reading_mode TEXT NOT NULL DEFAULT 'scroll',
             font_size_px REAL,
             line_height REAL,
             paragraph_spacing REAL NOT NULL DEFAULT 0.4,
@@ -136,6 +139,8 @@ def prepare_tables(db):
         db.execute("ALTER TABLE reading_preferences ADD COLUMN custom_font_name TEXT NOT NULL DEFAULT ''")
     if "page_width" not in pref_cols:
         db.execute("ALTER TABLE reading_preferences ADD COLUMN page_width TEXT NOT NULL DEFAULT 'standard'")
+    if "reading_mode" not in pref_cols:
+        db.execute("ALTER TABLE reading_preferences ADD COLUMN reading_mode TEXT NOT NULL DEFAULT 'scroll'")
     if "font_size_px" not in pref_cols:
         db.execute("ALTER TABLE reading_preferences ADD COLUMN font_size_px REAL")
     if "line_height" not in pref_cols:
@@ -264,7 +269,7 @@ def update_annotations(db, request, scope, char_count):
 
 def load_preferences(db):
     row = db.execute(
-        """SELECT font_size, line_spacing, theme, font_family, custom_font_name, page_width,
+        """SELECT font_size, line_spacing, theme, font_family, custom_font_name, page_width, reading_mode,
                   font_size_px, line_height, paragraph_spacing, letter_spacing
            FROM reading_preferences WHERE id = 1"""
     ).fetchone()
@@ -327,11 +332,11 @@ def save_preferences(db, preferences):
 
     db.execute("""
         INSERT INTO reading_preferences (
-            id, font_size, line_spacing, theme, font_family, custom_font_name, page_width,
+            id, font_size, line_spacing, theme, font_family, custom_font_name, page_width, reading_mode,
             font_size_px, line_height, paragraph_spacing, letter_spacing
         )
         VALUES (
-            1, :font_size, :line_spacing, :theme, :font_family, :custom_font_name, :page_width,
+            1, :font_size, :line_spacing, :theme, :font_family, :custom_font_name, :page_width, :reading_mode,
             :font_size_px, :line_height, :paragraph_spacing, :letter_spacing
         )
         ON CONFLICT (id) DO UPDATE SET
@@ -341,6 +346,7 @@ def save_preferences(db, preferences):
             font_family = excluded.font_family,
             custom_font_name = excluded.custom_font_name,
             page_width = excluded.page_width,
+            reading_mode = excluded.reading_mode,
             font_size_px = excluded.font_size_px,
             line_height = excluded.line_height,
             paragraph_spacing = excluded.paragraph_spacing,

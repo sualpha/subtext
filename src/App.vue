@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import {
   ArrowLeft, BookMarked, BookOpen, Compass, Cpu, FolderPlus, Globe, LayoutDashboard,
-  Maximize2, Minimize2, PanelLeft, PanelRight, Search, ShieldCheck, Sparkles,
+  Library, Maximize2, Minimize2, PanelLeft, PanelRight, Search, ShieldCheck, Sparkles, X,
 } from '@lucide/vue'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import {
+  acceptCompanionPosition, companionConflicts, companionOnline, companionSyncError, fetchCompanionPosition, isCompanionConnectionError, isTauriDesktop,
+  listen, prefetchReadingPages, refreshCompanionConnection, resolveCompanionPosition,
+  syncCompanionWrites, type UnlistenFn,
+} from './utils/transport'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   activeBookSync, bookSyncStatus, cancelBookSync, startBookSync, type BookSyncProgress,
@@ -28,6 +32,7 @@ import DialogFrame from './components/DialogFrame.vue'
 import TaskCenter from './components/TaskCenter.vue'
 import BookDiscovery from './components/BookDiscovery.vue'
 import BookshelfPane from './components/BookshelfPane.vue'
+import CompanionGateway from './components/CompanionGateway.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import DocumentImport from './components/DocumentImport.vue'
 import EnginePreferences from './components/EnginePreferences.vue'
@@ -87,17 +92,70 @@ const researchSidebar = ref<InstanceType<typeof ResearchSidebar> | null>(null)
 const searchPane = ref<InstanceType<typeof SearchPane> | null>(null)
 const commandPaletteOpen = ref(false)
 const returnPosition = ref<{ page: Page; scrollTop: number; offset?: number; typographyRevision: number } | null>(null)
+const returnBannerDismissed = ref(false)
 
-const activeTab = ref<WorkspaceTab>('overview')
+const companionWeb = !isTauriDesktop()
+const mobilePortraitQuery = window.matchMedia('(max-width: 767px)')
+const mobileLandscapeQuery = window.matchMedia('(max-height: 540px) and (orientation: landscape)')
+const webOverlayQuery = window.matchMedia('(max-width: 880px)')
+const webMediumQuery = window.matchMedia('(max-width: 1120px)')
+const landscapeCompanion = ref(companionWeb && mobileLandscapeQuery.matches)
+const compactCompanion = ref(companionWeb && (mobilePortraitQuery.matches || mobileLandscapeQuery.matches))
+const overlayWeb = ref(webOverlayQuery.matches)
+const mobileDrawer = ref<'library' | 'research' | null>(null)
+const mobileFocus = ref(false)
+const incomingPosition = ref<ReadingPosition | null>(null)
+const syncConflict = computed(() => Boolean(book.value && book.value.document_id in companionConflicts.value))
+const activeTab = ref<WorkspaceTab>(companionWeb ? 'reader' : 'overview')
+
+function markCompanionOffline() {
+  companionOnline.value = false
+}
+
+function updateMobileLayout() {
+  landscapeCompanion.value = companionWeb && mobileLandscapeQuery.matches
+  compactCompanion.value = companionWeb && (mobilePortraitQuery.matches || mobileLandscapeQuery.matches)
+  overlayWeb.value = webOverlayQuery.matches
+  if (!compactCompanion.value) {
+    mobileDrawer.value = null
+    if (companionWeb && webOverlayQuery.matches) {
+      railCollapsed.value = true
+      companionCollapsed.value = true
+    }
+  }
+}
+
+function sizeCompanionViewport() {
+  const viewport = window.visualViewport
+  if (!viewport) return
+  const keyboard = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
+  document.documentElement.style.setProperty('--companion-keyboard', `${keyboard}px`)
+}
+
+function toggleMobileDrawer(drawer: 'library' | 'research') {
+  mobileDrawer.value = mobileDrawer.value === drawer ? null : drawer
+}
+
+function showMobileReader() {
+  mobileDrawer.value = null
+  shelfOpen.value = false
+  activeTab.value = 'reader'
+}
+
 const shelfOpen = ref(false)
+const canFocusMobileReader = computed(() =>
+  compactCompanion.value && activeTab.value === 'reader' && !shelfOpen.value && Boolean(page.value) && !mobileDrawer.value,
+)
+const mobileReaderFocused = computed(() => mobileFocus.value && canFocusMobileReader.value)
+watch([compactCompanion, activeTab, shelfOpen, () => book.value?.document_id], () => { mobileFocus.value = false })
 const companionMode = ref<CompanionMode>('ai')
 const topicMapCount = ref(0)
-const railCollapsed = ref(false)
-const companionCollapsed = ref(false)
+const railCollapsed = ref(companionWeb && !compactCompanion.value && webMediumQuery.matches)
+const companionCollapsed = ref(companionWeb && !compactCompanion.value && webOverlayQuery.matches)
 const companionWide = ref(false)
 const bothSidebarsCollapsed = computed(() => railCollapsed.value && companionCollapsed.value)
 const immersiveReading = computed(() =>
-  bothSidebarsCollapsed.value && !shelfOpen.value && Boolean(book.value) && activeTab.value === 'reader',
+  !compactCompanion.value && bothSidebarsCollapsed.value && !shelfOpen.value && Boolean(book.value) && activeTab.value === 'reader',
 )
 const immersiveChapterLabel = computed(() => {
   if (!page.value) return ''
@@ -178,6 +236,68 @@ function handleWorkspaceDblClick(event: MouseEvent) {
   window.getSelection()?.removeAllRanges()
   toggleBothSidebars()
 }
+
+function toggleMobileReaderFocus() {
+  if (!canFocusMobileReader.value) return
+  mobileFocus.value = !mobileFocus.value
+}
+
+function isMobileFocusTarget(target: EventTarget | null) {
+  if (!canFocusMobileReader.value || dialog.value || commandPaletteOpen.value || mediaLightbox.value.open) return false
+  if (!(target instanceof Element) || !target.closest('.workspace-topbar, .reader-subbar, .reader-pane')) return false
+  return !target.closest(
+    'button, a, input, select, textarea, label, [contenteditable], [role="button"], [role="dialog"], '
+    + '.reading-prose-container, .selection-toolbar, .ann-inline-popover, .lookup-popover, '
+    + '.chapter-guide-card, .callout, .return-banner, p, li, h1, h2, h3, h4, h5, h6, img, svg',
+  ) && (window.getSelection()?.isCollapsed ?? true)
+}
+
+let mobilePress: PointerEvent | undefined
+let lastMobileTap: PointerEvent | undefined
+let lastTouchToggle = -Infinity
+
+function clearMobileTaps() {
+  mobilePress = lastMobileTap = undefined
+}
+
+function handleMobilePointerDown(event: PointerEvent) {
+  if (event.pointerType !== 'touch') return
+  if (!event.isPrimary || !isMobileFocusTarget(event.target)) {
+    clearMobileTaps()
+    return
+  }
+  mobilePress = event
+}
+
+function nearbyTaps(a: PointerEvent, b: PointerEvent, distance: number) {
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) <= distance
+}
+
+function handleMobilePointerUp(event: PointerEvent) {
+  if (event.pointerType !== 'touch') return
+  const press = mobilePress
+  mobilePress = undefined
+  if (!press || press.pointerId !== event.pointerId || event.timeStamp - press.timeStamp > 260 || !nearbyTaps(press, event, 12)) {
+    lastMobileTap = undefined
+    return
+  }
+  if (lastMobileTap && event.timeStamp - lastMobileTap.timeStamp <= 330 && nearbyTaps(lastMobileTap, event, 28)) {
+    lastMobileTap = undefined
+    if (!isMobileFocusTarget(event.target)) return
+    lastTouchToggle = performance.now()
+    toggleMobileReaderFocus()
+  } else {
+    lastMobileTap = event
+  }
+}
+
+function handleReaderDoubleClick(event: MouseEvent) {
+  if (!compactCompanion.value) {
+    handleWorkspaceDblClick(event)
+  } else if (event.button === 0 && performance.now() - lastTouchToggle > 450 && isMobileFocusTarget(event.target)) {
+    toggleMobileReaderFocus()
+  }
+}
 const pinnedBookIds = ref<string[]>(loadPinnedBookIds())
 const recentBookMap = ref<Record<string, number>>(loadRecentBookMap())
 
@@ -190,7 +310,7 @@ const readerError = ref('')
 const progressError = ref('')
 const searchError = ref('')
 
-const dialog = ref<'import' | 'discovery' | 'engines' | 'backup' | 'tasks' | 'passage' | 'bookmarks' | 'annotations' | 'reading-settings' | 'onboarding' | null>(null)
+const dialog = ref<'import' | 'discovery' | 'engines' | 'backup' | 'tasks' | 'passage' | 'bookmarks' | 'annotations' | 'reading-settings' | 'onboarding' | 'companion-gateway' | null>(null)
 const ONBOARDING_SEEN_KEY = 'subtext.onboarding.v1.seen'
 let onboardingAutoChecked = false
 
@@ -242,6 +362,10 @@ const onboardingEngineLabel = computed(() => {
 const engineInitialTab = ref<'engine' | 'routing' | 'usage'>('engine')
 
 function openEnginesDialog(initialTab: 'engine' | 'routing' | 'usage' = 'engine') {
+  if (companionWeb) {
+    notice.value = '请在桌面端打开「AI 引擎」修改模型设置。'
+    return
+  }
   engineInitialTab.value = initialTab
   dialog.value = 'engines'
 }
@@ -310,7 +434,7 @@ const guideLoading = computed(() => !!guideJob.value && guideJob.value.pageKey =
 let guideLoadedPageKey: string | null = null // 未读取本页缓存前不发送请求。
 let guidePrewarmAttempt: string | null = null // 停留同页时不反复重试失败或空白的下一页。
 let guideLoadSeq = 0 // 区分并发的页状态查询。
-let guideRequestId = 0 // 区分同页重试与已经离开的请求。
+let guideRequestId = crypto.getRandomValues(new Uint32Array(1))[0]! * 1_000_000 // 区分同页重试与已经离开的请求。
 let guideTimer: number | undefined // 翻页防抖，避免快速浏览时重复请求。
 let stopGuideUpdate: UnlistenFn | undefined
 let stopGuideFinished: UnlistenFn | undefined
@@ -330,6 +454,10 @@ function stopPageGuide() { // 取消离开页面的导览生成。
 
 function launchPageGuide(force = false, prewarm = false) { // 同一套请求既生成当前页，也可预备相邻页。
   clearGuideTimer() // 手动重试接管已安排的自动请求。
+  if (companionWeb && !companionOnline.value) {
+    if (force) guideError.value = '连接桌面端后可生成本页导览。'
+    return
+  }
   const docId = book.value?.document_id // 将请求绑定到正在阅读的快照。
   const state = guideState.value // 检查用户已确认的配置。
   const current = page.value // 绑定实际正在阅读的页。
@@ -385,6 +513,7 @@ async function refreshChapterGuideState(docId: string, autoKick = true) { // 加
     guideState.value = state // 更新当前页及已确认的设置。
     if (autoKick) schedulePageGuide() // 阅读状态允许时自动生成。
   } catch (err) {
+    if (isCompanionConnectionError(err)) return
     if (seq === guideLoadSeq && book.value?.document_id === docId) guideError.value = errorMessage(err) // 在当前阅读页提示读取失败。
   }
 }
@@ -550,6 +679,7 @@ watch(() => book.value?.document_id, async docId => {
 }, { immediate: true })
 
 function openTopicMapsSidebar() {
+  if (compactCompanion.value) mobileDrawer.value = 'research'
   companionMode.value = 'maps'
   companionCollapsed.value = false
   researchSidebar.value?.openTopicMaps()
@@ -643,6 +773,81 @@ function scheduleReadingPosition() {
 
 function saveWhenHidden() {
   if (document.hidden) storeReadingPosition()
+  else if (companionWeb) refreshCompanionConnection()
+}
+
+function offerReadingPosition(documentId: string, position: ReadingPosition | null) {
+  const current = page.value
+  if (!position || book.value?.document_id !== documentId || !current) return
+  if (knownPosition?.offset === position.offset || (current.start_offset <= position.offset && position.offset < current.end_offset)) return
+  incomingPosition.value = position
+}
+
+async function refreshCompanionLibrary() {
+  if (loadingLibrary.value) return
+  try {
+    const documents = await listDocuments()
+    if (book.value && documents.some(item => item.document_id === book.value?.document_id)) {
+      books.value = documents
+    } else if (documents.length || book.value) {
+      await loadLibrary()
+    }
+  } catch { /* 保留当前阅读内容。 */ }
+}
+
+async function refreshCompanionReading() {
+  void refreshCompanionLibrary()
+  const id = book.value?.document_id
+  if (!id) return
+  void refreshAnnotations()
+  void refreshBookmarks()
+  void refreshChapterGuideState(id, false)
+  try { offerReadingPosition(id, await fetchCompanionPosition(id)) } catch { /* 缓存正文仍可使用。 */ }
+}
+
+async function followIncomingPosition(position: ReadingPosition | null = incomingPosition.value) {
+  if (!position) return
+  window.clearTimeout(positionTimer)
+  positionTimer = undefined
+  positionDirty = false
+  showMobileReader()
+  returnPosition.value = null
+  selectedMatch.value = null
+  if (await openPage(position.page_start, position.offset)) {
+    knownPosition = position
+    if (companionWeb && book.value) void acceptCompanionPosition(book.value.document_id, position)
+    incomingPosition.value = null
+  }
+}
+
+async function handlePositionConflict(keepPhone: boolean) {
+  const id = book.value?.document_id
+  if (!id) return
+  try {
+    const position = await resolveCompanionPosition(id, keepPhone)
+    if (!keepPhone && book.value?.document_id === id) {
+      incomingPosition.value = null
+      await followIncomingPosition(position ?? { page_start: 0, offset: 0 })
+    }
+  } catch (error) {
+    progressError.value = errorMessage(error)
+  }
+}
+
+function handleAnnotationSync(event: Event) {
+  if ((event as CustomEvent<string>).detail === book.value?.document_id) void refreshAnnotations()
+}
+
+function handleWorkspaceReadingEvent({ payload }: { payload: { document_id: string; position: ReadingPosition } }) {
+  offerReadingPosition(payload.document_id, payload.position)
+}
+
+function handleAnnotationEvent({ payload }: { payload: string }) {
+  if (payload === book.value?.document_id) void refreshAnnotations()
+}
+
+function handleBookmarkEvent({ payload }: { payload: string }) {
+  if (payload === book.value?.document_id) void refreshBookmarks()
 }
 
 async function refreshEngineMeta() {
@@ -668,7 +873,10 @@ async function loadLibrary() {
     books.value = documents
     if (books.value[0]) {
       const keepCurrent = book.value && documents.find(d => d.document_id === book.value?.document_id)
-      await openBook(keepCurrent ?? books.value[0], true)
+      const recent = companionWeb ? [...documents].sort((a, b) =>
+        (recentBookMap.value[b.document_id] ?? 0) - (recentBookMap.value[a.document_id] ?? 0),
+      )[0] : undefined
+      await openBook(keepCurrent ?? recent ?? books.value[0], true)
     } else {
       book.value = null
       page.value = null
@@ -678,7 +886,7 @@ async function loadLibrary() {
     libraryError.value = errorMessage(error)
   } finally {
     loadingLibrary.value = false
-    if (!onboardingAutoChecked) {
+    if (!companionWeb && !onboardingAutoChecked) {
       onboardingAutoChecked = true
       try {
         if (!localStorage.getItem(ONBOARDING_SEEN_KEY) && !dialog.value) {
@@ -733,6 +941,7 @@ function recordBookOpened(documentId: string) {
 }
 
 async function openBookFromNavigation(document: Book) {
+  if (companionWeb) showMobileReader()
   shelfOpen.value = false
   await openBook(document)
 }
@@ -761,6 +970,7 @@ async function openBook(document: Book, force = false) {
   progressError.value = ''
   positionDirty = false
   knownPosition = null
+  incomingPosition.value = null
   if (book.value?.document_id !== document.document_id) {
     focusedStudy.value = undefined
     focusedWikiTarget.value = null
@@ -806,6 +1016,7 @@ async function openPage(offset: number, resumeAt?: number): Promise<boolean> {
     if (request !== readRequest) return false
     page.value = nextPage
     if (nextPage.catalog) catalog.value = nextPage.catalog
+    if (companionWeb) void prefetchReadingPages(book.value.document_id, nextPage)
     await nextTick()
     if (request !== readRequest) return false
     reader.value?.setScroll(0)
@@ -819,9 +1030,9 @@ async function openPage(offset: number, resumeAt?: number): Promise<boolean> {
   }
 }
 
-async function turnPage(offset: number) {
+async function turnPage(offset: number, resumeAt?: number) {
   storeReadingPosition()
-  if (await openPage(offset)) {
+  if (await openPage(offset, resumeAt)) {
     selectedMatch.value = null
     await nextTick()
     positionDirty = true
@@ -844,6 +1055,7 @@ async function jumpToChapter(offset: number) {
     if (!previous && returnPosition.value === savedReturn) returnPosition.value = null
     return
   }
+  returnBannerDismissed.value = false
   selectedMatch.value = null
 }
 
@@ -861,6 +1073,7 @@ async function jumpToOffset(targetOffset: number) {
   }
   selectedMatch.value = null
   if (clamped >= previousPage.start_offset && clamped < previousPage.end_offset) {
+    returnBannerDismissed.value = false
     reader.value?.scrollToOffset(clamped)
     positionDirty = true
     scheduleReadingPosition()
@@ -868,6 +1081,7 @@ async function jumpToOffset(targetOffset: number) {
   }
   const segmentStart = Math.floor(clamped / 6000) * 6000
   if (await openPage(segmentStart, clamped)) {
+    returnBannerDismissed.value = false
     await nextTick()
     positionDirty = true
     storeReadingPosition()
@@ -905,6 +1119,7 @@ async function goToMatch(match: Match, contextBefore = 1500) {
   }
   shelfOpen.value = false
   activeTab.value = 'reader'
+  mobileDrawer.value = null
   await nextTick()
   if (match.start_offset < previousPage.start_offset || match.end_offset > previousPage.end_offset) {
     if (!(await openPage(Math.max(0, match.start_offset - contextBefore)))) {
@@ -913,6 +1128,7 @@ async function goToMatch(match: Match, contextBefore = 1500) {
     }
   }
   if (book.value?.document_id !== documentId) return
+  returnBannerDismissed.value = false
   selectedMatch.value = match
   await nextTick()
   reader.value?.focusMatch()
@@ -927,7 +1143,9 @@ async function returnToReading() {
   activeTab.value = 'reader'
   await nextTick()
   if (returnPosition.value !== position) return
-  const offset = position.typographyRevision === typographyRevision ? undefined : position.offset
+  const offset = (position.typographyRevision === typographyRevision && readingPreferences.value.reading_mode === 'scroll')
+    ? undefined
+    : position.offset
   reader.value?.restoreReading(position.scrollTop, offset)
   returnPosition.value = null
 }
@@ -991,7 +1209,31 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   }
 }
 
+function syncWebFullscreenState() {
+  if (!companionWeb) return
+  windowFullscreen.value = Boolean(document.fullscreenElement)
+}
+
 async function handleToggleWindowFullscreen() {
+  if (compactCompanion.value) {
+    toggleMobileReaderFocus()
+    return
+  }
+  if (companionWeb) {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen()
+      } else {
+        toggleBothSidebars()
+      }
+      windowFullscreen.value = Boolean(document.fullscreenElement)
+    } catch {
+      toggleBothSidebars()
+    }
+    return
+  }
   try {
     windowFullscreen.value = await toggleWindowFullscreen()
   } catch {
@@ -1305,7 +1547,7 @@ async function jumpToMediaOffset(offset: number) {
   shelfOpen.value = false
   activeTab.value = 'reader'
   await nextTick()
-  await openPage(Math.max(0, offset - 120), offset)
+  if (await openPage(Math.max(0, offset - 120), offset)) returnBannerDismissed.value = false
 }
 
 async function refreshPageReferences(documentId: string, startOffset: number, endOffset: number, forceRebuild = false) {
@@ -1386,11 +1628,14 @@ function jumpToAnnotation(annotation: QuotedRange) {
 
 function attachToResearch(selection: QuotedRange) {
   attachedResearchSelection.value = selection
+  if (compactCompanion.value) mobileDrawer.value = 'research'
+  if (compactCompanion.value) mobileDrawer.value = 'research'
   companionCollapsed.value = false
   companionMode.value = 'ai'
 }
 
 function launchPresetResearch(payload: { title: string; question: string; depth: ResearchDepth }) {
+  if (compactCompanion.value) mobileDrawer.value = 'research'
   companionCollapsed.value = false
   companionMode.value = 'ai'
   promptCounter += 1
@@ -1405,6 +1650,7 @@ async function applyReadingPreferences(preferences: ReadingPreferences, closeDia
     || previous.font_family !== normalized.font_family
     || previous.custom_font_name !== normalized.custom_font_name
     || previous.page_width !== normalized.page_width
+    || previous.reading_mode !== normalized.reading_mode
     || previous.font_size_px !== normalized.font_size_px
     || previous.line_height !== normalized.line_height
     || previous.paragraph_spacing !== normalized.paragraph_spacing
@@ -1949,7 +2195,40 @@ function handleRestoredBackup() {
   semanticRevision.value += 1
 }
 
+const extraUnlisteners: UnlistenFn[] = []
+
 onMounted(() => {
+  mobilePortraitQuery.addEventListener('change', updateMobileLayout)
+  mobileLandscapeQuery.addEventListener('change', updateMobileLayout)
+  webOverlayQuery.addEventListener('change', updateMobileLayout)
+  if (companionWeb) {
+    document.addEventListener('fullscreenchange', syncWebFullscreenState)
+    window.visualViewport?.addEventListener('resize', sizeCompanionViewport)
+    window.visualViewport?.addEventListener('scroll', sizeCompanionViewport)
+    sizeCompanionViewport()
+  }
+  if (companionWeb) {
+    window.addEventListener('offline', markCompanionOffline)
+    window.addEventListener('online', refreshCompanionConnection)
+    window.addEventListener('pageshow', refreshCompanionConnection)
+    window.addEventListener('subtext:companion-connected', refreshCompanionReading)
+    window.addEventListener('subtext:annotations-synced', handleAnnotationSync)
+  }
+  const subscribe = <T,>(name: string, handle: (event: { payload: T }) => void) => {
+    void listen<T>(name, handle).then(stop => {
+      if (unmounting) stop()
+      else extraUnlisteners.push(stop)
+    }).catch(() => {})
+  }
+  subscribe('companion-reading-position', handleWorkspaceReadingEvent)
+  subscribe('companion-annotations-changed', handleAnnotationEvent)
+  subscribe('companion-bookmarks-changed', handleBookmarkEvent)
+  if (companionWeb) {
+    subscribe('companion-refresh', refreshCompanionReading)
+    subscribe('companion-library-changed', refreshCompanionLibrary)
+    subscribe('agent-task-update', refreshAgentTasks)
+    subscribe('agent-suggestion-changed', refreshAgentTasks)
+  }
   document.addEventListener('visibilitychange', saveWhenHidden)
   window.addEventListener('pagehide', storeReadingPosition)
   window.addEventListener('keydown', handleGlobalKeydown)
@@ -1984,7 +2263,10 @@ onMounted(() => {
     } else if (isCurrent && payload.state === 'failed' && payload.error) { // 背景失败可以在实际翻到该页后重试。
       guideError.value = payload.error // 错误只属于仍在阅读的页。
     }
-    if (isCurrent && payload.data?.guide) schedulePageGuide() // 当前页完成后继续预备它的下一页。
+    if (isCurrent && payload.data?.guide) {
+      if (companionWeb && book.value) void getChapterGuideState(book.value.document_id, page.value).catch(() => {})
+      schedulePageGuide()
+    } // 当前页完成后继续预备它的下一页。
   }).then(unlisten => {
     if (unmounting) unlisten()
     else stopGuideFinished = unlisten
@@ -2003,6 +2285,18 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   unmounting = true
+  mobilePortraitQuery.removeEventListener('change', updateMobileLayout)
+  mobileLandscapeQuery.removeEventListener('change', updateMobileLayout)
+  webOverlayQuery.removeEventListener('change', updateMobileLayout)
+  document.removeEventListener('fullscreenchange', syncWebFullscreenState)
+  window.visualViewport?.removeEventListener('resize', sizeCompanionViewport)
+  window.visualViewport?.removeEventListener('scroll', sizeCompanionViewport)
+  window.removeEventListener('offline', markCompanionOffline)
+  window.removeEventListener('online', refreshCompanionConnection)
+  window.removeEventListener('pageshow', refreshCompanionConnection)
+  window.removeEventListener('subtext:companion-connected', refreshCompanionReading)
+  window.removeEventListener('subtext:annotations-synced', handleAnnotationSync)
+  extraUnlisteners.forEach(stop => stop())
   if (taskTimer !== undefined) clearTimeout(taskTimer)
   if (wikiCompileTimer !== undefined) clearTimeout(wikiCompileTimer) // 退出工作区时结束任务状态轮询。
   stopIndexUpdates?.()
@@ -2025,6 +2319,12 @@ onBeforeUnmount(() => {
   <div
     class="app-shell"
     :class="{
+      'companion-web': companionWeb,
+      'companion-mobile': compactCompanion,
+      'mobile-reader-focused': mobileReaderFocused,
+      'companion-landscape': landscapeCompanion,
+      'mobile-library-open': mobileDrawer === 'library',
+      'mobile-research-open': mobileDrawer === 'research',
       'rail-collapsed': railCollapsed,
       'companion-collapsed': companionCollapsed,
       'companion-wide': companionWide && !companionCollapsed,
@@ -2042,9 +2342,13 @@ onBeforeUnmount(() => {
       :book-tasks="bookTaskBadges"
       :book-covers="bookCovers"
       :task-summary="taskDockSummary"
+      :remote="companionWeb"
+      :online="companionOnline"
+      :inert="compactCompanion && mobileDrawer !== 'library'"
+      @companion-gateway="dialog = 'companion-gateway'"
       @open="openBookFromNavigation"
       @toggle-pin="togglePinBook"
-      @open-shelf="shelfOpen = !shelfOpen"
+      @open-shelf="shelfOpen = !shelfOpen; mobileDrawer = null"
       @open-tasks="dialog = 'tasks'"
       @import="dialog = 'import'"
       @discovery="dialog = 'discovery'"
@@ -2053,6 +2357,25 @@ onBeforeUnmount(() => {
       @reading-settings="toggleReadingSettingsDrawer"
       @open-guide="dialog = 'onboarding'"
       @cycle-theme="cycleTheme"
+    >
+      <template v-if="compactCompanion" #navigation>
+        <div class="mobile-library-header">
+          <span>书库</span>
+          <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="关闭书库" @click="mobileDrawer = null">
+            <X aria-hidden="true" />
+          </button>
+        </div>
+      </template>
+    </LibraryPane>
+
+    <button v-if="compactCompanion && mobileDrawer" class="mobile-drawer-shade" type="button"
+      aria-label="关闭抽屉" @click="mobileDrawer = null" />
+    <button
+      v-else-if="!compactCompanion && overlayWeb && (!railCollapsed || !companionCollapsed)"
+      class="web-drawer-shade"
+      type="button"
+      aria-label="收起侧栏"
+      @click="railCollapsed = true; companionCollapsed = true"
     />
 
     <!-- Center Unified Single-Book Workspace -->
@@ -2062,7 +2385,11 @@ onBeforeUnmount(() => {
         'is-immersive-reading': immersiveReading,
         'is-immersive-chrome-open': immersiveReading && immersiveChromeRevealed,
       }"
-      @dblclick="handleWorkspaceDblClick"
+      :inert="compactCompanion && mobileDrawer !== null"
+      @dblclick="handleReaderDoubleClick"
+      @pointerdown="handleMobilePointerDown"
+      @pointerup="handleMobilePointerUp"
+      @pointercancel="clearMobileTaps"
     >
       <!-- 沉浸专注阅读时的轻盈页眉：默认收起双层工具栏，鼠标移至顶部时平滑浮现 -->
       <div
@@ -2176,7 +2503,21 @@ onBeforeUnmount(() => {
           </button>
         </nav>
 
+        <div v-if="companionWeb && compactCompanion" class="companion-connection" role="status">
+          <span class="status-dot" :class="{ 'is-offline': !companionOnline }" aria-hidden="true" />
+          {{ companionOnline ? '已连接' : '离线' }}
+        </div>
+
         <div class="topbar-right">
+          <span
+            v-if="companionWeb && !compactCompanion"
+            class="companion-connection is-desktop-pill"
+            role="status"
+            :title="companionOnline ? '已连接至桌面端 Subtext' : '离线伴读（电脑未连接）'"
+          >
+            <span class="status-dot" :class="{ 'is-offline': !companionOnline }" aria-hidden="true" />
+            <span class="companion-conn-text">{{ companionOnline ? '已连接' : '离线' }}</span>
+          </span>
           <button
             class="btn btn-sm btn-ghost"
             :aria-pressed="!companionCollapsed && companionMode === 'search'"
@@ -2211,6 +2552,23 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <div v-if="syncConflict || incomingPosition || companionSyncError" class="companion-sync-banner" role="status">
+        <template v-if="syncConflict">
+          <span>电脑和手机都有新的阅读进度</span>
+          <button class="btn btn-sm btn-soft" type="button" @click="handlePositionConflict(false)">使用电脑位置</button>
+          <button class="btn btn-sm btn-ghost" type="button" @click="handlePositionConflict(true)">保留手机位置</button>
+        </template>
+        <template v-else-if="incomingPosition">
+          <button class="btn btn-sm btn-soft" type="button" @click="followIncomingPosition()">
+            {{ companionWeb ? '桌面端已读至新位置 · 点击跳转同步' : '伴读端已读至新位置 · 点击跳转同步' }}
+          </button>
+          <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="关闭进度提示" @click="incomingPosition = null"><X /></button>
+        </template>
+        <template v-else>
+          <span>{{ companionSyncError }}</span>
+          <button class="btn btn-sm btn-soft" type="button" @click="syncCompanionWrites()">重试同步</button>
+        </template>
+      </div>
       <div v-if="libraryError || notice" class="banner-strip">
         <div class="callout" :class="libraryError ? 'callout-danger' : 'callout-success'">
           <div class="callout-body" :role="libraryError ? 'alert' : 'status'">{{ libraryError || notice }}</div>
@@ -2259,10 +2617,10 @@ onBeforeUnmount(() => {
               <button class="btn btn-secondary btn-lg" type="button" @click="dialog = 'discovery'">
                 <Compass aria-hidden="true" />书源订阅与下载
               </button>
-              <button class="btn btn-secondary btn-lg" type="button" @click="openEnginesDialog('engine')">
+              <button v-if="!companionWeb" class="btn btn-secondary btn-lg" type="button" @click="openEnginesDialog('engine')">
                 <Cpu aria-hidden="true" />配置 AI 引擎
               </button>
-              <button class="btn btn-ghost btn-lg" type="button" @click="dialog = 'onboarding'">
+              <button v-if="!companionWeb" class="btn btn-ghost btn-lg" type="button" @click="dialog = 'onboarding'">
                 <Sparkles aria-hidden="true" />30 秒上手引导
               </button>
             </div>
@@ -2337,6 +2695,8 @@ onBeforeUnmount(() => {
             :book="book"
             :page="page"
             :catalog="catalog"
+            :mobile="compactCompanion"
+            :mobile-focused="mobileReaderFocused"
             :selected-match="selectedMatch"
             :annotations="annotations"
             :bookmarks="bookmarks"
@@ -2348,7 +2708,7 @@ onBeforeUnmount(() => {
             :total-media-count="totalMediaCount"
             :media-blob-urls="mediaBlobUrls"
             :media-loading-ids="mediaLoadingIds"
-            :can-return="returnPosition !== null"
+            :show-return-banner="returnPosition !== null && !returnBannerDismissed"
             :loading="reading"
             :error="readerError"
             :progress-error="progressError"
@@ -2360,7 +2720,9 @@ onBeforeUnmount(() => {
             @turn-page="turnPage"
             @jump-chapter="jumpToChapter"
             @jump-to-offset="jumpToOffset"
+            @update-reading-mode="mode => updateReadingPreferencePatch({ reading_mode: mode })"
             @return-to-reading="returnToReading"
+            @dismiss-return-banner="returnBannerDismissed = true"
             @open-bookmarks="openBookmarks"
             @toggle-quick-bookmark="toggleQuickBookmark"
             @open-annotations="openAnnotationsModal($event, '')"
@@ -2385,6 +2747,7 @@ onBeforeUnmount(() => {
             @open-media-lightbox="openMediaLightbox"
             @request-media-load="loadMediaBatch"
             @subbar-hover="hovering => hovering ? revealImmersiveChrome() : scheduleHideImmersiveChrome()"
+            @toggle-mobile-focus="toggleMobileReaderFocus"
           />
 
           <MyResearchPane
@@ -2415,7 +2778,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Right Companion AI Research & Search Sidebar -->
-    <aside class="companion-sidebar" aria-label="随行研究与搜索侧栏">
+    <aside class="companion-sidebar" aria-label="随行研究与搜索侧栏"
+      :inert="compactCompanion && mobileDrawer !== 'research'">
       <div class="companion-header">
         <div class="segmented" data-tour="companion-tabs" role="tablist" aria-label="侧栏模式">
           <button
@@ -2450,6 +2814,7 @@ onBeforeUnmount(() => {
         <button
           class="btn btn-icon-sm btn-ghost"
           type="button"
+          v-if="!compactCompanion"
           :title="companionWide ? '恢复标准侧栏宽度' : '展开宽屏研究模式'"
           aria-label="切换宽屏研究模式"
           @click="companionWide = !companionWide"
@@ -2457,6 +2822,15 @@ onBeforeUnmount(() => {
           <Minimize2 v-if="companionWide" aria-hidden="true" />
           <Maximize2 v-else aria-hidden="true" />
         </button>
+        <div v-else class="mobile-research-actions">
+          <button v-if="book" class="btn btn-icon-sm btn-ghost" type="button" aria-label="我的研究"
+            @click="mobileDrawer = null; activeTab = 'research'; shelfOpen = false">
+            <BookMarked aria-hidden="true" />
+          </button>
+          <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="关闭研究抽屉" @click="mobileDrawer = null">
+            <X aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <ResearchSidebar
@@ -2504,7 +2878,23 @@ onBeforeUnmount(() => {
       />
     </aside>
 
+    <nav v-if="compactCompanion && !mobileReaderFocused" class="mobile-companion-nav" aria-label="伴读导航">
+      <button type="button" :aria-pressed="mobileDrawer === 'library'" @click="toggleMobileDrawer('library')">
+        <span class="mobile-nav-pill"><Library aria-hidden="true" /></span>
+        <span class="mobile-nav-label">书库</span>
+      </button>
+      <button type="button" :aria-pressed="!mobileDrawer && activeTab === 'reader'" @click="showMobileReader">
+        <span class="mobile-nav-pill"><BookOpen aria-hidden="true" /></span>
+        <span class="mobile-nav-label">精读</span>
+      </button>
+      <button type="button" :aria-pressed="mobileDrawer === 'research'" @click="toggleMobileDrawer('research')">
+        <span class="mobile-nav-pill"><Sparkles aria-hidden="true" /></span>
+        <span class="mobile-nav-label">AI 研究</span>
+      </button>
+    </nav>
+
     <!-- Focused Dialogs -->
+    <CompanionGateway v-if="!companionWeb && dialog === 'companion-gateway'" @close="dialog = null" />
     <DocumentImport v-if="dialog === 'import'" @close="dialog = null" @imported="finishImport" />
     <BookDiscovery
       v-if="dialog === 'discovery'"

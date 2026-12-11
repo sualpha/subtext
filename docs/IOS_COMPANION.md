@@ -1,0 +1,63 @@
+# iPhone 伴读
+
+Subtext 伴读在 iPhone Safari 中运行，也可以从主屏幕独立打开。书库、原文快照和正式研究保存在运行 Subtext 的电脑上。手机按需读取原文，并把书签、批注和阅读位置同步回相同快照。
+
+已配置好 Cloudflare 的用户可直接查看 [iPhone 伴读配对与使用](IOS_COMPANION_PAIRING.md)。
+
+## 初次连接
+
+1. 在桌面端书库底部点击手机图标「个人伴读网关」。默认回环地址为 `http://127.0.0.1:17890`。可在网关关闭时改用其他端口。
+2. 如需从 iPhone 访问，先按下文设置 Cloudflare Tunnel 和 Access，再将完整的 HTTPS 地址填入「伴读 HTTPS 地址」，开启网关。
+3. 用 Safari 打开该地址并完成 Cloudflare Access 验证。在桌面点击「生成新配对码」，输入显示的六位数字，或扫描配对二维码。配对码五分钟有效，只能用一次。
+4. 在 Safari 中选择「分享 → 添加到主屏幕」。首次从主屏幕启动时，若 iOS 使用独立的登录状态，请在新窗口完成 Access 验证，并从桌面生成一个新配对码。
+
+网关默认关闭。首次开启后，Subtext 会记住设置并在每次启动时恢复网关。隧道在线时，已配对的手机会自动重连。手机配对有效期为 30 天，手动关闭网关或选择「撤销所有设备」会提前结束配对。电脑需要保持开机并运行 Subtext，手机才能访问尚未缓存的正文、发起 AI 任务或上传文件。
+
+从旧版升级后，请在新版中配对一次，之后才能跨重启恢复。已添加到 iPhone 主屏幕的旧图标如果仍有黑边，可以在待同步内容上传后移除它，再用 Safari 添加一次。
+
+## 手机上的阅读与研究
+
+- 底部「书库」切换作品，「精读」回到正文。在精读页点「目录」打开本书目录，选中章节后会自动收起。点击「返回原阅读位置」可以回到跳章前的位置。
+- 双击精读页工具栏的空白处或正文两侧留白，可切换全屏阅读。也可以点工具栏的全屏按钮。全屏时会收起底部导航，保留目录和退出按钮。
+- 「AI 研究」打开对话、主题导图和原文搜索。点击已核验证据会合上抽屉并定位到来源快照。
+- 通过书库的「导入文档」上传 TXT、Markdown 或无 DRM EPUB。单个上传文件最多 50 MiB。EPUB 仍按原有安全规则限制解包与正文体积。确认预览后，电脑创建或复用原文快照。
+- 字号、行距、版心和主题保存在手机浏览器。桌面端 AI 配置用于手机发起的模型任务，继续遵守现有的发送确认和证据复核。
+- 缓存覆盖最近阅读的原文页、当前书目和目录、已读取的批注及微导览。连接时会预取后续四页。断线后，可以继续阅读这些页、记录位置和添加批注草稿。
+- 重新连接时，离线的进度与批注会同步。若手机和电脑分别更新了进度，手机会提供「使用电脑位置」和「保留手机位置」。尚未同步成功的草稿保留在当前设备，连接后可重试。
+- 浏览器或 iOS 清理网站数据会删除设备上的缓存和未同步草稿。可以在 Safari 的网站数据设置中手动清除缓存。
+
+## 配置 Cloudflare Tunnel 与 Access
+
+以下命令在 Subtext 项目目录运行。将示例域名替换成你管理的域名。
+
+1. 安装并登录 `cloudflared`。
+
+   ```sh
+   brew install cloudflared
+   cloudflared tunnel login
+   ```
+
+2. 在 Cloudflare Zero Trust 的 Access 中为伴读域名创建 **Self-hosted** 应用。创建只允许自己邮箱的 **Allow** 策略，按需设置登录期限，并复制 **Application Audience (AUD)**。团队名是 `团队名.cloudflareaccess.com` 中的前缀。[保护私有 Web 应用](https://developers.cloudflare.com/cloudflare-one/setup/secure-private-apps/private-web-app/)
+
+3. 运行配置脚本。它创建或复用 `subtext-home` 命名隧道，登记 DNS，写入独立的 `~/.cloudflared/subtext.json`。隧道只转发到回环地址，并校验 Access JWT。[本地管理隧道](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/create-local-tunnel/) · [Cloudflare 源站参数](https://developers.cloudflare.com/tunnel/reference/origin-parameters/#access-settings)
+
+   ```sh
+   node scripts/companion-tunnel.mjs setup read.example.com 你的团队名 你的AccessAUD
+   ```
+
+   如已在 Subtext 修改网关端口，把端口作为最后一个参数传入。脚本调用 DNS 路由命令时采用 Cloudflare 的默认保护，遇到冲突会报错。生成的配置和隧道凭据保存在项目目录外。
+
+4. 在桌面端开启「个人伴读网关」，填写同一个 HTTPS 地址和端口。运行检查后，在终端前台启动隧道。
+
+   ```sh
+   node scripts/companion-tunnel.mjs check
+   node scripts/companion-tunnel.mjs run
+   ```
+
+   `check` 验证配置并用公开域名测试回环网关。`run` 同样会先检查，按 Ctrl+C 停止隧道。平时启动只需执行 `run`。
+
+5. 在 iPhone Safari 打开 HTTPS 地址并完成 Access 验证和 Subtext 配对。命名隧道支持实时 SSE。Cloudflare Quick Tunnel 缺少这项支持。[Quick Tunnel 限制](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/#limitations)
+
+### 本机验证
+
+在开发环境先运行 `npm run build` 生成网关使用的前端产物，再运行 `npm run desktop:dev`。桌面端开启网关后，可在同一台电脑的浏览器打开 `http://127.0.0.1:17890` 验证配对、导入和阅读。用窄屏视口查看手机布局。用 iPhone 验证时需使用实际的 HTTPS 地址。

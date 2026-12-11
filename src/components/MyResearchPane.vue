@@ -4,6 +4,7 @@ import {
   Highlighter, Layers, RefreshCw, RotateCcw, ShieldCheck, Trash2,
 } from '@lucide/vue'
 import { computed, onMounted, ref, watch } from 'vue'
+import { isTauriDesktop } from '../utils/transport'
 import {
   ANNOTATION_COLORS, annotationColorMeta, chapterAt, errorMessage, exportReadingAnnotations, listBookmarks,
   removeReadingAnnotation, saveReadingAnnotation, setBookmark,
@@ -23,6 +24,7 @@ import {
 import PassagePoints from './PassagePoints.vue'
 import StudyEvidence from './StudyEvidence.vue'
 
+const desktop = isTauriDesktop()
 const props = defineProps<{
   book: Book
   catalog: Catalog | null
@@ -544,7 +546,7 @@ onMounted(() => {
                 <button class="btn btn-sm btn-secondary" type="button" :disabled="studyAction !== null" @click="exportStudy">
                   <Download aria-hidden="true" />{{ studyAction === 'export' ? '导出中…' : '导出 Markdown' }}
                 </button>
-                <button class="btn btn-sm btn-ghost" type="button" :disabled="studyAction !== null" @click="toggleRemoved">
+                <button v-if="desktop" class="btn btn-sm btn-ghost" type="button" :disabled="studyAction !== null" @click="toggleRemoved">
                   <RotateCcw v-if="studyDetail.removed_at" aria-hidden="true" />
                   <Trash2 v-else aria-hidden="true" />
                   {{ studyDetail.removed_at ? '恢复收藏' : '移出' }}
@@ -747,6 +749,7 @@ onMounted(() => {
                   class="btn btn-sm btn-primary"
                   type="button"
                   :disabled="wikiBusy"
+                  v-if="desktop"
                   @click="refreshWikiCardVersion(activeWikiCard.card_kind, activeWikiCard.subject_id)"
                 >
                   <RefreshCw aria-hidden="true" />刷新为新版本

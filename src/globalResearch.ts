@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 import type {
   ResearchDeliverable, ResearchDepth, ResearchTraceStep, RlmProgressEvent, WebSourceEvidence,
 } from './research'

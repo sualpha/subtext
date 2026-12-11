@@ -4,6 +4,7 @@ mod backup;
 mod book_covers;
 mod book_sources;
 mod chapter_guide;
+mod companion_gateway;
 mod epub_media;
 mod fonts;
 mod global_research;
@@ -327,12 +328,15 @@ fn main() {
         .setup(|app| {
             let _ = local_embed::start_broker(app.handle());
             task_bridge::resume_local_indexes(app.handle().clone());
+            companion_gateway::restore_on_startup(app.handle().clone());
             Ok(())
         })
         .manage(task_bridge::TaskBridge::default())
         .manage(backup::BackupDrafts::default())
         .manage(book_sources::BookSyncJobs::default())
         .manage(chapter_guide::ChapterGuideJobs::default())
+        .manage(companion_gateway::CompanionGateway::default())
+        .manage(reading::PositionWrites::default())
         .manage(global_research::CrossWorkJobs::default())
         .manage(imports::ImportDrafts::default())
         .manage(lexicon::LexiconStore::default())
@@ -345,6 +349,9 @@ fn main() {
         .manage(workbuddy::WorkBuddyBroker::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            companion_gateway::companion_gateway_status,
+            companion_gateway::configure_companion_gateway,
+            companion_gateway::renew_companion_pairing,
             list_documents,
             imports::preview_document_import,
             imports::confirm_document_import,
@@ -490,7 +497,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("could not start Subtext")
         .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) { task_bridge::shutdown(app); }
+            if matches!(event, tauri::RunEvent::Exit) {
+                companion_gateway::shutdown(app);
+                task_bridge::shutdown(app);
+            }
         });
 }
 

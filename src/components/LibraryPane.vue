@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   ChevronRight, Compass, Cpu, HardDriveDownload, HelpCircle, Library, ListTodo, Loader2, Moon,
-  Pin, Plus, Search, Sun, Type, X,
+  Pin, Plus, Search, Smartphone, Sun, Type, X,
 } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import type { BookCoverEntry } from '../bookCovers'
@@ -33,6 +33,8 @@ const props = defineProps<{
   recentMap: Record<string, number>
   bookTasks: Record<string, BookTaskBadge>
   bookCovers: Record<string, BookCoverEntry>
+  remote?: boolean
+  online?: boolean
   taskSummary: TaskDockSummary
 }>()
 
@@ -45,6 +47,7 @@ defineEmits<{
   discovery: []
   engines: []
   backup: []
+  companionGateway: []
   readingSettings: []
   openGuide: []
   cycleTheme: []
@@ -130,6 +133,7 @@ function bookTooltip(item: Book): string {
       </button>
     </div>
 
+    <slot name="navigation" />
     <div class="rail-primary-actions" data-tour="import-actions">
       <button class="btn btn-primary" type="button" :disabled="loading" @click="$emit('import')">
         <Plus aria-hidden="true" />导入文档
@@ -335,6 +339,7 @@ function bookTooltip(item: Book): string {
         <button
           class="btn btn-icon-sm btn-ghost"
           type="button"
+          v-if="!remote"
           title="AI 引擎配置"
           aria-label="AI 引擎"
           @click="$emit('engines')"
@@ -344,11 +349,16 @@ function bookTooltip(item: Book): string {
         <button
           class="btn btn-icon-sm btn-ghost"
           type="button"
+          v-if="!remote"
           title="备份与迁移"
           aria-label="备份与迁移"
           @click="$emit('backup')"
         >
           <HardDriveDownload aria-hidden="true" />
+        </button>
+        <button v-if="!remote" class="btn btn-icon-sm btn-ghost" type="button" title="个人伴读网关"
+          aria-label="个人伴读网关" @click="$emit('companionGateway')">
+          <Smartphone aria-hidden="true" />
         </button>
         <button
           class="btn btn-icon-sm btn-ghost"
@@ -363,6 +373,7 @@ function bookTooltip(item: Book): string {
         <button
           class="btn btn-icon-sm btn-ghost"
           type="button"
+          v-if="!remote"
           title="首次使用引导"
           aria-label="使用引导"
           @click="$emit('openGuide')"
@@ -372,10 +383,10 @@ function bookTooltip(item: Book): string {
       </div>
       <span
         class="rail-local-compact"
-        :title="`本机优先存储 · 当前阅读主题：${themeLabel}`"
+        :title="remote ? (online ? `已连接桌面端 · 当前主题：${themeLabel}` : `离线伴读 · 当前主题：${themeLabel}`) : `本机优先存储 · 当前阅读主题：${themeLabel}`"
       >
-        <span class="status-dot" aria-hidden="true" />
-        <span>本机存储</span>
+        <span class="status-dot" :class="{ 'is-offline': remote && !online }" aria-hidden="true" />
+        <span>{{ remote ? (online ? '桌面已连' : '离线伴读') : '本机存储' }}</span>
       </span>
     </footer>
   </aside>

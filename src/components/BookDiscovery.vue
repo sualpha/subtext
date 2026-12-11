@@ -12,8 +12,10 @@ import {
 } from '../bookSources'
 import { errorMessage, type Book } from '../library'
 import { openExternalUrl } from '../integrations' // 仅搜书的结果可以打开上游书页。
+import { isTauriDesktop } from '../utils/transport'
 import DialogFrame from './DialogFrame.vue'
 
+const desktop = isTauriDesktop()
 const emit = defineEmits<{
   close: []
   synced: [book: Book]
@@ -369,7 +371,7 @@ async function removeSubscription(sub: BookSubscription) {
       <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'search'" @click="tab = 'search'">
         <Search aria-hidden="true" />搜书
       </button>
-      <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'manage'" @click="tab = 'manage'">
+      <button v-if="desktop" type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'manage'" @click="tab = 'manage'">
         <Settings2 aria-hidden="true" />书源（{{ sources.length }}）
       </button>
       <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'subscriptions'" @click="tab = 'subscriptions'">
@@ -411,7 +413,8 @@ async function removeSubscription(sub: BookSubscription) {
           尚无已启用的书源。请先切换到「书源」粘贴阅读（Legado）书源订阅链接或 JSON 文件导入。
         </div>
         <div class="callout-actions">
-          <button class="btn btn-sm btn-secondary" type="button" @click="tab = 'manage'">前往导入书源</button>
+          <button v-if="desktop" class="btn btn-sm btn-secondary" type="button" @click="tab = 'manage'">前往导入书源</button>
+          <span v-else class="field-help">请在桌面端导入或启用书源。</span>
         </div>
       </div>
 
@@ -610,6 +613,7 @@ async function removeSubscription(sub: BookSubscription) {
               style="margin-left: auto; color: var(--danger-ink);"
               type="button"
               :disabled="syncing"
+              v-if="desktop"
               @click="removeSubscription(sub)"
             >
               <Trash2 aria-hidden="true" />移除订阅

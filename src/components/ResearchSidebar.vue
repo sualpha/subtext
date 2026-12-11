@@ -27,7 +27,10 @@ import {
   type ResearchTurn, type RlmProgressEvent, type StrategyEvent, type TurnFeedbackVerdict,
   type UserQuestionEvent, type WebSourceEvidence,
 } from '../research'
+import { companionOnline, isCompanionConnectionError, isTauriDesktop } from '../utils/transport'
 import { generateWikiCard, wikiCompileSummary, type LlmWikiCompileOutcome, type LlmWikiCompileRun } from '../wiki' // 从工作区读取统一的 Wiki 预编译状态。
+
+const remote = !isTauriDesktop()
 
 const props = defineProps<{
   section?: 'chat' | 'maps'
@@ -210,7 +213,7 @@ const wikiCompileProgress = computed(() => currentWikiCompile.value?.progress) /
 
 const showWikiPrecompileBanner = computed(() => {
   const p = bookProfile.value
-  if (!p || !props.book || p.document_id !== props.book.document_id) return false
+  if (remote || !p || !props.book || p.document_id !== props.book.document_id) return false
   if ((props.book.primary_genre || p.primary_genre) === 'fiction_narrative') return false
   if (currentWikiCompile.value) return true // 正在编译时即使先前关闭了建议也显示进度。
   if (wikiPromptDismissed.value[p.document_id]) return false
@@ -280,6 +283,7 @@ function resetToSingleBook() {
 }
 
 async function refreshMultiReports() {
+  if (remote) return
   try {
     multiReports.value = await listCrossWorkReports()
   } catch {
@@ -834,6 +838,10 @@ function retryFailedQuestion() {
 async function submitResearch(preset?: { title: string; depth: ResearchDepth }, skipDrawPrompt = false) {
   const state = execution.value
   const book = props.book
+  if (remote && !companionOnline.value) {
+    execution.value.runError = '连接桌面端后可发起新研究。'
+    return
+  }
   const cleanQ = state.question.trim()
   if (!book || !cleanQ || (!preset && state.documentId && loadingSessions.value)) return
 
@@ -915,6 +923,10 @@ async function submitResearch(preset?: { title: string; depth: ResearchDepth }, 
 async function pollJob(state: ResearchExecution, jobId: number) {
   const docId = state.documentId
   try {
+    if (remote && document.hidden) {
+      state.timer = setTimeout(() => { void pollJob(state, jobId) }, 1200)
+      return
+    }
     const update = await (docId ? researchTurnStatus(jobId) : crossWorkStatus(jobId))
     if (disposed) return
     if (update.state === 'running' || update.state === 'cancelling') {
@@ -966,6 +978,10 @@ async function pollJob(state: ResearchExecution, jobId: number) {
     }
   } catch (err) {
     if (disposed) return
+    if (remote && isCompanionConnectionError(err)) {
+      state.timer = setTimeout(() => { void pollJob(state, jobId) }, 1600)
+      return
+    }
     state.failedQuestion = state.activeQuestion
     state.runError = errorMessage(err)
     await cancelActiveJob(state)
@@ -1087,7 +1103,7 @@ onBeforeUnmount(() => {
   disposed = true
   for (const state of [...bookExecutions.values(), multiExecution]) {
     if (state.timer !== undefined) clearTimeout(state.timer)
-    if (state.jobId !== undefined) void cancelActiveJob(state)
+    if (!remote && state.jobId !== undefined) void cancelActiveJob(state)
   }
 })
 </script>
@@ -1137,7 +1153,7 @@ onBeforeUnmount(() => {
             :document-id="book.document_id"
             :compact="false"
             show-refine
-            show-delete
+            :show-delete="!remote"
             @cite="emit('cite', $event)"
             @refine-in-chat="refineMapInChat"
             @delete-map="handleDeleteSavedMap"
@@ -1252,7 +1268,7 @@ onBeforeUnmount(() => {
           <Download aria-hidden="true" />
         </button>
         <button
-          v-if="activeSession"
+          v-if="activeSession && !remote"
           class="btn btn-icon-sm btn-ghost"
           type="button"
           title="删除当前会话"
@@ -1730,6 +1746,7 @@ onBeforeUnmount(() => {
                     :disabled="wikiGeneratingTurnId === turn.turn_id"
                     title="存为知识卡"
                     aria-label="存为知识卡"
+                    v-if="!remote"
                     @click="saveTurnAsWikiCard(turn)"
                   >
                     <Layers aria-hidden="true" />
@@ -1980,6 +1997,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-sm"
+              v-if="!remote"
               :class="isMultiBook || showBookPicker ? 'btn-soft' : 'btn-secondary'"
               style="height: 26px; padding: 0 9px; font-size: 11.5px;"
               @click="showBookPicker = !showBookPicker"

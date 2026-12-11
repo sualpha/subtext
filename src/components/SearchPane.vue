@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Database, Loader2, Search, Sparkles } from '@lucide/vue'
-import { listen } from '@tauri-apps/api/event'
+import { listen } from '../utils/transport'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   buildSemanticIndex, retryLocalSemanticIndex, semanticIndexStatus, semanticSearchDocument,

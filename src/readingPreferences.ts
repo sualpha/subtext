@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 
 export const fontSizes = [
   { value: 'small', label: '小', px: 15.5 },
@@ -39,6 +39,14 @@ export const pageWidths = [
   { value: 'wide', label: '舒展宽栏', shortLabel: '宽栏' },
 ] as const
 
+export const readingModes = [
+  { value: 'scroll', label: '上下滚动', shortLabel: '滚动', hint: '长卷连续滚动阅读' },
+  { value: 'paged-single', label: '单页翻页', shortLabel: '单页', hint: '仿纸书单栏左右翻页' },
+  { value: 'paged-double', label: '双页书本', shortLabel: '双页', hint: '宽屏仿实体书双栏左右翻页（窄屏自动回退单页）' },
+] as const
+
+export type ReadingModeValue = typeof readingModes[number]['value']
+
 export interface SystemFontInfo {
   family: string
   display_name: string
@@ -52,6 +60,7 @@ export interface ReadingPreferences {
   font_family: typeof fontFamilies[number]['value']
   custom_font_name: string
   page_width: typeof pageWidths[number]['value']
+  reading_mode: ReadingModeValue
   font_size_px: number
   line_height: number
   paragraph_spacing: number
@@ -78,6 +87,7 @@ export const defaultReadingPreferences: ReadingPreferences = {
   font_family: 'songti',
   custom_font_name: '',
   page_width: 'standard',
+  reading_mode: 'scroll',
   font_size_px: 18,
   line_height: 1.9,
   paragraph_spacing: 0.4,
@@ -120,9 +130,13 @@ export function normalizeReadingPreferences(raw: Partial<ReadingPreferences> | n
     ? Math.min(LETTER_SPACING_MAX, Math.max(LETTER_SPACING_MIN, Math.round(raw.letter_spacing * 200) / 200))
     : defaultReadingPreferences.letter_spacing
   const validTheme = readingThemes.some(t => t.value === merged.theme) ? merged.theme : defaultReadingPreferences.theme
+  const validReadingMode = readingModes.some(m => m.value === merged.reading_mode)
+    ? merged.reading_mode
+    : defaultReadingPreferences.reading_mode
   return {
     ...merged,
     theme: validTheme,
+    reading_mode: validReadingMode,
     font_size_px: px,
     line_height: lh,
     paragraph_spacing: para,

@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauriDesktop } from './utils/transport'
+import { markdownQuote, shareCompanionMarkdown } from './utils/companionExport'
 
 export interface Book {
   document_id: string
@@ -170,8 +171,19 @@ export const saveReadingAnnotation = (
 export const removeReadingAnnotation = (documentId: string, { start_offset, end_offset }: TextRange) =>
   invoke<ReadingAnnotation[]>('remove_reading_annotation', { documentId, range: { start_offset, end_offset } })
 
-export const exportReadingAnnotations = (documentId: string, includeQuotes: boolean) =>
-  invoke<{ filename: string } | null>('export_reading_annotations', { documentId, includeQuotes })
+export async function exportReadingAnnotations(documentId: string, includeQuotes: boolean) {
+  if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_reading_annotations', { documentId, includeQuotes })
+  const notes = await listReadingAnnotations(documentId)
+  const sections = notes.map((note, index) => [
+    `## 批注 ${index + 1} · ${annotationColorMeta(note.color).label}`,
+    `原文码点 ${note.start_offset}–${note.end_offset}`,
+    includeQuotes && note.quote ? markdownQuote(note.quote) : '',
+    note.body,
+  ].filter(Boolean).join('\n\n'))
+  return shareCompanionMarkdown(`Subtext-批注-${documentId.slice(0, 8)}`, [
+    '# 阅读批注', `原文快照 ${documentId}`, ...sections,
+  ].join('\n\n'))
+}
 
 export function documentFormatName(format: Book['format']): string {
   return { txt: 'TXT', epub: 'EPUB', markdown: 'Markdown' }[format]
@@ -205,5 +217,6 @@ export function formatBytes(bytes: number): string {
 
 export function errorMessage(error: unknown): string {
   if (typeof error === 'string') return error
+  if (error instanceof Error) return error.message
   return '无法连接本地书库。请从 Subtext 桌面应用重试。'
 }

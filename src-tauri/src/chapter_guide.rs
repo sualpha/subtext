@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     sync::Mutex,
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 const CHAPTER_GUIDE_ENGINE: &str = concat!(
     include_str!("../../backend/core/agent_runtime.py"),
@@ -217,7 +217,7 @@ pub fn start_chapter_guide_job(
                 "error": error,
             }),
         };
-        let _ = app.emit("chapter-guide-finished", finish_event);
+        crate::companion_gateway::emit_all(&app, "chapter-guide-finished", finish_event);
     });
     Ok(job_id)
 }
@@ -285,8 +285,7 @@ fn run_guide_job(
                                 job.progress = Some(progress.clone());
                             }
                         }
-                        let _ = app.emit(
-                            "chapter-guide-update",
+                        crate::companion_gateway::emit_all(&app, "chapter-guide-update",
                             json!({
                                 "document_id": document_id,
                                 "job_id": job_id,

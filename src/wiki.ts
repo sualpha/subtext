@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauriDesktop } from './utils/transport'
+import { shareCompanionMarkdown } from './utils/companionExport'
 
 export type WikiCardKind = 'entity' | 'event' | 'session'
 
@@ -83,8 +84,16 @@ export const listWikiCards = (documentId: string) =>
 export const getWikiCard = (documentId: string, cardId: string) =>
   invoke<WikiCardDetail>('get_wiki_card', { documentId, cardId })
 
-export const exportWikiCard = (documentId: string, cardId: string) =>
-  invoke<{ filename: string } | null>('export_wiki_card', { documentId, cardId })
+export async function exportWikiCard(documentId: string, cardId: string) {
+  if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_wiki_card', { documentId, cardId })
+  const card = await getWikiCard(documentId, cardId)
+  const content = card.content
+  return shareCompanionMarkdown(card.title, [
+    `# ${card.title}`, `原文快照 ${documentId}`, content.notice,
+    ...content.sections.flatMap(section => [`## ${section.heading}`, section.summary ?? '',
+      ...section.entries.map(entry => entry.content)]),
+  ].filter(Boolean).join('\n\n'))
+}
 
 // --- Harness v2.0 Compounding LLM-Wiki APIs ---
 export type LlmWikiPageType =
@@ -188,8 +197,18 @@ export const getLlmWikiPage = (documentId: string, slug: string) =>
 export const searchLlmWiki = (documentId: string, query: string, pageTypes?: LlmWikiPageType[] | null) =>
   invoke<LlmWikiPageSummary[]>('search_llm_wiki', { documentId, query, pageTypes: pageTypes || null })
 
-export const exportLlmWikiNotebook = (documentId: string) =>
-  invoke<{ filename: string } | null>('export_llm_wiki_notebook', { documentId })
+export async function exportLlmWikiNotebook(documentId: string) {
+  if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_llm_wiki_notebook', { documentId })
+  const index = await getLlmWikiIndex(documentId)
+  const sections: string[] = []
+  for (const item of index.pages) {
+    const page = await getLlmWikiPage(documentId, item.slug)
+    sections.push(`## ${page.title}\n\n${page.markdown_body}`)
+  }
+  return shareCompanionMarkdown(`Subtext-Wiki-${documentId.slice(0, 8)}`, [
+    '# LLM-Wiki 笔记本', `原文快照 ${documentId}`, ...sections,
+  ].join('\n\n'))
+}
 
 export const previewLlmWikiCompile = (documentId: string, chapterIndices?: number[], focusAspect?: string) =>
   invoke<{

@@ -3,7 +3,7 @@ import {
   ArrowUpRight, BookMarked, BookOpen, ChevronDown, ChevronRight, CornerDownRight, ExternalLink,
   Globe, Highlighter, Loader2, MessageSquarePlus, RefreshCw, ShieldAlert, Sparkles, X,
 } from '@lucide/vue'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { listen, type UnlistenFn } from '../utils/transport'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { openExternalUrl } from '../integrations'
 import { errorMessage, type QuotedRange } from '../library'
@@ -78,12 +78,22 @@ const aiModelLabel = ref('')
 
 const lookupState = ref<QuickLookupState | null>(null)
 const pendingConfirmKind = ref<'encyclopedia' | 'ai' | null>(null)
+interface LookupFinished {
+  job_id: number
+  document_id?: string
+  state: 'finished' | 'cancelled' | 'failed'
+  data?: ContextualLookupResult
+  error?: string
+}
+
 const activeJobId = ref<number | null>(null)
 const actionError = ref('')
 
 let unlistenStream: UnlistenFn | null = null
 let unlistenFinished: UnlistenFn | null = null
 let loadSeq = 0
+let startingLookup = false
+let earlyResults: LookupFinished[] = []
 
 const popoverStyle = computed(() => {
   const { anchor } = props.target
@@ -358,7 +368,9 @@ async function launchContextual(opts: {
   confirmEncyclopedia: boolean
   confirmAi: boolean
 }) {
-  if (props.target.kind !== 'selection') return
+  if (props.target.kind !== 'selection' || startingLookup) return
+  startingLookup = true
+  earlyResults = []
   await stopActiveJob()
   actionError.value = ''
   if (opts.fetchEncyclopedia) {
@@ -385,10 +397,15 @@ async function launchContextual(opts: {
       lexiconHint: lexiconHintForAi.value,
     })
     activeJobId.value = jobId
+    const early = earlyResults.find(result => result.job_id === jobId)
+    if (early) applyLookupResult(early)
   } catch (err) {
     encyclopediaLoading.value = false
     aiStreaming.value = false
     actionError.value = errorMessage(err)
+  } finally {
+    startingLookup = false
+    earlyResults = []
   }
 }
 
@@ -461,6 +478,30 @@ function handleOutsidePointerDown(e: PointerEvent) {
   emit('close')
 }
 
+function applyLookupResult(result: LookupFinished) {
+  const { state, data, error } = result
+  activeJobId.value = null
+  encyclopediaLoading.value = false
+  aiStreaming.value = false
+  if (state === 'failed') {
+    actionError.value = error || '伴读查询未完成。'
+    return
+  }
+  if (state === 'finished' && data) {
+    if (data.local_quote_matches?.length) localQuoteMatches.value = data.local_quote_matches
+    if (data.encyclopedia) encyclopediaCards.value = data.encyclopedia
+    if (data.encyclopedia_error) encyclopediaError.value = data.encyclopedia_error
+    if (data.ai_summary) {
+      aiSummary.value = data.ai_summary
+      aiModelLabel.value = [data.provider, data.model].filter(Boolean).join(' · ')
+      emit('usageChanged')
+    }
+    if (data.ai_error) aiError.value = data.ai_error
+    if (data.needs_encyclopedia_confirm) pendingConfirmKind.value = 'encyclopedia'
+    else if (data.needs_ai_confirm) pendingConfirmKind.value = 'ai'
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', handleKeydown)
   window.addEventListener('pointerdown', handleOutsidePointerDown, true)
@@ -486,34 +527,10 @@ onMounted(async () => {
     },
   )
 
-  unlistenFinished = await listen<{
-    job_id: number
-    state: 'finished' | 'cancelled' | 'failed'
-    data?: ContextualLookupResult
-    error?: string
-  }>('quick-lookup-finished', event => {
-    const { job_id, state, data, error } = event.payload
-    if (job_id !== activeJobId.value) return
-    activeJobId.value = null
-    encyclopediaLoading.value = false
-    aiStreaming.value = false
-    if (state === 'failed') {
-      actionError.value = error || '伴读查询未完成。'
-      return
-    }
-    if (state === 'finished' && data) {
-      if (data.local_quote_matches?.length) localQuoteMatches.value = data.local_quote_matches
-      if (data.encyclopedia) encyclopediaCards.value = data.encyclopedia
-      if (data.encyclopedia_error) encyclopediaError.value = data.encyclopedia_error
-      if (data.ai_summary) {
-        aiSummary.value = data.ai_summary
-        aiModelLabel.value = [data.provider, data.model].filter(Boolean).join(' · ')
-        emit('usageChanged')
-      }
-      if (data.ai_error) aiError.value = data.ai_error
-      if (data.needs_encyclopedia_confirm) pendingConfirmKind.value = 'encyclopedia'
-      else if (data.needs_ai_confirm) pendingConfirmKind.value = 'ai'
-    }
+  unlistenFinished = await listen<LookupFinished>('quick-lookup-finished', ({ payload }) => {
+    if (payload.document_id && payload.document_id !== props.documentId) return
+    if (payload.job_id === activeJobId.value) applyLookupResult(payload)
+    else if (startingLookup) earlyResults = [...earlyResults.slice(-3), payload]
   })
 
   void loadTarget()

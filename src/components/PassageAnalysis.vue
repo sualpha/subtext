@@ -6,6 +6,7 @@ import {
   cancelPassage, passageStatus, previewPassage, savePassageStudy, startPassage,
   type PassagePoint, type PassagePreview, type PassageStatus, type PassageTarget, type StudyReceipt,
 } from '../passage'
+import { isCompanionConnectionError, isTauriDesktop } from '../utils/transport'
 import DialogFrame from './DialogFrame.vue'
 import PassagePoints from './PassagePoints.vue'
 
@@ -64,6 +65,10 @@ onBeforeUnmount(() => {
 
 async function watchJob(id: number) {
   try {
+    if (!isTauriDesktop() && document.hidden) {
+      timer = setTimeout(() => { void watchJob(id) }, 1200)
+      return
+    }
     const update = await passageStatus(id)
     if (disposed) return
     status.value = update
@@ -74,6 +79,10 @@ async function watchJob(id: number) {
     if (update.state === 'finished') finishedJob.value = id
   } catch (failure) {
     if (disposed) return
+    if (isCompanionConnectionError(failure)) {
+      timer = setTimeout(() => { void watchJob(id) }, 1600)
+      return
+    }
     error.value = errorMessage(failure)
     await cancelPassage(id).catch(() => {})
   }

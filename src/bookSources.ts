@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 import type { Book } from './library'
 
 export type BookSourceCapability = 'search' | 'catalog' | 'download' // 搜书、追更目录和正文下载分别验证。

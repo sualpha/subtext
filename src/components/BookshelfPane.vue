@@ -11,8 +11,10 @@ import {
   formatImportedDate, loadShelfViewMode, saveShelfViewMode, sortBooks, splitBookTitle,
   type BookTaskBadge, type ShelfSortKey, type ShelfViewMode,
 } from '../libraryShelf'
+import { isTauriDesktop } from '../utils/transport'
 import BookCover from './BookCover.vue'
 
+const desktop = isTauriDesktop()
 const props = defineProps<{
   books: Book[]
   activeId?: string
@@ -248,7 +250,7 @@ async function confirmRemoveBook(item: Book) {
               :cover="bookCovers[item.document_id]"
               size="card"
               :progress-ratio="item.char_count > 0 && bookProgress[item.document_id] ? bookProgress[item.document_id] / item.char_count : null"
-              editable
+              :editable="desktop"
               :busy="coverBusyId === item.document_id"
               @change-cover="$emit('changeCover', item.document_id)"
               @reset-cover="$emit('resetCover', item.document_id)"
@@ -321,6 +323,7 @@ async function confirmRemoveBook(item: Book) {
                 class="btn btn-icon-sm btn-ghost shelf-trash-btn"
                 title="移除此作品快照"
                 :aria-label="`移除《${item.title}》`"
+                v-if="desktop"
                 @click="confirmDeleteId = item.document_id"
               >
                 <Trash2 aria-hidden="true" />
@@ -422,6 +425,7 @@ async function confirmRemoveBook(item: Book) {
                     class="btn btn-icon-sm btn-ghost shelf-trash-btn"
                     title="移除作品快照"
                     :aria-label="`移除《${item.title}》`"
+                    v-if="desktop"
                     @click="confirmDeleteId = item.document_id"
                   >
                     <Trash2 aria-hidden="true" />

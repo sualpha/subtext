@@ -42,6 +42,24 @@ class CorpusTests(unittest.TestCase):
     def import_document(self):
         return self.data("import", path=str(self.txt))
 
+    def test_companion_import_uses_upload_limit_for_preview_and_confirmation(self):
+        text = b"First chapter\n" + b"x" * (32 * 1024 * 1024)
+        self.txt.write_bytes(text)
+        path = str(self.txt)
+        self.assertIn("32 MiB", self.call("preview_import", path=path)["error"])
+
+        preview = self.data("preview_import", path=path, companion_upload=True)
+        self.assertEqual(preview["size_bytes"], len(text))
+        self.assertEqual(self.data("list"), [])
+        result = self.data(
+            "confirm_import", path=path, original_hash=preview["original_hash"], companion_upload=True,
+        )
+        self.assertEqual(result["document"]["char_count"], len(text))
+
+        with self.txt.open("r+b") as source:
+            source.truncate(50 * 1024 * 1024 + 1)
+        self.assertIn("50 MiB", self.call("preview_import", path=path, companion_upload=True)["error"])
+
     def test_import_preview_is_read_only_and_binds_confirmation_to_file_bytes(self):
         text = "第一回 雪夜\n𠮷😀窗外飘雪。\n第二回 归来\n风停了。"
         raw = text.replace("\n", "\r\n").encode("utf-8-sig")

@@ -14,8 +14,8 @@ import {
   LETTER_SPACING_STEP, LINE_HEIGHT_MAX, LINE_HEIGHT_MIN, LINE_HEIGHT_STEP,
   lineHeightToPreset, listSystemFonts, normalizeReadingPreferences, pageWidths,
   PARAGRAPH_SPACING_MAX, PARAGRAPH_SPACING_MIN, PARAGRAPH_SPACING_STEP,
-  readingThemes, resolveReaderFontStack, saveReadingPreferences,
-  type ReadingPreferences, type ReadingThemeValue, type SystemFontInfo,
+  readingModes, readingThemes, resolveReaderFontStack, saveReadingPreferences,
+  type ReadingModeValue, type ReadingPreferences, type ReadingThemeValue, type SystemFontInfo,
 } from '../readingPreferences'
 
 const props = defineProps<{ current: ReadingPreferences; loadFailed: boolean }>()
@@ -241,6 +241,14 @@ function onLetterGapInput(event: Event) {
 function selectPageWidth(width: ReadingPreferences['page_width']) {
   applyChange({ page_width: width }, true)
 }
+
+function selectReadingMode(mode: ReadingModeValue) {
+  applyChange({ reading_mode: mode }, true)
+}
+
+const activeReadingModeHint = computed(() =>
+  readingModes.find(m => m.value === draft.value.reading_mode)?.hint ?? '',
+)
 
 function reset() {
   applyChange({ ...defaultReadingPreferences }, true)
@@ -568,7 +576,30 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 3. 版心宽度 -->
+      <!-- 3. 翻页模式（上下滚动 / 单页翻页 / 双页书本） -->
+      <section class="prefs-section" aria-label="翻页模式">
+        <span class="prefs-section-label"><BookOpen aria-hidden="true" />翻页模式</span>
+        <div class="prefs-width-seg" role="radiogroup" aria-label="翻页模式">
+          <button
+            v-for="option in readingModes"
+            :key="option.value"
+            type="button"
+            role="radio"
+            class="prefs-width-btn"
+            :class="{ active: draft.reading_mode === option.value }"
+            :aria-checked="draft.reading_mode === option.value"
+            :title="option.hint"
+            @click="selectReadingMode(option.value)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+        <span v-if="activeReadingModeHint" class="muted" style="font-size: 11px; line-height: 1.45;">
+          {{ activeReadingModeHint }}
+        </span>
+      </section>
+
+      <!-- 4. 版心宽度 -->
       <section class="prefs-section" aria-label="版心宽度">
         <span class="prefs-section-label"><AlignJustify aria-hidden="true" />版心宽度</span>
         <div class="prefs-width-seg" role="radiogroup" aria-label="版心宽度">

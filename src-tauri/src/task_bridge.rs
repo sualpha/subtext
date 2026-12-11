@@ -9,7 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
 const ROUTER: &str = concat!(
@@ -139,8 +139,8 @@ impl RouterClient {
                 for line in lines.map_while(Result::ok) {
                     if let Ok(frame) = serde_json::from_str::<Value>(&line) {
                         match frame["kind"].as_str() {
-                            Some("task_update") => { let _ = events.emit("agent-task-update", &frame["task"]); }
-                            Some("suggestion") => { let _ = events.emit("agent-suggestion-changed", &frame["document_id"]); }
+                            Some("task_update") => { crate::companion_gateway::emit_all(&events, "agent-task-update", &frame["task"]); }
+                            Some("suggestion") => { crate::companion_gateway::emit_all(&events, "agent-suggestion-changed", &frame["document_id"]); }
                             _ => reader_wire.route(frame),
                         }
                     }
@@ -498,6 +498,9 @@ pub async fn agent_cancel_task(app: AppHandle, task_id: String) -> Result<Value,
 
 pub(crate) fn local_event(app: &AppHandle, kind: &'static str, payload: Value) {
     let index_candidate = matches!(kind, "document.imported" | "document.snapshot_carried_forward");
+    if index_candidate || kind == "document.deleted" {
+        crate::companion_gateway::emit_all(app, "companion-library-changed", Value::Null);
+    }
     if !enabled() && !index_candidate { return; }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {

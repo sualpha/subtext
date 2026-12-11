@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import {
   Bookmark as BookmarkIcon, BookOpen, ChevronDown, ChevronLeft, ChevronRight, CornerUpLeft,
-  Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, MessageSquarePlus,
+  Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, Maximize2, MessageSquarePlus, Minimize2,
   MoreHorizontal, SkipBack, SkipForward, Sparkles, Type, X,
 } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   type ChapterGuideState, // 读取绑定当前正文页的缓存和设置。
   type GuideWatchAnchor, type PartialChapterGuide,
@@ -19,7 +19,7 @@ import {
   MAX_QUICK_LOOKUP_SELECTION,
   type LocalQuoteMatch, type ReferenceLink,
 } from '../quickLookup'
-import type { ReadingPreferences } from '../readingPreferences'
+import { readingModes, type ReadingModeValue, type ReadingPreferences } from '../readingPreferences'
 import ChapterGuideCard from './ChapterGuideCard.vue'
 import ReaderAnnotationPopover from './ReaderAnnotationPopover.vue'
 import ReaderLookupPopover, {
@@ -30,6 +30,8 @@ const props = defineProps<{
   book: Book | null
   page: Page | null
   catalog: Catalog | null
+  mobile?: boolean
+  mobileFocused?: boolean
   selectedMatch: Match | null
   annotations: ReadingAnnotation[]
   bookmarks?: Bookmark[]
@@ -41,7 +43,7 @@ const props = defineProps<{
   totalMediaCount?: number
   mediaBlobUrls?: Record<string, string>
   mediaLoadingIds?: Record<string, boolean>
-  canReturn: boolean
+  showReturnBanner: boolean
   loading: boolean
   error: string
   progressError: string
@@ -53,10 +55,12 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  turnPage: [offset: number]
+  turnPage: [offset: number, resumeAt?: number]
   jumpChapter: [offset: number]
   jumpToOffset: [offset: number]
+  updateReadingMode: [mode: ReadingModeValue]
   returnToReading: []
+  dismissReturnBanner: []
   openBookmarks: []
   toggleQuickBookmark: [offset: number]
   openAnnotations: [selection: QuotedRange | null]
@@ -82,11 +86,17 @@ const emit = defineEmits<{
   openMediaLightbox: [payload: { mediaId?: string; gallery?: boolean }]
   requestMediaLoad: [mediaIds: string[]]
   subbarHover: [hovering: boolean]
+  toggleMobileFocus: []
 }>()
 
 const readerMainWrap = ref<HTMLElement | null>(null)
 const scrollRegion = ref<HTMLElement | null>(null)
 const prose = ref<HTMLElement | null>(null)
+const pagedCanvasHost = ref<HTMLElement | null>(null)
+const pagedViewport = ref<HTMLElement | null>(null)
+const pagedTrack = ref<HTMLElement | null>(null)
+const pagedEndSentinel = ref<HTMLElement | null>(null)
+const guideCardRef = ref<{ collapse: () => void } | null>(null)
 const selectionRange = shallowRef<QuotedRange | null>(null)
 const selectionAnchor = shallowRef<PopoverAnchorBox | null>(null)
 const popoverTarget = shallowRef<LookupPopoverTarget | null>(null)
@@ -103,6 +113,9 @@ const subbarDimmed = ref(false)
 let lastScrollTop = 0
 let popoverScrollOrigin = 0
 const showToc = ref(false)
+const tocToggle = ref<HTMLButtonElement | null>(null)
+const tocPanel = ref<HTMLElement | null>(null)
+const mobileTocOpen = computed(() => props.mobile && showToc.value && Boolean(props.catalog?.chapters.length))
 const scrollVisibleOffset = ref<number | null>(null)
 const isScrubbing = ref(false)
 const scrubOffset = ref(0)
@@ -127,6 +140,258 @@ const currentSegment = computed(() => (props.page ? Math.floor(props.page.start_
 const totalSegments = computed(() => (props.book && props.book.char_count > 0
   ? Math.max(1, Math.ceil(props.book.char_count / PAGE_SEGMENT_SIZE))
   : 1))
+
+// ---------- Koodo 风格仿真分页引擎（单页 / 双页，纯前端 CSS 多栏，零侵入后端坐标与 AI 导览） ----------
+const isPaged = computed(() => props.preferences.reading_mode === 'paged-single' || props.preferences.reading_mode === 'paged-double')
+const requestedColumns = computed(() => (props.preferences.reading_mode === 'paged-double' ? 2 : 1))
+const pagedHostWidth = ref(0)
+const pagedHostHeight = ref(0)
+const currentSpread = ref(0)
+const totalPagedColumns = ref(1)
+const totalPagedSpreads = ref(1)
+const pagedAnimate = ref(false)
+const smoothedCharsPerPage = ref(0)
+let pagedResizeObserver: ResizeObserver | null = null
+let pagedMeasureRaf: number | undefined
+let pendingPagedRestoreOffset: number | null = null
+let pagedWheelAccum = 0
+let pagedWheelCooldownUntil = 0
+let pagedWheelResetTimer: number | undefined
+
+const pagedGeometry = computed(() => {
+  const hostW = pagedHostWidth.value
+  const hostH = pagedHostHeight.value
+  const sideReserve = hostW >= 680 ? 84 : 24
+  const availW = Math.max(260, Math.floor((hostW || 760) - sideReserve))
+  const availH = Math.max(220, Math.floor((hostH || 540) - 8))
+  const effectiveColumns: 1 | 2 = requestedColumns.value === 2 && availW >= 720 ? 2 : 1
+  const widthPref = props.preferences.page_width || 'standard'
+  let colGap = 48
+  let colWidth = 620
+  let frameWidth = 620
+  if (effectiveColumns === 2) {
+    const maxSpreadW = widthPref === 'narrow' ? 980 : widthPref === 'wide' ? 1320 : 1140
+    colGap = availW >= 960 ? 64 : 48
+    const targetW = Math.min(maxSpreadW, availW)
+    colWidth = Math.max(260, Math.floor((targetW - colGap) / 2))
+    frameWidth = colWidth * 2 + colGap
+  } else {
+    const maxSingleW = widthPref === 'narrow' ? 620 : widthPref === 'wide' ? 860 : 720
+    colGap = 48
+    colWidth = Math.max(260, Math.floor(Math.min(maxSingleW, availW)))
+    frameWidth = colWidth
+  }
+  const colStride = colWidth + colGap
+  const spreadStride = colStride * effectiveColumns
+  return {
+    effectiveColumns,
+    colWidth,
+    colGap,
+    frameWidth,
+    frameHeight: availH,
+    colStride,
+    spreadStride,
+  }
+})
+
+const pagedViewportStyle = computed(() => {
+  const g = pagedGeometry.value
+  return {
+    width: `${g.frameWidth}px`,
+    height: `${g.frameHeight}px`,
+    '--paged-height': `${g.frameHeight}px`,
+    '--paged-col-width': `${g.colWidth}px`,
+    '--paged-col-gap': `${g.colGap}px`,
+  }
+})
+
+const pagedTrackStyle = computed(() => {
+  const g = pagedGeometry.value
+  return {
+    width: `${g.frameWidth}px`,
+    height: `${g.frameHeight}px`,
+    columnCount: String(g.effectiveColumns),
+    columnWidth: 'auto',
+    columnGap: `${g.colGap}px`,
+    columnFill: 'auto' as const,
+    transform: `translate3d(${-currentSpread.value * g.spreadStride}px, 0, 0)`,
+  }
+})
+
+const effectiveCharsPerPage = computed(() => {
+  if (smoothedCharsPerPage.value > 0) return smoothedCharsPerPage.value
+  const pageChars = props.page ? Math.max(1, props.page.end_offset - props.page.start_offset) : 6000
+  return Math.max(150, Math.round(pageChars / Math.max(1, totalPagedColumns.value)))
+})
+
+const estimatedTotalBookPages = computed(() => {
+  const totalChars = props.book?.char_count ?? 0
+  if (totalChars <= 0) return 1
+  return Math.max(totalPagedColumns.value, Math.ceil(totalChars / effectiveCharsPerPage.value))
+})
+
+const pagedLeftPageNumber = computed(() => {
+  if (!props.page) return 1
+  const g = pagedGeometry.value
+  const base = Math.floor(props.page.start_offset / effectiveCharsPerPage.value)
+  const raw = base + currentSpread.value * g.effectiveColumns + 1
+  if (props.page.next_offset === null && currentSpread.value >= totalPagedSpreads.value - 1) {
+    const hasRight = g.effectiveColumns === 2 && currentSpread.value * 2 + 1 < totalPagedColumns.value
+    return Math.max(1, hasRight ? estimatedTotalBookPages.value - 1 : estimatedTotalBookPages.value)
+  }
+  return Math.max(1, Math.min(estimatedTotalBookPages.value, raw))
+})
+
+const pagedRightPageNumber = computed<number | null>(() => {
+  const g = pagedGeometry.value
+  if (g.effectiveColumns < 2) return null
+  if (currentSpread.value * 2 + 1 >= totalPagedColumns.value) return null
+  if (props.page?.next_offset === null && currentSpread.value >= totalPagedSpreads.value - 1) {
+    return estimatedTotalBookPages.value
+  }
+  return Math.min(estimatedTotalBookPages.value, pagedLeftPageNumber.value + 1)
+})
+
+const pagedPageRangeLabel = computed(() => {
+  const left = pagedLeftPageNumber.value
+  const right = pagedRightPageNumber.value
+  if (right !== null && right > left) return `${left}–${right}`
+  return String(left)
+})
+
+const canTurnPrevVisual = computed(() => {
+  if (!props.page) return false
+  return currentSpread.value > 0 || props.page.previous_offset !== null
+})
+
+const canTurnNextVisual = computed(() => {
+  if (!props.page) return false
+  return currentSpread.value + 1 < totalPagedSpreads.value || props.page.next_offset !== null
+})
+
+function resetViewportNativeScroll() {
+  if (!isPaged.value || !pagedViewport.value) return
+  if (pagedViewport.value.scrollLeft !== 0) pagedViewport.value.scrollLeft = 0
+  if (pagedViewport.value.scrollTop !== 0) pagedViewport.value.scrollTop = 0
+}
+
+function measurePagedColumns(): { columns: number; spreads: number } {
+  if (!isPaged.value || !pagedTrack.value) return { columns: 1, spreads: 1 }
+  const g = pagedGeometry.value
+  if (g.colStride <= 0) return { columns: 1, spreads: 1 }
+  const track = pagedTrack.value
+  const trackRect = track.getBoundingClientRect()
+  let cols = 1
+  if (pagedEndSentinel.value) {
+    const sRect = pagedEndSentinel.value.getBoundingClientRect()
+    if (Number.isFinite(sRect.left) && (sRect.height > 0 || sRect.left >= trackRect.left - 1)) {
+      const relLeft = sRect.left - trackRect.left
+      cols = Math.max(1, Math.floor((relLeft + 2) / g.colStride) + 1)
+    }
+  } else if (track.scrollWidth > g.frameWidth + 4) {
+    cols = Math.max(1, Math.round((track.scrollWidth + g.colGap) / g.colStride))
+  }
+  const spreads = Math.max(1, Math.ceil(cols / g.effectiveColumns))
+  totalPagedColumns.value = cols
+  totalPagedSpreads.value = spreads
+  const pageChars = props.page ? props.page.end_offset - props.page.start_offset : 0
+  if (pageChars >= 3000 && cols >= 1) {
+    smoothedCharsPerPage.value = Math.max(120, Math.round(pageChars / cols))
+  } else if (smoothedCharsPerPage.value <= 0 && pageChars > 0) {
+    smoothedCharsPerPage.value = Math.max(120, Math.round(pageChars / Math.max(1, cols)))
+  }
+  return { columns: cols, spreads }
+}
+
+function setPagedSpread(target: number, animate = true, knownOffset?: number) {
+  const prevSpread = currentSpread.value
+  const clamped = Math.max(0, Math.min(Math.max(0, totalPagedSpreads.value - 1), target))
+  pagedAnimate.value = animate
+  currentSpread.value = clamped
+  resetViewportNativeScroll()
+  if (clamped !== prevSpread || animate) {
+    guideCardRef.value?.collapse()
+  }
+  if (knownOffset !== undefined) {
+    scrollVisibleOffset.value = knownOffset
+  } else if (props.page) {
+    scrollVisibleOffset.value = visibleOffset() ?? props.page.start_offset
+  }
+}
+
+function turnVisualPage(dir: 'prev' | 'next') {
+  if (props.loading || !props.page || !isPaged.value) return
+  clearSelectionAndPopover()
+  guideCardRef.value?.collapse()
+  measurePagedColumns()
+  if (dir === 'next') {
+    if (currentSpread.value + 1 < totalPagedSpreads.value) {
+      setPagedSpread(currentSpread.value + 1, true)
+      emit('readingScroll')
+    } else if (props.page.next_offset !== null) {
+      emit('turnPage', props.page.next_offset)
+    }
+  } else {
+    if (currentSpread.value > 0) {
+      setPagedSpread(currentSpread.value - 1, true)
+      emit('readingScroll')
+    } else if (props.page.previous_offset !== null) {
+      // 跨段向前翻页时精准落到前一段紧邻当前起点的最后一屏，避免跳回前段第一页
+      const targetBefore = Math.max(props.page.previous_offset, props.page.start_offset - 1)
+      emit('turnPage', props.page.previous_offset, targetBefore)
+    }
+  }
+}
+
+function schedulePagedMeasure(preserveOffset?: number | null) {
+  if (!isPaged.value) return
+  if (preserveOffset !== undefined && preserveOffset !== null) {
+    pendingPagedRestoreOffset = preserveOffset
+  }
+  if (pagedMeasureRaf !== undefined) window.cancelAnimationFrame(pagedMeasureRaf)
+  pagedMeasureRaf = window.requestAnimationFrame(() => {
+    pagedMeasureRaf = undefined
+    if (!isPaged.value || !props.page) return
+    const host = pagedCanvasHost.value
+    if (host && host.clientWidth > 0 && host.clientHeight > 0) {
+      pagedHostWidth.value = host.clientWidth
+      pagedHostHeight.value = host.clientHeight
+    }
+    measurePagedColumns()
+    const restore = pendingPagedRestoreOffset
+    pendingPagedRestoreOffset = null
+    if (restore !== null && restore >= props.page.start_offset && restore < props.page.end_offset) {
+      scrollToOffset(restore)
+    } else if (currentSpread.value >= totalPagedSpreads.value) {
+      setPagedSpread(Math.max(0, totalPagedSpreads.value - 1), false)
+    } else {
+      scrollVisibleOffset.value = visibleOffset() ?? props.page.start_offset
+    }
+  })
+}
+
+function setupPagedObserver() {
+  pagedResizeObserver?.disconnect()
+  pagedResizeObserver = null
+  if (!isPaged.value || typeof ResizeObserver === 'undefined') return
+  const host = pagedCanvasHost.value
+  if (!host) return
+  pagedHostWidth.value = host.clientWidth
+  pagedHostHeight.value = host.clientHeight
+  pagedResizeObserver = new ResizeObserver(entries => {
+    const entry = entries[0]
+    if (!entry) return
+    const w = Math.round(entry.contentRect.width)
+    const h = Math.round(entry.contentRect.height)
+    if (w <= 0 || h <= 0) return
+    if (w === pagedHostWidth.value && h === pagedHostHeight.value) return
+    const anchor = pendingPagedRestoreOffset ?? visibleOffset() ?? props.page?.start_offset ?? null
+    pagedHostWidth.value = w
+    pagedHostHeight.value = h
+    schedulePagedMeasure(anchor)
+  })
+  pagedResizeObserver.observe(host)
+}
 
 const selectionLength = computed(() => {
   const sel = selectionRange.value
@@ -424,8 +689,14 @@ function rectToAnchorBox(rect: DOMRect): PopoverAnchorBox | null {
 function readSelectionAnchor(): PopoverAnchorBox | null {
   const sel = window.getSelection()
   if (!sel || sel.isCollapsed || sel.rangeCount !== 1) return null
-  const rect = sel.getRangeAt(0).getBoundingClientRect()
+  const range = sel.getRangeAt(0)
+  const rect = range.getBoundingClientRect()
   if (rect.width === 0 && rect.height === 0) return null
+  // 双栏分页下跨栏选区的外接矩形会横跨中缝，优先贴近选区起点所在行，避免操作栏悬在中缝
+  if (isPaged.value && pagedGeometry.value.effectiveColumns === 2 && rect.width > pagedGeometry.value.colWidth + 16) {
+    const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0)
+    if (rects.length) return rectToAnchorBox(rects[0]!)
+  }
   return rectToAnchorBox(rect)
 }
 
@@ -632,7 +903,12 @@ function handleReaderKeydown(e: KeyboardEvent) {
     }
     if (showToc.value) {
       e.preventDefault()
-      showToc.value = false
+      closeToc()
+      return
+    }
+    if (props.mobileFocused && !e.defaultPrevented && !document.querySelector('[role="dialog"]')) {
+      e.preventDefault()
+      emit('toggleMobileFocus')
       return
     }
   }
@@ -644,8 +920,7 @@ function handleReaderKeydown(e: KeyboardEvent) {
     }
     return
   }
-  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+  if (e.metaKey || e.ctrlKey || e.altKey) return
   const target = e.target as HTMLElement | null
   if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
     return
@@ -654,6 +929,28 @@ function handleReaderKeydown(e: KeyboardEvent) {
   if (popoverTarget.value || annotationPopoverTarget.value || props.loading || !props.page) return
   const sel = window.getSelection()
   if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+
+  if (isPaged.value) {
+    if (!e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'PageUp')) {
+      e.preventDefault()
+      turnVisualPage('prev')
+      return
+    }
+    if (!e.shiftKey && (e.key === 'ArrowRight' || e.key === 'PageDown')) {
+      e.preventDefault()
+      turnVisualPage('next')
+      return
+    }
+    if (e.key === ' ' && (!target || target.tagName !== 'BUTTON')) {
+      e.preventDefault()
+      turnVisualPage(e.shiftKey ? 'prev' : 'next')
+      return
+    }
+    return
+  }
+
+  if (e.shiftKey) return
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
   if (e.key === 'ArrowLeft' && props.page.previous_offset !== null) {
     e.preventDefault()
     emit('turnPage', props.page.previous_offset)
@@ -712,12 +1009,22 @@ onMounted(() => {
   window.addEventListener('pointerup', handleGlobalPointerUp)
   window.addEventListener('pointercancel', handleGlobalPointerUp)
   window.addEventListener('keydown', handleReaderKeydown)
+  if (isPaged.value) {
+    void nextTick(() => {
+      setupPagedObserver()
+      schedulePagedMeasure(props.page?.start_offset ?? null)
+    })
+  }
 })
 onBeforeUnmount(() => {
   document.removeEventListener('selectionchange', readSelection)
   window.removeEventListener('pointerup', handleGlobalPointerUp)
   window.removeEventListener('pointercancel', handleGlobalPointerUp)
   window.removeEventListener('keydown', handleReaderKeydown)
+  pagedResizeObserver?.disconnect()
+  pagedResizeObserver = null
+  if (pagedMeasureRaf !== undefined) window.cancelAnimationFrame(pagedMeasureRaf)
+  if (pagedWheelResetTimer !== undefined) window.clearTimeout(pagedWheelResetTimer)
   if (swipeResetTimer !== undefined) window.clearTimeout(swipeResetTimer)
   if (swipeUnlockTimer !== undefined) window.clearTimeout(swipeUnlockTimer)
   if (swipeHintClearTimer !== undefined) window.clearTimeout(swipeHintClearTimer)
@@ -732,9 +1039,71 @@ watch([() => props.page, () => props.loading, () => props.book?.document_id], ()
   subbarDimmed.value = false
   lastScrollTop = 0
   swipeAccumX = 0
+  pagedWheelAccum = 0
 })
 
+watch(() => props.book?.document_id, () => {
+  if (props.mobile) showToc.value = false
+  smoothedCharsPerPage.value = 0
+  currentSpread.value = 0
+  totalPagedColumns.value = 1
+  totalPagedSpreads.value = 1
+})
+
+watch([isPaged, pagedCanvasHost], ([paged]) => {
+  if (paged) {
+    subbarDimmed.value = false
+    void nextTick(() => {
+      setupPagedObserver()
+      schedulePagedMeasure(pendingPagedRestoreOffset ?? scrollVisibleOffset.value ?? props.page?.start_offset ?? null)
+    })
+  } else {
+    pagedResizeObserver?.disconnect()
+    pagedResizeObserver = null
+    currentSpread.value = 0
+    pagedAnimate.value = false
+    pendingPagedRestoreOffset = null
+  }
+})
+
+watch(
+  [
+    () => props.page,
+    () => props.preferences.reading_mode,
+    () => props.preferences.font_size_px,
+    () => props.preferences.line_height,
+    () => props.preferences.paragraph_spacing,
+    () => props.preferences.letter_spacing,
+    () => props.preferences.font_family,
+    () => props.preferences.custom_font_name,
+    () => props.preferences.page_width,
+    showPageGuide,
+    () => props.mediaBlobUrls,
+  ],
+  ([nextPage], [prevPage]) => {
+    if (!isPaged.value) return
+    const pageChanged = nextPage !== prevPage
+    const anchor = pageChanged
+      ? (pendingPagedRestoreOffset ?? nextPage?.start_offset ?? null)
+      : (pendingPagedRestoreOffset ?? visibleOffset() ?? nextPage?.start_offset ?? null)
+    if (!pageChanged) smoothedCharsPerPage.value = 0
+    void nextTick(() => {
+      setupPagedObserver()
+      schedulePagedMeasure(anchor)
+    })
+  },
+  { deep: false },
+)
+
 function setScroll(top: number) {
+  if (isPaged.value) {
+    pagedAnimate.value = false
+    currentSpread.value = 0
+    resetViewportNativeScroll()
+    scrollVisibleOffset.value = props.page?.start_offset ?? null
+    schedulePagedMeasure(pendingPagedRestoreOffset)
+    return
+  }
   if (!scrollRegion.value) return
   scrollRegion.value.scrollTop = top
   controlledScrollTop = scrollRegion.value.scrollTop
@@ -794,6 +1163,27 @@ function visibleOffset() {
   const current = props.page
   const region = scrollRegion.value
   if (!current || !region || !prose.value) return
+  if (isPaged.value) {
+    if (!pagedTrack.value) return current.start_offset
+    const g = pagedGeometry.value
+    if (g.colStride <= 0 || currentSpread.value <= 0) return current.start_offset
+    const targetCol = currentSpread.value * g.effectiveColumns
+    const trackLeft = pagedTrack.value.getBoundingClientRect().left
+    const measure = measureCharacters()
+    const totalChars = current.end_offset - current.start_offset
+    if (totalChars <= 0) return current.start_offset
+    let first = 0
+    let last = totalChars - 1
+    while (first < last) {
+      const middle = Math.floor((first + last) / 2)
+      const bounds = measure?.(middle)
+      if (!bounds) return current.start_offset
+      const col = Math.max(0, Math.floor((bounds.left - trackLeft + 2) / g.colStride))
+      if (col < targetCol) first = middle + 1
+      else last = middle
+    }
+    return current.start_offset + first
+  }
   const viewportTop = region.getBoundingClientRect().top
   if (prose.value.getBoundingClientRect().top >= viewportTop) return current.start_offset
   const measure = measureCharacters()
@@ -812,6 +1202,45 @@ function visibleOffset() {
 function scrollToOffset(offset: number) {
   const region = scrollRegion.value
   if (!region || !props.page || offset < props.page.start_offset) return false
+  if (isPaged.value) {
+    const clampedRel = Math.min(
+      Math.max(0, offset - props.page.start_offset),
+      Math.max(0, props.page.end_offset - props.page.start_offset - 1),
+    )
+    const clampedAbs = props.page.start_offset + clampedRel
+    if (clampedRel === 0) {
+      pendingPagedRestoreOffset = null
+      setPagedSpread(0, false, props.page.start_offset)
+      return true
+    }
+    scrollVisibleOffset.value = clampedAbs
+    const host = pagedCanvasHost.value
+    if (host && host.clientWidth > 0 && host.clientHeight > 0) {
+      pagedHostWidth.value = host.clientWidth
+      pagedHostHeight.value = host.clientHeight
+    }
+    const track = pagedTrack.value
+    const g = pagedGeometry.value
+    if (!track || g.colStride <= 0 || pagedHostWidth.value <= 0) {
+      pendingPagedRestoreOffset = clampedAbs
+      return true
+    }
+    measurePagedColumns()
+    const bounds = measureCharacters()?.(clampedRel)
+    if (!bounds) {
+      pendingPagedRestoreOffset = clampedAbs
+      return false
+    }
+    const trackLeft = track.getBoundingClientRect().left
+    const col = Math.max(0, Math.floor((bounds.left - trackLeft + 2) / g.colStride))
+    const targetSpread = Math.min(
+      Math.max(0, totalPagedSpreads.value - 1),
+      Math.floor(col / g.effectiveColumns),
+    )
+    pendingPagedRestoreOffset = null
+    setPagedSpread(targetSpread, false, clampedAbs)
+    return true
+  }
   if (offset === props.page.start_offset) {
     setScroll(0)
     return true
@@ -841,6 +1270,32 @@ function handleMainWrapClick(event: MouseEvent) {
   const sel = window.getSelection()
   if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
   showToc.value = false
+}
+
+function closeToc(restoreFocus = props.mobile) {
+  showToc.value = false
+  if (restoreFocus) void nextTick(() => tocToggle.value?.focus({ preventScroll: true }))
+}
+
+async function toggleToc() {
+  if (showToc.value) {
+    closeToc()
+    return
+  }
+  showToc.value = true
+  if (!props.mobile) return
+  clearSelectionAndPopover()
+  await nextTick()
+  tocPanel.value?.querySelector<HTMLElement>('.toc-item.active')?.scrollIntoView({ block: 'nearest' })
+  tocPanel.value?.querySelector<HTMLElement>('.toc-header button')?.focus({ preventScroll: true })
+}
+
+function jumpFromToc(offset: number) {
+  if (props.mobile) {
+    closeToc(false)
+    void nextTick(() => scrollRegion.value?.focus({ preventScroll: true }))
+  }
+  emit('jumpChapter', offset)
 }
 
 function handleQuickBookmarkClick() {
@@ -933,6 +1388,10 @@ const scrubPreviewChapter = computed(() => {
   return scrubOffset.value === 0 ? '书籍开头' : '正文'
 })
 const scrubPreviewSegment = computed(() => Math.floor(scrubOffset.value / PAGE_SEGMENT_SIZE) + 1)
+const scrubPreviewBookPage = computed(() => Math.min(
+  estimatedTotalBookPages.value,
+  Math.max(1, Math.floor(scrubOffset.value / effectiveCharsPerPage.value) + 1),
+))
 
 function onScrubInput(event: Event) {
   const val = Number((event.target as HTMLInputElement).value)
@@ -996,6 +1455,33 @@ function handleReaderWheel(event: WheelEvent) {
   const rawDy = event.deltaMode === 1 ? event.deltaY * 24 : event.deltaY
   const absX = Math.abs(rawDx)
   const absY = Math.abs(rawDy)
+
+  if (isPaged.value) {
+    // 若指针位于可滚动的导览浮层详情内，允许其正常纵滚不触发翻页
+    const targetEl = event.target instanceof HTMLElement ? event.target : null
+    if (targetEl?.closest('.chapter-guide-body')) return
+    if (absX < 1 && absY < 1) return
+    event.preventDefault()
+    if (pagedWheelResetTimer !== undefined) window.clearTimeout(pagedWheelResetTimer)
+    pagedWheelResetTimer = window.setTimeout(() => {
+      pagedWheelResetTimer = undefined
+      pagedWheelAccum = 0
+    }, 180)
+    if (Date.now() < pagedWheelCooldownUntil) return
+    const delta = absX > absY * 1.15 ? rawDx : rawDy
+    if (pagedWheelAccum !== 0 && Math.sign(delta) !== Math.sign(pagedWheelAccum)) {
+      pagedWheelAccum = 0
+    }
+    pagedWheelAccum += delta
+    if (Math.abs(pagedWheelAccum) >= 40) {
+      const dir: 'prev' | 'next' = pagedWheelAccum > 0 ? 'next' : 'prev'
+      pagedWheelAccum = 0
+      pagedWheelCooldownUntil = Date.now() + 300
+      turnVisualPage(dir)
+    }
+    return
+  }
+
   // 仅响应明显的双指水平滑动，严防纵向滚屏误触
   if (absX < 2 || absX <= absY * 1.5) return
   if (isHorizontallyScrollableTarget(event.target)) return
@@ -1064,6 +1550,18 @@ defineExpose({
   },
   focusMatch() {
     const mark = prose.value?.querySelector<HTMLElement>('.active-passage')
+    if (isPaged.value) {
+      if (props.selectedMatch) {
+        scrollToOffset(props.selectedMatch.start_offset)
+      } else if (mark && pagedTrack.value && pagedGeometry.value.colStride > 0) {
+        measurePagedColumns()
+        const trackLeft = pagedTrack.value.getBoundingClientRect().left
+        const col = Math.max(0, Math.floor((mark.getBoundingClientRect().left - trackLeft + 2) / pagedGeometry.value.colStride))
+        setPagedSpread(Math.floor(col / pagedGeometry.value.effectiveColumns), true)
+      }
+      mark?.focus({ preventScroll: true })
+      return
+    }
     mark?.focus({ preventScroll: true })
     mark?.scrollIntoView({ block: 'center', inline: 'nearest' })
   },
@@ -1076,11 +1574,12 @@ defineExpose({
 
 <template>
   <div class="reader-layout">
-    <aside v-if="showToc && catalog?.chapters.length" class="toc-drawer" aria-label="章节目录">
+    <button v-if="mobileTocOpen" class="mobile-toc-shade" type="button" aria-label="关闭章节目录" tabindex="-1" @click="closeToc()" />
+    <aside v-if="showToc && catalog?.chapters.length" id="reader-chapter-toc" ref="tocPanel" class="toc-drawer" aria-label="章节目录">
       <div class="toc-header">
         <!-- 目录计数包括原书的分组标签。 -->
         <span>目录（{{ tocChapters.length }}{{ catalog.truncated ? '+' : '' }}）</span>
-        <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="收起目录" @click="showToc = false">
+        <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="收起目录" @click="closeToc()">
           <X aria-hidden="true" />
         </button>
       </div>
@@ -1091,7 +1590,7 @@ defineExpose({
           class="toc-item"
           :class="{ active: !currentChapter }"
           :disabled="loading"
-          @click="emit('jumpChapter', 0)"
+          @click="jumpFromToc(0)"
         >
           书籍开头
         </button>
@@ -1104,14 +1603,14 @@ defineExpose({
           :class="{ active: currentChapter?.start_offset === chapter.start_offset && currentChapter?.title === chapter.title && currentChapter?.level === chapter.level }"
           :style="{ paddingLeft: `${10 + Math.min(chapter.level - 1, 5) * 12}px` }"
           :disabled="loading"
-          @click="emit('jumpChapter', chapter.start_offset)"
+          @click="jumpFromToc(chapter.start_offset)"
         >
           {{ chapter.title }}
         </button>
       </div>
     </aside>
 
-    <div ref="readerMainWrap" class="reader-main-wrap" @click="handleMainWrapClick">
+    <div ref="readerMainWrap" class="reader-main-wrap" :inert="mobileTocOpen" @click="handleMainWrapClick">
       <div
         v-if="book"
         data-tour="reader-subbar"
@@ -1125,11 +1624,13 @@ defineExpose({
         <div class="reader-subbar-left">
           <button
             v-if="catalog?.chapters.length"
+            ref="tocToggle"
             class="btn btn-sm btn-ghost"
             data-toc-toggle="true"
-            :aria-pressed="showToc"
+            :aria-expanded="showToc"
+            :aria-controls="showToc ? 'reader-chapter-toc' : undefined"
             type="button"
-            @click="showToc = !showToc"
+            @click="toggleToc"
           >
             <ListTree aria-hidden="true" />目录
           </button>
@@ -1141,10 +1642,11 @@ defineExpose({
             :class="guideEnabled ? 'btn-soft is-active' : 'btn-ghost'"
             :aria-pressed="guideEnabled"
             type="button"
+            :aria-label="guideEnabled ? '关闭 AI 本页导览' : '开启 AI 本页导览'"
             :title="guideEnabled ? '已为本书开启 AI 本页导览，点击可关闭' : '为本书开启 AI 本页导览'"
             @click="emit('toggleGuideEnabled')"
           >
-            <Sparkles aria-hidden="true" />{{ guideEnabled ? 'AI 导览 · 开' : 'AI 导览' }}
+            <Sparkles aria-hidden="true" /><span class="guide-toggle-text">{{ guideEnabled ? 'AI 导览 · 开' : 'AI 导览' }}</span>
           </button>
           <span v-if="page" class="muted tabular" style="font-size: 11.5px;">
             {{ scrubPercentText }}
@@ -1160,10 +1662,11 @@ defineExpose({
               :aria-pressed="Boolean(currentViewportBookmark)"
               type="button"
               :disabled="!page || loading || bookmarkBusy"
+              :aria-label="currentViewportBookmark ? '移除当前位置书签' : '添加书签'"
               :title="currentViewportBookmark ? '当前位置已落签，点击移除此书签' : '一键给当前阅读位置加书签'"
               @click="handleQuickBookmarkClick"
             >
-              <BookmarkIcon aria-hidden="true" />{{ currentViewportBookmark ? '已落签' : '书签' }}
+              <BookmarkIcon aria-hidden="true" /><span class="subbar-btn-text">{{ currentViewportBookmark ? '已落签' : '书签' }}</span>
             </button>
             <button
               class="subbar-split-more"
@@ -1179,51 +1682,96 @@ defineExpose({
           </div>
           <button
             v-if="(totalMediaCount ?? 0) > 0"
-            class="btn btn-sm btn-ghost"
+            class="btn btn-sm btn-ghost subbar-media-btn"
             type="button"
+            :aria-label="`图录（共 ${totalMediaCount} 张）`"
             title="浏览全书原书插图与地图图录（支持跨章对照与高倍缩放）"
             @click="emit('openMediaLightbox', { gallery: true })"
           >
-            <ImageIcon aria-hidden="true" />图录 ({{ totalMediaCount }})
+            <ImageIcon aria-hidden="true" /><span class="subbar-btn-text">图录</span><span class="subbar-media-count tabular">({{ totalMediaCount }})</span>
           </button>
           <button
             class="btn btn-sm btn-ghost"
             type="button"
             :disabled="!page || loading"
+            aria-label="批注列表"
+            title="查看或新建批注"
             @pointerdown.prevent
             @click="emit('openAnnotations', getSelectionRange())"
           >
-            <Highlighter aria-hidden="true" />批注
+            <Highlighter aria-hidden="true" /><span class="subbar-btn-text">批注</span>
           </button>
+          <div class="reader-mode-seg" role="radiogroup" aria-label="翻页模式">
+            <button
+              v-for="mode in readingModes"
+              :key="mode.value"
+              type="button"
+              role="radio"
+              class="reader-mode-seg-btn"
+              :class="{ active: preferences.reading_mode === mode.value }"
+              :aria-checked="preferences.reading_mode === mode.value"
+              :title="`${mode.label} · ${mode.hint}`"
+              @click="emit('updateReadingMode', mode.value)"
+            >
+              {{ mode.shortLabel }}
+            </button>
+          </div>
           <button
             class="btn btn-sm btn-ghost"
             :class="{ 'is-active': readingSettingsOpen }"
             :aria-pressed="Boolean(readingSettingsOpen)"
             data-prefs-trigger="true"
             type="button"
+            aria-label="阅读排版设置"
             title="打开右侧实时预览排版抽屉"
             @click="emit('openReadingSettings')"
           >
-            <Type aria-hidden="true" />排版
+            <Type aria-hidden="true" /><span class="subbar-btn-text">排版</span>
+          </button>
+          <button
+            v-if="mobile && page"
+            class="btn btn-sm btn-ghost mobile-reader-focus-btn"
+            type="button"
+            :aria-label="mobileFocused ? '退出全屏阅读' : '全屏阅读'"
+            :aria-pressed="Boolean(mobileFocused)"
+            :title="mobileFocused ? '退出全屏阅读' : '全屏阅读'"
+            @click="emit('toggleMobileFocus')"
+          >
+            <Minimize2 v-if="mobileFocused" aria-hidden="true" />
+            <Maximize2 v-else aria-hidden="true" />
           </button>
         </div>
       </div>
 
-      <div v-if="canReturn" class="return-banner" role="status">
-        <span>当前正在查看跳转定位，已保留您先前的续读位置。</span>
-        <button class="btn btn-sm btn-primary" type="button" :disabled="loading" @click="emit('returnToReading')">
-          <CornerUpLeft aria-hidden="true" />返回原阅读位置
-        </button>
+      <div v-if="showReturnBanner" class="return-banner">
+        <span role="status">当前正在查看跳转定位，已保留您先前的续读位置。</span>
+        <div class="return-banner-actions">
+          <button class="btn btn-sm btn-primary" type="button" :disabled="loading" @click="emit('returnToReading')">
+            <CornerUpLeft aria-hidden="true" />返回原阅读位置
+          </button>
+          <button
+            class="btn btn-icon-sm btn-ghost"
+            type="button"
+            aria-label="关闭跳转提示"
+            title="关闭跳转提示"
+            :disabled="loading"
+            @click.stop="emit('dismissReturnBanner'); scrollRegion?.focus({ preventScroll: true })"
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <main
         ref="scrollRegion"
         class="reader-pane"
+        :class="{ 'is-paged': isPaged }"
         tabindex="-1"
         aria-labelledby="reader-heading"
         :data-reader-font="preferences.font_size"
         :data-reader-spacing="preferences.line_spacing"
         :data-reader-width="preferences.page_width || 'standard'"
+        :data-reader-mode="preferences.reading_mode || 'scroll'"
         :style="readerTypographyStyle"
         @scroll.passive="reportScroll"
         @wheel="handleReaderWheel"
@@ -1236,8 +1784,8 @@ defineExpose({
           </div>
         </div>
 
-        <article v-else class="reader-article" :class="{ 'is-continuation': page && page.start_offset > 0 }">
-          <header v-if="!page || page.start_offset === 0" class="reader-article-head">
+        <article v-else class="reader-article" :class="{ 'is-continuation': page && page.start_offset > 0, 'is-paged': isPaged }">
+          <header v-if="!isPaged && (!page || page.start_offset === 0)" class="reader-article-head">
             <h1 id="reader-heading">{{ book.title }}</h1>
             <div class="reader-article-meta">
               <span>{{ documentMeta(book) }}</span>
@@ -1245,7 +1793,7 @@ defineExpose({
               <span class="tabular">{{ formatCharCount(book.char_count) }}</span>
             </div>
           </header>
-          <h1 v-else id="reader-heading" class="sr-only">{{ book.title }}</h1>
+          <h1 v-else-if="!isPaged || !page || page.start_offset > 0" id="reader-heading" class="sr-only">{{ book.title }}</h1>
 
           <p v-if="loading && !page" class="muted" role="status">正在读取正文…</p>
           <div v-if="progressError" class="callout callout-warn" style="margin-bottom: 14px;" role="status">
@@ -1260,37 +1808,134 @@ defineExpose({
           <p v-if="guideError && !showPageGuide" class="callout callout-danger" role="alert">{{ guideError }}</p>
 
           <template v-if="page">
-            <!-- 恒高单行微导览条放在原文容器之前，绝不推挤下方正文，选区和码点只计原文。 -->
-            <ChapterGuideCard
-              v-if="showPageGuide"
-              :key="page.start_offset + ':' + page.end_offset"
-              :guide="pageGuide"
-              :streaming-guide="guidePartial"
-              :local-cast="guideState?.local_cast ?? []"
-              :genre-label="guideState?.genre_label"
-              :genre-lens-label="guideState?.genre_lens_label"
-              :route-role="guideState?.engine.route_role ?? 'primary'"
-              :default-collapsed="guideDefaultCollapsed"
-              :loading="guideLoading"
-              :enabled="guideEnabled"
-              :needs-reconfirm="guideNeedsReconfirm"
-              :error="guideError"
-              @regenerate="emit('regenerateGuide')"
-              @toggle-default-collapsed="emit('toggleGuideCollapsed', $event)"
-              @locate-quote="emit('locateGuideQuote', $event)"
-              @reconfirm-endpoint="emit('reconfirmGuideEndpoint')"
-              @configure-fast-model="emit('openFastModelConfig')"
-            />
+            <!-- 恒高单行微导览条放在原文容器之前；分页模式下固定在书页视口上方并以浮层展开，绝不挤压书页高度或触发重排。 -->
             <div
-              ref="prose"
-              class="reading-prose-container"
-              @pointerdown="handleProsePointerDown"
-              @dblclick="handleProseDblClick"
+              v-if="showPageGuide"
+              class="reader-guide-slot"
+              :style="isPaged ? { width: `${pagedGeometry.frameWidth}px` } : undefined"
             >
-              <p class="reading-text"><template v-for="part in textParts" :key="part.start"><span v-for="media in part.mediaBefore" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span><span v-if="part.paraLeadBefore" class="corpus-para-lead" data-non-corpus="true" aria-hidden="true"></span><span v-if="part.refLink" class="corpus-ref-link" :class="[part.refLink.ref_kind === 'footnote' ? 'is-footnote' : 'is-chapter-ref', { 'active-passage': part.active, 'annotation-highlight': Boolean(part.annotation) && !part.active, 'has-note': Boolean(part.annotation?.body) }]" :data-ann-color="part.annotation?.color || undefined" role="button" tabindex="0" :data-ref-id="part.refLink.ref_id" :title="part.refLink.target_label" @click="openReferencePopover(part.refLink, $event)" @keydown.enter.prevent="openReferencePopover(part.refLink, $event)" @keydown.space.prevent="openReferencePopover(part.refLink, $event)">{{ part.text }}</span><mark v-else-if="part.active" class="active-passage" :class="{ 'annotation-highlight': Boolean(part.annotation), 'has-note': Boolean(part.annotation?.body) }" :data-ann-color="part.annotation?.color || undefined" tabindex="-1" @click="part.annotation && openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><mark v-else-if="part.annotation" class="annotation-highlight is-interactive" :class="{ 'has-note': Boolean(part.annotation.body) }" :data-ann-color="part.annotation.color || 'jade'" :title="part.annotation.body ? `个人批注：${part.annotation.body.slice(0, 60)}` : '点击查看或编辑高亮与批注'" @click="openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><span v-else>{{ part.text }}</span></template><span v-for="media in trailingPageMedia" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span></p>
+              <ChapterGuideCard
+                ref="guideCardRef"
+                :key="page.start_offset + ':' + page.end_offset"
+                :guide="pageGuide"
+                :streaming-guide="guidePartial"
+                :local-cast="guideState?.local_cast ?? []"
+                :genre-label="guideState?.genre_label"
+                :genre-lens-label="guideState?.genre_lens_label"
+                :route-role="guideState?.engine.route_role ?? 'primary'"
+                :default-collapsed="guideDefaultCollapsed"
+                :loading="guideLoading"
+                :enabled="guideEnabled"
+                :needs-reconfirm="guideNeedsReconfirm"
+                :error="guideError"
+                :paged-mode="isPaged"
+                @regenerate="emit('regenerateGuide')"
+                @toggle-default-collapsed="emit('toggleGuideCollapsed', $event)"
+                @locate-quote="emit('locateGuideQuote', $event)"
+                @reconfirm-endpoint="emit('reconfirmGuideEndpoint')"
+                @configure-fast-model="emit('openFastModelConfig')"
+              />
             </div>
 
-            <nav class="reader-pager" aria-label="分段翻页">
+            <div
+              ref="pagedCanvasHost"
+              :class="isPaged ? 'reader-paged-canvas-row' : 'reader-scroll-body'"
+            >
+              <button
+                v-if="isPaged"
+                type="button"
+                class="reader-paged-nav-zone is-prev"
+                :disabled="loading || !canTurnPrevVisual"
+                title="上一页（键盘 ← / 滚轮上翻）"
+                aria-label="上一页"
+                data-non-corpus="true"
+                @click="turnVisualPage('prev')"
+              >
+                <ChevronLeft aria-hidden="true" />
+              </button>
+
+              <div
+                ref="pagedViewport"
+                :class="[isPaged ? 'reader-paged-viewport' : 'reader-scroll-viewport', { 'is-double': isPaged && pagedGeometry.effectiveColumns === 2 }]"
+                :style="isPaged ? pagedViewportStyle : undefined"
+                @scroll="resetViewportNativeScroll"
+              >
+                <div
+                  v-if="isPaged && pagedGeometry.effectiveColumns === 2"
+                  class="reader-paged-spine"
+                  data-non-corpus="true"
+                  aria-hidden="true"
+                />
+                <div
+                  ref="pagedTrack"
+                  :class="[isPaged ? 'reader-paged-track' : 'reader-scroll-track', { 'is-animating': isPaged && pagedAnimate }]"
+                  :style="isPaged ? pagedTrackStyle : undefined"
+                >
+                  <header v-if="isPaged && page.start_offset === 0" class="reader-article-head is-paged-head" data-non-corpus="true">
+                    <h1 id="reader-heading">{{ book.title }}</h1>
+                    <div class="reader-article-meta">
+                      <span>{{ documentMeta(book) }}</span>
+                      <span>·</span>
+                      <span class="tabular">{{ formatCharCount(book.char_count) }}</span>
+                    </div>
+                  </header>
+
+                  <div
+                    ref="prose"
+                    class="reading-prose-container"
+                    @pointerdown="handleProsePointerDown"
+                    @dblclick="handleProseDblClick"
+                  >
+                    <p class="reading-text"><template v-for="part in textParts" :key="part.start"><span v-for="media in part.mediaBefore" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span><span v-if="part.paraLeadBefore" class="corpus-para-lead" data-non-corpus="true" aria-hidden="true"></span><span v-if="part.refLink" class="corpus-ref-link" :class="[part.refLink.ref_kind === 'footnote' ? 'is-footnote' : 'is-chapter-ref', { 'active-passage': part.active, 'annotation-highlight': Boolean(part.annotation) && !part.active, 'has-note': Boolean(part.annotation?.body) }]" :data-ann-color="part.annotation?.color || undefined" role="button" tabindex="0" :data-ref-id="part.refLink.ref_id" :title="part.refLink.target_label" @click="openReferencePopover(part.refLink, $event)" @keydown.enter.prevent="openReferencePopover(part.refLink, $event)" @keydown.space.prevent="openReferencePopover(part.refLink, $event)">{{ part.text }}</span><mark v-else-if="part.active" class="active-passage" :class="{ 'annotation-highlight': Boolean(part.annotation), 'has-note': Boolean(part.annotation?.body) }" :data-ann-color="part.annotation?.color || undefined" tabindex="-1" @click="part.annotation && openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><mark v-else-if="part.annotation" class="annotation-highlight is-interactive" :class="{ 'has-note': Boolean(part.annotation.body) }" :data-ann-color="part.annotation.color || 'jade'" :title="part.annotation.body ? `个人批注：${part.annotation.body.slice(0, 60)}` : '点击查看或编辑高亮与批注'" @click="openAnnotationPopoverFromMark(part.annotation, $event)">{{ part.text }}</mark><span v-else>{{ part.text }}</span></template><span v-for="media in trailingPageMedia" :key="media.media_id" class="reader-media-figure" data-non-corpus="true" role="button" tabindex="0" :title="`${mediaDisplayTitle(media)} — 点击放大查看原书插图`" @click="emit('openMediaLightbox', { mediaId: media.media_id })" @keydown.enter.prevent="emit('openMediaLightbox', { mediaId: media.media_id })"><span class="reader-media-frame" :style="media.width && media.height ? { aspectRatio: `${media.width} / ${media.height}` } : undefined"><img v-if="mediaBlobUrls?.[media.media_id]" :src="mediaBlobUrls[media.media_id]" :alt="mediaDisplayTitle(media)" class="reader-media-img" draggable="false" /><span v-else class="reader-media-placeholder"><Loader2 aria-hidden="true" class="spin-icon" /><span>正在读取原书插图…</span></span></span><span class="reader-media-caption"><ImageIcon aria-hidden="true" /><span>{{ mediaDisplayTitle(media) }}</span><span class="reader-media-hint">点击放大查看</span></span></span><span v-if="isPaged" ref="pagedEndSentinel" class="paged-end-sentinel" data-non-corpus="true" aria-hidden="true" /></p>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                v-if="isPaged"
+                type="button"
+                class="reader-paged-nav-zone is-next"
+                :disabled="loading || !canTurnNextVisual"
+                title="下一页（键盘 → / 空格 / 滚轮下翻）"
+                aria-label="下一页"
+                data-non-corpus="true"
+                @click="turnVisualPage('next')"
+              >
+                <ChevronRight aria-hidden="true" />
+              </button>
+            </div>
+
+            <div
+              v-if="isPaged"
+              class="reader-paged-footer"
+              :class="{ 'is-double': pagedGeometry.effectiveColumns === 2 }"
+              :style="{ width: `${pagedGeometry.frameWidth}px` }"
+              data-non-corpus="true"
+            >
+              <template v-if="pagedGeometry.effectiveColumns === 2">
+                <span class="paged-folio-side is-left tabular">第 {{ pagedLeftPageNumber }} 页</span>
+                <span
+                  class="paged-folio-center muted tabular"
+                  :title="`当前屏 ${currentSpread + 1}/${totalPagedSpreads} · 全书估算约 ${estimatedTotalBookPages} 页`"
+                >
+                  {{ scrubPercentText }}
+                </span>
+                <span class="paged-folio-side is-right tabular">
+                  <template v-if="pagedRightPageNumber !== null">第 {{ pagedRightPageNumber }} 页</template>
+                </span>
+              </template>
+              <template v-else>
+                <span class="paged-folio-chapter">{{ currentChapter?.title || book.title }}</span>
+                <span
+                  class="paged-folio-single tabular"
+                  :title="`当前屏 ${currentSpread + 1}/${totalPagedSpreads} · 全书估算约 ${estimatedTotalBookPages} 页`"
+                >
+                  第 {{ pagedLeftPageNumber }} / {{ estimatedTotalBookPages }} 页
+                </span>
+              </template>
+            </div>
+
+            <nav v-else class="reader-pager" aria-label="分段翻页">
               <button
                 class="btn btn-secondary"
                 type="button"
@@ -1362,7 +2007,10 @@ defineExpose({
             role="status"
           >
             <span class="progress-scrub-chapter">{{ scrubPreviewChapter }}</span>
-            <span class="progress-scrub-meta tabular">{{ scrubPercentText }} · 第 {{ scrubPreviewSegment }} / {{ totalSegments }} 段</span>
+            <span class="progress-scrub-meta tabular">
+              <template v-if="isPaged">{{ scrubPercentText }} · 约第 {{ scrubPreviewBookPage }} / {{ estimatedTotalBookPages }} 页</template>
+              <template v-else>{{ scrubPercentText }} · 第 {{ scrubPreviewSegment }} / {{ totalSegments }} 段</template>
+            </span>
           </div>
           <input
             class="progress-scrubber"
@@ -1391,9 +2039,12 @@ defineExpose({
 
         <span
           class="progress-dock-readout tabular"
-          :title="`第 ${currentSegment} / ${totalSegments} 段 · 当前进度 ${scrubPercentText}`"
+          :title="isPaged
+            ? `约第 ${pagedPageRangeLabel} / ${estimatedTotalBookPages} 页（按当前窗口与字号实时排版） · 进度 ${scrubPercentText}`
+            : `第 ${currentSegment} / ${totalSegments} 段 · 当前进度 ${scrubPercentText}`"
         >
-          {{ currentSegment }}/{{ totalSegments }} 段 · {{ scrubPercentText }}
+          <template v-if="isPaged">第 {{ pagedPageRangeLabel }}/{{ estimatedTotalBookPages }} 页 · {{ scrubPercentText }}</template>
+          <template v-else>{{ currentSegment }}/{{ totalSegments }} 段 · {{ scrubPercentText }}</template>
         </span>
       </footer>
 

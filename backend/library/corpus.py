@@ -36,7 +36,9 @@ if "compute_book_profile" not in globals():
 
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_TEXT_IMPORT_BYTES = 32 * 1024 * 1024
 MAX_EPUB_BYTES = 32 * 1024 * 1024
+MAX_COMPANION_IMPORT_BYTES = 50 * 1024 * 1024
 MAX_EPUB_TEXT_BYTES = 32 * 1024 * 1024
 MAX_CHAPTERS = 2_000
 IMPORT_PREVIEW_LENGTH = 900
@@ -468,11 +470,14 @@ def document_summary(row, db=None, *, allow_write=True):
     return _attach_genre_fields(db, base, allow_write=allow_write)
 
 
-def read_import_file(path):
+def read_import_file(path, *, companion_upload=False):
     document_format = FORMATS.get(path.suffix.lower())
     if not document_format or not path.is_file():
         raise CorpusError("请选择 TXT、EPUB 或 Markdown 文件。")
-    limit = MAX_EPUB_BYTES if document_format == "epub" else MAX_FILE_BYTES
+    if companion_upload:
+        limit = MAX_COMPANION_IMPORT_BYTES
+    else:
+        limit = MAX_EPUB_BYTES if document_format == "epub" else MAX_TEXT_IMPORT_BYTES
     try:
         with path.open("rb") as source:
             raw = source.read(limit + 1)
@@ -506,8 +511,8 @@ def find_imported_file(db, filename, original_hash):
     """, (filename, original_hash)).fetchone()
 
 
-def preview_import(db, path):
-    raw, document_format = read_import_file(path)
+def preview_import(db, path, *, companion_upload=False):
+    raw, document_format = read_import_file(path, companion_upload=companion_upload)
     original_hash = sha256(raw)
     existing = find_imported_file(db, path.name, original_hash)
     if existing is not None:
@@ -534,8 +539,8 @@ def preview_import(db, path):
     }
 
 
-def import_document(db, path, expected_hash=None):
-    raw, document_format = read_import_file(path)
+def import_document(db, path, expected_hash=None, *, companion_upload=False):
+    raw, document_format = read_import_file(path, companion_upload=companion_upload)
     original_hash = sha256(raw)
     if expected_hash is not None and original_hash != expected_hash:
         raise CorpusError("文件在预览后已变化，请重新选择文件。")
@@ -830,12 +835,15 @@ def dispatch(db, request):
     if command == "import":
         return import_document(db, Path(request["path"]))
     if command == "preview_import":
-        return preview_import(db, Path(request["path"]))
+        return preview_import(db, Path(request["path"]), companion_upload=request.get("companion_upload") is True)
     if command == "confirm_import":
         original_hash = request["original_hash"]
         if not isinstance(original_hash, str) or len(original_hash) != 64:
             raise CorpusError("无法校验导入预览，请重新选择文件。")
-        return import_document(db, Path(request["path"]), expected_hash=original_hash)
+        return import_document(
+            db, Path(request["path"]), expected_hash=original_hash,
+            companion_upload=request.get("companion_upload") is True,
+        )
     if command == "read":
         return read_page(db, request["document_id"], request["start_offset"], request.get("include_catalog", False))
     if command == "search":

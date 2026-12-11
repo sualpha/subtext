@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::call_python;
+
+#[derive(Default)]
+pub(crate) struct PositionWrites(tokio::sync::Mutex<()>);
 
 const READING: &str = concat!(
     include_str!("../../backend/core/markdown_export.py"),
@@ -21,6 +24,8 @@ pub(crate) struct ReadingPreferences {
     custom_font_name: String,
     #[serde(default = "default_page_width")]
     page_width: String,
+    #[serde(default = "default_reading_mode")]
+    reading_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     font_size_px: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +54,10 @@ fn default_font_family() -> String {
 
 fn default_page_width() -> String {
     "standard".to_string()
+}
+
+fn default_reading_mode() -> String {
+    "scroll".to_string()
 }
 
 #[tauri::command]
@@ -84,15 +93,41 @@ pub(crate) async fn save_reading_position(
     page_start: u32,
     offset: u32,
 ) -> Result<Value, String> {
-    call_python(
-        app,
+    let writes = app.state::<PositionWrites>();
+    let _write = writes.0.lock().await;
+    store_position(app.clone(), document_id, page_start, offset).await
+}
+
+pub(crate) async fn sync_reading_position(
+    app: AppHandle, document_id: String, page_start: u32, offset: u32, expected: Value,
+) -> Result<Value, String> {
+    let writes = app.state::<PositionWrites>();
+    let _write = writes.0.lock().await;
+    let current = load_reading_position(app.clone(), document_id.clone()).await?;
+    let position = json!({ "page_start": page_start, "offset": offset });
+    if current != expected && current != position {
+        return Ok(json!({ "conflict": true, "position": current }));
+    }
+    if current != position {
+        store_position(app.clone(), document_id, page_start, offset).await?;
+    }
+    Ok(json!({ "conflict": false, "position": position }))
+}
+
+async fn store_position(app: AppHandle, document_id: String, page_start: u32, offset: u32) -> Result<Value, String> {
+    let result = call_python(
+        app.clone(),
         READING,
         json!({
             "command": "save_position", "document_id": document_id,
             "page_start": page_start, "offset": offset
         }),
     )
-    .await
+    .await?;
+    crate::companion_gateway::emit_all(&app, "companion-reading-position", json!({
+        "document_id": document_id, "position": { "page_start": page_start, "offset": offset }
+    }));
+    Ok(result)
 }
 
 #[tauri::command]
@@ -111,12 +146,14 @@ pub(crate) async fn set_reading_bookmark(
     present: bool,
 ) -> Result<Value, String> {
     let command = if present { "add_bookmark" } else { "remove_bookmark" };
-    call_python(
-        app,
+    let stored = call_python(
+        app.clone(),
         READING,
         json!({"command": command, "document_id": document_id, "offset": offset}),
     )
-    .await
+    .await?;
+    crate::companion_gateway::emit_all(&app, "companion-bookmarks-changed", document_id);
+    Ok(stored)
 }
 
 #[derive(Deserialize)]
@@ -142,8 +179,8 @@ pub(crate) async fn save_reading_annotation(
     body: String,
     color: Option<String>,
 ) -> Result<Value, String> {
-    call_python(
-        app,
+    let stored = call_python(
+        app.clone(),
         READING,
         json!({
             "command": "save_annotation",
@@ -155,7 +192,9 @@ pub(crate) async fn save_reading_annotation(
             "color": color.unwrap_or_else(|| "jade".to_string()),
         }),
     )
-    .await
+    .await?;
+    crate::companion_gateway::emit_all(&app, "companion-annotations-changed", document_id);
+    Ok(stored)
 }
 
 #[tauri::command]
@@ -164,15 +203,17 @@ pub(crate) async fn remove_reading_annotation(
     document_id: String,
     range: AnnotationRange,
 ) -> Result<Value, String> {
-    call_python(
-        app,
+    let stored = call_python(
+        app.clone(),
         READING,
         json!({
             "command": "remove_annotation", "document_id": document_id,
             "start_offset": range.start_offset, "end_offset": range.end_offset
         }),
     )
-    .await
+    .await?;
+    crate::companion_gateway::emit_all(&app, "companion-annotations-changed", document_id);
+    Ok(stored)
 }
 
 #[tauri::command]

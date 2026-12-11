@@ -1,7 +1,7 @@
 use super::task_bridge::{run_worker, TaskSpec};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 const SEMANTIC_ENGINE: &str = concat!(
     include_str!("../../backend/core/agent_runtime.py"),
@@ -43,14 +43,14 @@ fn finish_build(app: &AppHandle, document_id: &str, result: &Result<Value, Strin
             }
         }
     }
-    let _ = app.emit("semantic-index-changed", document_id);
+    crate::companion_gateway::emit_all(&app, "semantic-index-changed", document_id);
 }
 
 pub(crate) fn queue_local_index(app: AppHandle, document_id: String) -> Result<(), String> {
     if !begin_build(&app, &document_id)? {
         return Ok(());
     }
-    let _ = app.emit("semantic-index-changed", &document_id);
+    crate::companion_gateway::emit_all(&app, "semantic-index-changed", &document_id);
     tauri::async_runtime::spawn_blocking(move || {
         let payload = json!({ "command": "ensure_local", "document_id": document_id, "skip_short": true });
         let result = run_worker(&app, SEMANTIC_ENGINE, TaskSpec {
@@ -131,7 +131,7 @@ pub async fn build_semantic_index(
     if !begin_build(&app, &document_id)? {
         return Err("当前版本的检索索引正在构建。".into()); // 构建占用由两种索引共享。
     }
-    let _ = app.emit("semantic-index-changed", &document_id);
+    crate::companion_gateway::emit_all(&app, "semantic-index-changed", &document_id);
     let worker_app = app.clone();
     let worker_id = document_id.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {

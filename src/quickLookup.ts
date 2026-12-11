@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 
 export const MAX_QUICK_LOOKUP_SELECTION = 120
 export const QUOTE_MODE_THRESHOLD = 17

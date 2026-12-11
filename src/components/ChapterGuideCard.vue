@@ -2,7 +2,7 @@
 import {
   ChevronDown, ChevronUp, Compass, Loader2, RefreshCw, Sparkles, Quote, Zap,
 } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type {
   ChapterGuideItem, GuideCastReminder, GuideWatchAnchor, PartialChapterGuide,
 } from '../chapterGuide'
@@ -19,6 +19,7 @@ const props = defineProps<{
   enabled: boolean
   needsReconfirm: boolean
   error: string
+  pagedMode?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -31,6 +32,7 @@ const emit = defineEmits<{
 
 // 每页始终以单行微条起手（零跳动 CLS=0，兼容老书库历史行），仅用户主动点击时展开本页详情
 const expanded = ref(false)
+const cardEl = ref<HTMLElement | null>(null)
 
 const lensCaption = computed(() => {
   const parts = [props.genreLabel, props.genreLensLabel].filter(Boolean)
@@ -66,6 +68,7 @@ const hookText = computed(() => displayGuide.value?.hook_or_bridge?.trim() ?? ''
 const hasExpandableDetails = computed(() => Boolean(
   mergedCast.value.length
   || (displayGuide.value?.watch_points.length ?? 0) > 0
+  || (props.pagedMode && hookText.value.length > 0)
   || props.error
   || (props.needsReconfirm && !props.guide),
 ))
@@ -83,12 +86,47 @@ function toggleCollapse() {
   expanded.value = !expanded.value
   emit('toggleDefaultCollapsed', !expanded.value)
 }
+
+function handleLocateQuote(anchor: GuideWatchAnchor) {
+  if (props.pagedMode) expanded.value = false
+  emit('locateQuote', anchor)
+}
+
+function handleOutsidePointerDown(event: PointerEvent) {
+  if (!props.pagedMode || !expanded.value) return
+  const target = event.target as Node | null
+  if (target && cardEl.value?.contains(target)) return
+  expanded.value = false
+}
+
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && props.pagedMode && expanded.value) {
+    expanded.value = false
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('pointerdown', handleOutsidePointerDown)
+  window.addEventListener('keydown', handleKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', handleOutsidePointerDown)
+  window.removeEventListener('keydown', handleKeydown)
+})
+
+defineExpose({
+  collapse() {
+    expanded.value = false
+  },
+})
 </script>
 
 <template>
   <aside
+    ref="cardEl"
     class="chapter-guide-card is-micro"
-    :class="{ 'is-collapsed': !showBody, 'is-loading': loading }"
+    :class="{ 'is-collapsed': !showBody, 'is-loading': loading, 'is-paged-overlay': pagedMode }"
     data-non-corpus="true"
     contenteditable="false"
     aria-label="本页微导览"
@@ -180,6 +218,7 @@ function toggleCollapse() {
       </div>
 
       <template v-if="displayGuide || mergedCast.length">
+        <p v-if="pagedMode && hookText" class="chapter-guide-overlay-hook">{{ hookText }}</p>
         <div v-if="mergedCast.length" class="chapter-guide-cast">
           <span
             v-for="(item, idx) in mergedCast"
@@ -203,7 +242,7 @@ function toggleCollapse() {
                 type="button"
                 class="guide-quote-pill"
                 title="点击定位到本页对应原文"
-                @click="emit('locateQuote', wp.anchor)"
+                @click="handleLocateQuote(wp.anchor)"
               >
                 <Quote aria-hidden="true" />「{{ wp.anchor.quote }}」
               </button>

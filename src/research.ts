@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauriDesktop } from './utils/transport'
+import { markdownQuote, shareCompanionMarkdown } from './utils/companionExport'
 import type { Provider } from './integrations'
 import type { TextRange } from './library'
 
@@ -437,5 +438,17 @@ export const saveResearchTurnFeedback = (input: {
   note?: string
 }) => invoke<ResearchTurnFeedback>('save_research_turn_feedback', input)
 
-export const exportResearchSession = (documentId: string, sessionId: string) =>
-  invoke<{ filename: string } | null>('export_research_session', { documentId, sessionId })
+export async function exportResearchSession(documentId: string, sessionId: string) {
+  if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_research_session', { documentId, sessionId })
+  const session = await getResearchSession(documentId, sessionId)
+  const turns = session.turns.flatMap(turn => [
+    `## ${turn.question}`, turn.summary, turn.limitations,
+    ...turn.points.flatMap(point => [
+      `### ${CLAIM_TYPE_LABELS[point.claim_type]} · ${point.start_offset}–${point.end_offset}`,
+      point.interpretation, point.quote ? markdownQuote(point.quote) : '',
+    ]),
+  ])
+  return shareCompanionMarkdown(session.title, [
+    `# ${session.title}`, `原文快照 ${documentId} · SHA-256 ${session.snapshot_hash}`, ...turns,
+  ].filter(Boolean).join('\n\n'))
+}

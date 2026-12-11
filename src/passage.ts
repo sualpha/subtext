@@ -1,4 +1,5 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauriDesktop } from './utils/transport'
+import { markdownQuote, shareCompanionMarkdown } from './utils/companionExport'
 import type { Provider } from './integrations'
 import type { TextRange } from './library'
 
@@ -148,5 +149,17 @@ export const exportStudyFeedback = (target: FeedbackExportTarget, previewId: str
   invoke<{ filename: string } | null>('export_study_feedback', { target, previewId })
 export const setPassageStudyRemoved = (documentId: string, studyId: string, removed: boolean) =>
   invoke<{ removed_at: string | null }>('set_passage_study_removed', { documentId, studyId, removed })
-export const exportPassageStudy = (documentId: string, studyId: string) =>
-  invoke<{ filename: string } | null>('export_passage_study', { documentId, studyId })
+export async function exportPassageStudy(documentId: string, studyId: string) {
+  if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_passage_study', { documentId, studyId })
+  const study = await getPassageStudy(documentId, studyId)
+  const points = study.points.flatMap(point => [
+    `## 文学解读 · 原文码点 ${point.start_offset}–${point.end_offset}`,
+    point.quote ? markdownQuote(point.quote) : '此处引文不可用。',
+    point.interpretation,
+  ])
+  return shareCompanionMarkdown(`Subtext-片段解读-${studyId.slice(0, 8)}`, [
+    `# ${study.question}`, `原文快照 ${documentId} · ${study.provider} ${study.model ?? ''}`,
+    ...points,
+    ...(study.omitted ? [`由于引文未通过核验，已省略 ${study.omitted} 条结果。`] : []),
+  ].join('\n\n'))
+}

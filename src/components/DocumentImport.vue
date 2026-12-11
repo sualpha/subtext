@@ -7,6 +7,9 @@ import {
   type DocumentImportPreview, type DocumentImportResult,
 } from '../library'
 import DialogFrame from './DialogFrame.vue'
+import { isTauriDesktop, previewUploadedDocument } from '../utils/transport'
+
+const desktop = isTauriDesktop()
 
 const emit = defineEmits<{ close: []; imported: [result: DocumentImportResult] }>()
 const preview = shallowRef<DocumentImportPreview | null>(null)
@@ -18,12 +21,12 @@ const title = ref<HTMLElement | null>(null)
 const number = new Intl.NumberFormat('zh-CN')
 let disposed = false
 
-async function choose() {
+async function choose(file?: File) {
   if (busy.value) return
   choosing.value = true
   error.value = ''
   try {
-    const selected = await previewDocumentImport()
+    const selected = file ? await previewUploadedDocument<DocumentImportPreview>(file) : await previewDocumentImport()
     if (disposed) {
       if (selected) void discardDocumentImport(selected.preview_id).catch(() => {})
       return
@@ -60,7 +63,14 @@ async function confirm() {
   }
 }
 
-onMounted(choose)
+function chooseUpload(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const file = input.files?.[0]
+  if (file) void choose(file)
+  input.value = ''
+}
+
+onMounted(() => { if (desktop) void choose() })
 onBeforeUnmount(() => {
   disposed = true
   if (preview.value) void discardDocumentImport(preview.value.preview_id).catch(() => {})
@@ -69,7 +79,11 @@ onBeforeUnmount(() => {
 
 <template>
   <DialogFrame title="导入本地文档预览" :busy wide @close="emit('close')">
-    <p v-if="choosing" class="field-help" role="status">正在打开文件选择框并检查编码与目录…</p>
+    <label v-if="!desktop" class="field">
+      <span class="field-label">选择 TXT、EPUB 或 Markdown 文件（最多 50 MiB）</span>
+      <input type="file" class="input" accept=".txt,.epub,.md,.markdown" :disabled="busy" @change="chooseUpload" />
+    </label>
+    <p v-if="choosing" class="field-help" role="status">{{ desktop ? '正在打开文件选择框并检查编码与目录…' : '正在上传并检查编码与目录…' }}</p>
     <div v-if="error" class="callout callout-danger" role="alert">{{ error }}</div>
 
     <template v-if="preview">
@@ -118,7 +132,7 @@ onBeforeUnmount(() => {
     </template>
 
     <div v-if="preview || error" class="dialog-actions">
-      <button class="btn btn-secondary" type="button" :disabled="busy" @click="choose">
+      <button class="btn btn-secondary" v-if="desktop" type="button" :disabled="busy" @click="choose()">
         <FolderOpen aria-hidden="true" />重新选择文件
       </button>
       <button v-if="preview" class="btn btn-primary" type="button" :disabled="busy" @click="confirm">

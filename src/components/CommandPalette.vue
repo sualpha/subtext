@@ -9,7 +9,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Compon
 import { formatCharCount, type Book, type Catalog, type Chapter } from '../library'
 import {
   FONT_SIZE_PX_MAX, FONT_SIZE_PX_MIN, fontFamilies, fontSizePxToPreset, isDarkTheme,
-  readingThemes, type ReadingPreferences,
+  readingModes, readingThemes, type ReadingPreferences,
 } from '../readingPreferences'
 
 const props = defineProps<{
@@ -317,6 +317,19 @@ const commandItems = computed<PaletteItem[]>(() => {
     keywords: 'fullscreen window 全屏 窗口 沉浸 专注 f11',
     run: () => { emit('setCompanion', 'toggle-fullscreen'); emit('close') },
   })
+
+  for (const rm of readingModes) {
+    items.push({
+      id: `reading-mode-${rm.value}`,
+      group: '排版、字体与主题',
+      title: `切换翻页模式：${rm.label}`,
+      subtitle: rm.hint,
+      badge: props.preferences.reading_mode === rm.value ? '当前' : undefined,
+      icon: BookOpen,
+      keywords: `reading mode page pagination ${rm.value} ${rm.label} ${rm.hint} 翻页 分页 单页 双页 书本 滚动`,
+      run: () => { emit('updatePreference', { reading_mode: rm.value }); emit('close') },
+    })
+  }
 
   for (const th of readingThemes) {
     items.push({

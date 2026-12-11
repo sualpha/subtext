@@ -5,7 +5,7 @@ use std::{
     process::ChildStdin,
     sync::Mutex,
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 const REFERENCE_LINKS_ENGINE: &str = concat!(
@@ -313,7 +313,7 @@ pub fn start_contextual_lookup(
                 "error": error,
             }),
         };
-        let _ = app.emit("quick-lookup-finished", finish_event);
+        crate::companion_gateway::emit_all(&app, "quick-lookup-finished", finish_event);
     });
     Ok(job_id)
 }
@@ -360,8 +360,7 @@ fn run_lookup_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value,
                     .map_err(|_| super::PROCESS_ERROR)?
                 {
                     LookupOutput::Progress { progress } => {
-                        let _ = app.emit(
-                            "quick-lookup-stream",
+                        crate::companion_gateway::emit_all(&app, "quick-lookup-stream",
                             json!({
                                 "job_id": job_id,
                                 "progress": progress,

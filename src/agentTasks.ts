@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 
 export type AgentTaskKind = 'research_turn' | 'cross_work' | 'knowledge_build' | 'topic_map' | 'wiki_compile' | 'passage' | 'chapter_guide' | 'book_sync' | 'semantic_index'
 export type AgentTaskState = 'queued' | 'running' | 'paused' | 'partial' | 'done' | 'failed' | 'cancelled' | 'interrupted'

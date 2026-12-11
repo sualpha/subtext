@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 import type { TextRange } from './library' // 沿用正文读取的码点区间类型。
 
 export type GuideMode = 'inquiry' | 'suspense' | 'overview'

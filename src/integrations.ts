@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke } from './utils/transport'
 
 export type Provider = 'codex' | 'workbuddy' | 'openai_compat'
 
