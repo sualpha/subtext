@@ -168,14 +168,16 @@ asyncio.run(main())
         self.assertEqual(observed, [b"start", b"end", b"start", b"end"])
 
     def test_router_parallel_isolation_and_idempotency(self):
-        waiting = "import sys\nsys.stdin.buffer.read()\nprint('bye',flush=True)\n"
+        # Keep the worker alive through stdin EOF so kill must terminate it.
+        waiting = "from threading import Event\nEvent().wait(10)\n"
         self.spawn("one", waiting, meta={"idempotency_key": "same"})
         self.spawn("again", waiting, meta={"idempotency_key": "same"})
         self.assertEqual(self.read()["existing_task_id"], "one")
-        self.spawn("two", "print('图谱')\n", "knowledge_build")
-        self.spawn("three", "print('Wiki')\n", "wiki_compile")
+        self.spawn("two", "import sys\nsys.stdout.buffer.write('图谱\\n'.encode())\n", "knowledge_build")
+        self.spawn("three", "import sys\nsys.stdout.buffer.write(b'Wiki\\n')\n", "wiki_compile")
         self.send("kill", task_id="one")
         data, exits = self.collect(["one", "two", "three"])
+        self.assertEqual(exits["one"]["reason"], "cancelled")
         self.assertNotEqual(exits["one"]["code"], 0)
         self.assertEqual(data["two"], "图谱\n".encode())
         self.assertEqual(data["three"], b"Wiki\n")
