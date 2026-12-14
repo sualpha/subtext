@@ -1,11 +1,11 @@
-"""Subtext 后端测试套件入口：自动挂载四大领域模块目录到 sys.path。"""
+"""Subtext 后端测试套件入口：自动挂载后端模块目录到 sys.path。"""
 
 import sys
 from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 TESTS_ROOT = Path(__file__).resolve().parent
-DOMAIN_DIRS = ("core", "library", "knowledge", "research")
+DOMAIN_DIRS = ("core", "library", "research")
 
 for _dir in (TESTS_ROOT, *(BACKEND_ROOT / _subdir for _subdir in DOMAIN_DIRS)):
     _path_str = str(_dir)

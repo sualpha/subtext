@@ -91,9 +91,9 @@ async fn dispatch(app: &AppHandle, device: Arc<Session>, request: &Request) -> R
             ).await?)
         }
         // 书库及原文
-        "list_documents" => run!(crate::list_documents(app.clone()).await),
-        "read_document" => run!(crate::read_document(app.clone(), "documentId", "startOffset", "includeCatalog").await),
-        "search_document" => run!(crate::search_document(app.clone(), "documentId", "query").await),
+        "list_documents" => run!(crate::library::list_documents(app.clone()).await),
+        "read_document" => run!(crate::library::read_document(app.clone(), "documentId", "startOffset", "includeCatalog").await),
+        "search_document" => run!(crate::library::search_document(app.clone(), "documentId", "query").await),
         "semantic_search_document" => run!(crate::semantic::semantic_search_document(app.clone(), "documentId", "query", "limit", "expectedExternalEndpoint").await),
         "semantic_index_status" => run!(crate::semantic::semantic_index_status(app.clone(), "documentId").await),
         "load_book_covers" => run!(crate::book_covers::load_book_covers(app.clone(), "documentIds").await),

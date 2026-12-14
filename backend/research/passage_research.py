@@ -5,18 +5,16 @@ import os
 from datetime import datetime, timezone
 from uuid import uuid4
 
-if __name__ != "__main__":
-    from engine_settings import (
-        EngineError, MeteredModel, StructuredModel, read_compat_config, read_preferences,
-    )
-    import asyncio
-    import json
-    import sqlite3
-    import sys
-    from contextlib import closing
-    from pathlib import Path
-if "CancelToken" not in globals():
-    from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
+from engine_settings import (
+    EngineError, MeteredModel, StructuredModel, read_compat_config, read_preferences,
+)
+import asyncio
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
 
 
 

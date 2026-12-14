@@ -1,10 +1,10 @@
+use crate::python::bundles::CORPUS_ENGINE;
+use crate::python::{run_python, PROCESS_ERROR};
 use std::{path::Path, sync::Mutex};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-
-use crate::{run_python, ENGINE, PROCESS_ERROR};
 
 struct ImportPreview {
     id: u64,
@@ -42,7 +42,7 @@ fn inspect_selected(app: &AppHandle) -> Result<Option<(String, Value)>, String> 
 }
 
 fn inspect_path(app: &AppHandle, path: &str, companion_upload: bool) -> Result<Value, String> {
-    run_python(app, ENGINE, json!({
+    run_python(app, CORPUS_ENGINE, json!({
         "command": "preview_import", "path": path, "companion_upload": companion_upload,
     }))
 }
@@ -128,7 +128,7 @@ pub(crate) fn confirm_preview(app: &AppHandle, drafts: &ImportDrafts, preview_id
         state.busy = true;
         request
     };
-    let result = run_python(app, ENGINE, request);
+    let result = run_python(app, CORPUS_ENGINE, request);
     let mut state = drafts.0.lock().map_err(|_| PROCESS_ERROR)?;
     state.busy = false;
     if result.is_ok() {

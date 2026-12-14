@@ -38,12 +38,11 @@ class SavedStudiesTests(unittest.TestCase):
         self.document = self.fixture.document_id
         self.result = asyncio.run(research.interpret(self.fixture.preview, "哪处描写体现犹豫？", Model()))
         self.study_id = self.result["study_id"]
-        self.script = "\n".join(Path(module.__file__).read_text(encoding="utf-8")
-                                for module in (markdown_export, saved_studies))
-        self.command = engine_command(self.fixture.db)
+
+        self.command = engine_command("saved_studies", self.fixture.db)
 
     def call(self, command, **arguments):
-        child = subprocess.run(self.command, input=engine_input(self.script, {"command": command, **arguments}),
+        child = subprocess.run(self.command, input=engine_input({"command": command, **arguments}),
                                capture_output=True, check=True, timeout=8)
         return json.loads(child.stdout)
 

@@ -1493,6 +1493,8 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   min-height: 0;
   overflow-y: auto;
   padding: 28px clamp(20px, 3.5vw, 44px) 48px;
+  container-type: inline-size;
+  container-name: page-main;
 }
 .page-container {
   width: min(860px, 100%);
@@ -2214,9 +2216,28 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 /* ---------- My Research Hub ---------- */
 .research-hub-grid {
   display: grid;
-  grid-template-columns: 290px minmax(0, 1fr);
+  grid-template-columns: 270px minmax(0, 1fr);
   gap: 18px;
   align-items: start;
+}
+.hub-back-btn {
+  display: none;
+  align-self: flex-start;
+  margin-bottom: 2px;
+}
+@container page-main (max-width: 780px) {
+  .research-hub-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .research-hub-grid.hub-drill-detail .hub-list-card {
+    display: none;
+  }
+  .research-hub-grid.hub-drill-list .hub-detail-card {
+    display: none;
+  }
+  .hub-back-btn {
+    display: inline-flex;
+  }
 }
 .hub-list-card {
   background: var(--bg-surface);
@@ -5049,156 +5070,6 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 .immersive-peek-btn svg {
   width: 12px;
   height: 12px;
-}
-
-/* ---------- Bottom Chapter Progress Scrubber Dock ---------- */
-.reader-progress-dock {
-  position: relative;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 40px;
-  padding: 0 16px;
-  border-top: 1px solid var(--border);
-  background: var(--bg-canvas);
-  user-select: none;
-  -webkit-user-select: none;
-  transition: opacity 200ms var(--ease), transform 200ms var(--ease);
-  z-index: 16;
-}
-.reader-progress-dock.is-dimmed {
-  opacity: 0.45;
-}
-.reader-progress-dock.is-dimmed:hover,
-.reader-progress-dock.is-dimmed:focus-within,
-.reader-progress-dock.is-scrubbing {
-  opacity: 1;
-}
-.workspace-column.is-immersive-reading .reader-progress-dock {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: var(--bg-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  opacity: 0;
-  transition: opacity 200ms var(--ease);
-}
-.workspace-column.is-immersive-reading .reader-progress-dock:hover,
-.workspace-column.is-immersive-reading .reader-progress-dock:focus-within,
-.workspace-column.is-immersive-reading .reader-progress-dock.is-scrubbing {
-  opacity: 1;
-}
-
-.progress-chap-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 26px;
-  padding: 0 7px;
-  border-radius: var(--radius-xs);
-  color: var(--ink-secondary);
-  font-size: 11.5px;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background var(--transition), color var(--transition);
-}
-.progress-chap-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--accent);
-}
-.progress-chap-btn svg {
-  width: 14px;
-  height: 14px;
-}
-
-.progress-scrubber-wrap {
-  position: relative;
-  flex: 1;
-  min-width: 80px;
-  display: flex;
-  align-items: center;
-  height: 28px;
-}
-.progress-scrubber {
-  width: 100%;
-  height: 4px;
-  border-radius: 999px;
-  appearance: none;
-  -webkit-appearance: none;
-  background: linear-gradient(
-    to right,
-    var(--accent) 0%,
-    var(--accent) var(--scrub-pct, 0%),
-    var(--border-strong) var(--scrub-pct, 0%),
-    var(--border-strong) 100%
-  );
-  cursor: pointer;
-}
-.progress-scrubber::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: var(--bg-surface);
-  border: 2px solid var(--accent);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
-  transition: transform 120ms var(--ease);
-}
-.progress-scrubber:hover::-webkit-slider-thumb,
-.progress-scrubber:active::-webkit-slider-thumb {
-  transform: scale(1.18);
-}
-.progress-scrubber::-moz-range-thumb {
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: var(--bg-surface);
-  border: 2px solid var(--accent);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
-}
-
-.progress-scrub-tooltip {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: clamp(72px, var(--scrub-pct, 0%), calc(100% - 72px));
-  transform: translateX(-50%);
-  max-width: min(320px, 82vw);
-  padding: 6px 11px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-md);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  pointer-events: none;
-  z-index: 30;
-  animation: lookupFadeIn 100ms var(--ease);
-}
-.progress-scrub-chapter {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 280px;
-}
-.progress-scrub-meta {
-  font-size: 11px;
-  color: var(--ink-muted);
-}
-.progress-dock-readout {
-  flex-shrink: 0;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  min-width: 72px;
-  text-align: right;
 }
 
 /* Trackpad Two-Finger Horizontal Swipe Chapter Indicator */

@@ -1,21 +1,12 @@
-use super::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
+use crate::exports::export_markdown;
+use crate::python::bundles::{PASSAGE_ENGINE, SAVED_STUDIES};
+use crate::python::call_python;
+use crate::task_bridge::{start_interactive, TaskSpec, WorkerStdin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{io::Write, sync::Mutex};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
 
-const PASSAGE_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/research/passage_research.py"),
-);
-const SAVED_STUDIES: &str = concat!(
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/research/saved_studies.py"),
-);
 const STATE_ERROR: &str = "片段解读任务状态不可用，请重试。";
 
 struct Job {
@@ -57,7 +48,7 @@ pub async fn preview_passage(
     end_offset: u32,
     selection_only: Option<bool>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         PASSAGE_ENGINE,
         json!({
@@ -77,7 +68,7 @@ pub async fn preview_study_recheck(
     document_id: String,
     study_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         PASSAGE_ENGINE,
         json!({"command": "preview", "document_id": document_id, "recheck_study_id": study_id}),
@@ -117,8 +108,6 @@ pub fn start_passage(app: AppHandle, request: PassageRequest) -> Result<u64, Str
 }
 
 fn run_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String> {
-    let mut bytes = serde_json::to_vec(&payload).map_err(|_| STATE_ERROR)?;
-    bytes.push(b'\n');
     let state = app.state::<PassageJobs>();
     let child = {
         let mut jobs = state.0.lock().map_err(|_| STATE_ERROR)?;
@@ -126,22 +115,21 @@ fn run_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String
         if job.cancelled {
             return Err("片段解读已取消。".into());
         }
-        let mut child = spawn_worker(app, PASSAGE_ENGINE, TaskSpec { kind: "passage", label: "片段解读", payload: &payload, legacy_job: Some(job_id) })?;
-        let write = child.stdin.take()
-            .ok_or(STATE_ERROR)
-            .and_then(|mut pipe| {
-                pipe.write_all(&bytes).map_err(|_| STATE_ERROR)?;
-                job.pipe = Some(pipe);
-                Ok(())
-            });
-        if let Err(error) = write {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.into());
-        }
+        let (child, pipe) = start_interactive(
+            app,
+            PASSAGE_ENGINE,
+            TaskSpec {
+                kind: "passage",
+                label: "片段解读",
+                payload: &payload,
+                legacy_job: Some(job_id),
+            },
+            STATE_ERROR,
+        )?;
+        job.pipe = Some(pipe);
         child
     };
-    super::task_bridge::finish_worker(child)
+    child.finish()
 }
 
 #[tauri::command]
@@ -180,7 +168,7 @@ pub async fn save_passage_study(app: AppHandle, job_id: u64) -> Result<Value, St
             .cloned()
             .ok_or("没有可收藏的已完成解读。")?
     };
-    super::call_python(app, SAVED_STUDIES, json!({"command": "save", "result": result})).await
+    call_python(app, SAVED_STUDIES, json!({"command": "save", "result": result})).await
 }
 
 #[tauri::command]
@@ -189,7 +177,7 @@ pub async fn list_passage_studies(
     document_id: String,
     removed: bool,
 ) -> Result<Value, String> {
-    super::call_python(app, SAVED_STUDIES, json!({
+    call_python(app, SAVED_STUDIES, json!({
         "command": "list",
         "document_id": document_id,
         "removed": removed
@@ -203,7 +191,7 @@ pub async fn set_passage_study_removed(
     study_id: String,
     removed: bool,
 ) -> Result<Value, String> {
-    super::call_python(app, SAVED_STUDIES, json!({
+    call_python(app, SAVED_STUDIES, json!({
         "command": "set_removed",
         "document_id": document_id,
         "study_id": study_id,
@@ -217,7 +205,7 @@ pub async fn export_passage_study(
     document_id: String,
     study_id: String,
 ) -> Result<Option<Value>, String> {
-    super::export_markdown(
+    export_markdown(
         app,
         "导出研究收藏",
         "研究",
@@ -238,7 +226,7 @@ pub async fn get_passage_study(
     document_id: String,
     study_id: String,
 ) -> Result<Value, String> {
-    super::call_python(app, SAVED_STUDIES, json!({
+    call_python(app, SAVED_STUDIES, json!({
         "command": "get",
         "document_id": document_id,
         "study_id": study_id
@@ -252,7 +240,7 @@ pub async fn get_study_evidence(
     study_id: String,
     point_index: u32,
 ) -> Result<Value, String> {
-    super::call_python(app, SAVED_STUDIES, json!({
+    call_python(app, SAVED_STUDIES, json!({
         "command": "get_evidence",
         "document_id": document_id,
         "study_id": study_id,
@@ -274,7 +262,7 @@ pub async fn save_study_feedback(
     point_index: u32,
     feedback: FeedbackInput,
 ) -> Result<Value, String> {
-    super::call_python(app, SAVED_STUDIES, json!({
+    call_python(app, SAVED_STUDIES, json!({
         "command": "save_feedback",
         "document_id": document_id,
         "study_id": study_id,
@@ -297,7 +285,7 @@ pub async fn preview_study_feedback_export(
     app: AppHandle,
     target: FeedbackExportTarget,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SAVED_STUDIES,
         json!({
@@ -318,7 +306,7 @@ pub async fn export_study_feedback(
     preview_id: String,
 ) -> Result<Option<Value>, String> {
     let kind = format!("反馈-观点{}", u64::from(target.point_index) + 1);
-    super::export_markdown(
+    export_markdown(
         app,
         "导出本地反馈",
         &kind,

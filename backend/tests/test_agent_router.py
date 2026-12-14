@@ -19,6 +19,7 @@ from agent_router import AgentRouter, TaskStore, router_now
 from rlm_runner import _rlm_valid_checkpoint, execute_rlm_map_chapters
 from research_harness import ResearchHarnessRuntime
 from test_engine_ipc import engine_command
+from backend.tests import BACKEND_ROOT
 from workspace_backup import create_backup
 
 
@@ -54,19 +55,29 @@ class RouterTests(unittest.TestCase):
         root = TemporaryDirectory(prefix="Subtext 路由 ")
         self.addCleanup(root.cleanup)
         self.db = Path(root.name) / "书库.sqlite3"
+        self.cli = self.db.parent / "cli.py"
+        self.cli.write_text(f"""
+import runpy
+import sys
+from pathlib import Path
+if sys.argv[1] == "router":
+    sys.path.insert(0, {str(BACKEND_ROOT / "core")!r})
+    from agent_router import router_main
+    sys.argv.pop(1)
+    router_main(Path(__file__), {{f"fixture_{{index}}" for index in range(20)}})
+else:
+    engine = sys.argv.pop(1)
+    runpy.run_path(str(Path(__file__).with_name(engine + ".py")), run_name="__main__")
+""", encoding="utf-8")
+        self.fixture_count = 0
         self.addCleanup(self.close_router)
         self.start_router()
 
     def start_router(self):
-        from backend.tests import backend_file
-        self.bootstrap = backend_file("engine_bootstrap.py").read_text(encoding="utf-8")
-        script = "\n".join(backend_file(name).read_text(encoding="utf-8") for name in ("agent_task_schema.py", "agent_router.py"))
-        self.router = subprocess.Popen(engine_command(self.db), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, env={**os.environ, "SUBTEXT_POOL_LIMITS": os.environ.get("SUBTEXT_POOL_LIMITS", "{}")})
-        wire = script.encode()
-        self.router.stdin.write(f"{len(wire)}\n".encode() + wire)
+        self.router = subprocess.Popen(engine_command("router", self.db, cli=self.cli), stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ.copy())
         self.token = "a" * 64
-        self.send("hello", protocol=1, bootstrap=self.bootstrap)
+        self.send("hello", protocol=1)
         self.assertEqual(self.read()["kind"], "ready")
 
     def close_router(self):
@@ -89,10 +100,12 @@ class RouterTests(unittest.TestCase):
         return json.loads(frame)
 
     def spawn(self, task_id, source, kind="research_turn", meta=None):
-        sha = hashlib.sha256(source.encode()).hexdigest()
-        self.send("script", sha256=sha, source=source)
-        self.send("spawn", task_id=task_id, script_sha=sha, task_kind=kind,
+        engine = f"fixture_{self.fixture_count}"
+        self.fixture_count += 1
+        self.cli.with_name(f"{engine}.py").write_text(source, encoding="utf-8")
+        self.send("spawn", task_id=task_id, engine_key=engine, task_kind=kind,
                   meta={"send_grant": {"grant_id": "fixture-grant"}, **(meta or {})})
+        return engine
 
     def collect(self, tasks):
         data = {name: bytearray() for name in tasks}
@@ -114,14 +127,13 @@ assert sys.stdin.buffer.readline().strip().decode() == '开始'
 sys.stdin.buffer.read()
 sys.stdout.buffer.write(('桥水😀' * 900000).encode())
 """
-        self.spawn("roundtrip", source)
+        engine = self.spawn("roundtrip", source)
         self.send("kill", task_id="roundtrip", token="invalid")
         self.send("stdin", task_id="roundtrip", data=base64.b64encode("开始\n".encode()).decode())
         self.send("close_stdin", task_id="roundtrip")
         data, exits = self.collect(["roundtrip"])
-        encoded_source = source.encode()
-        direct = subprocess.run(engine_command(self.db), input=f"{len(encoded_source)}\n".encode()
-                                + encoded_source + "开始\n".encode(), capture_output=True, check=True)
+        direct = subprocess.run(engine_command(engine, self.db, cli=self.cli),
+                                input="开始\n".encode(), capture_output=True, check=True)
         self.assertEqual(data["roundtrip"], direct.stdout)
         self.assertGreater(len(direct.stdout), 8 * 1024 * 1024)
         self.assertEqual(exits["roundtrip"]["code"], 0)
@@ -185,13 +197,13 @@ asyncio.run(main())
             self.assertTrue(self.read()["data"]["build_local_index"])
         self.send("suggestions", request_id="suggestions")
         suggestions = self.read()["data"]  # 读取两项实际生成的建议。
-        self.assertEqual({s["action_kind"] for s in suggestions}, {"open_knowledge_build", "open_wiki_compile"})  # 保留原有建议规则的断言。
+        self.assertEqual({s["action_kind"] for s in suggestions}, {"open_wiki_compile"})  # 保留原有建议规则的断言。
         self.send("ack_suggestion", suggestion_id=suggestions[0]["suggestion_id"], action="dismissed", request_id="delete-suggestion")  # 模拟任务中心删除一条建议。
         self.assertEqual(self.read()["kind"], "reply")  # 等待删除持久生效。
         self.send("event", type="document.snapshot_carried_forward", payload=event, request_id="replay-event")  # 重放同一规则事件。
         self.assertEqual(self.read()["kind"], "reply")  # 事件正常完成。
         self.send("suggestions", request_id="remaining-suggestions")  # 已删除建议应持续从待处理中移除。
-        self.assertEqual([item["suggestion_id"] for item in self.read()["data"]], [suggestions[1]["suggestion_id"]])  # 保留其他建议。
+        self.assertEqual(self.read()["data"], [])  # 保留其他建议。
         self.send("list", request_id="tasks")
         self.assertEqual(self.read()["data"], [])
         self.send("event", type="document.deleted", payload={"document_id": "new"})

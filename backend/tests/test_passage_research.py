@@ -1,6 +1,4 @@
 import asyncio
-import agent_runtime
-
 import json
 import os
 import sqlite3
@@ -174,14 +172,13 @@ class PassageIpcTests(unittest.TestCase):
         cli.write_text(f"#!{sys.executable}\n" + CLI, encoding="utf-8")
         cli.chmod(0o700)
         self.env = {**os.environ, "SUBTEXT_CODEX_BIN": str(cli)}
-        self.script = "\n".join(Path(module.__file__).read_text(encoding="utf-8")
-                                for module in (agent_runtime, engine_settings, research))
-        self.command = engine_command(self.fixture.db)
+
+        self.command = engine_command("passage", self.fixture.db)
 
     def begin(self, request):
         child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, env=self.env)
-        child.stdin.write(engine_input(self.script, request))
+        child.stdin.write(engine_input(request))
         child.stdin.flush()
         return child
 

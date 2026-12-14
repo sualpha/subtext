@@ -27,19 +27,18 @@ from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 from zlib import error as CompressionError
 
-if "open_library" not in globals():
-    from corpus import (
-        EpubBody,
-        MAX_EPUB_TEXT_BYTES,
-        MAX_FILE_BYTES,
-        CorpusError,
-        epub_check_encryption,
-        epub_member,
-        epub_path,
-        epub_xml,
-        open_library,
-        read_catalog_entries,
-    )
+from corpus import (
+    EpubBody,
+    MAX_EPUB_TEXT_BYTES,
+    MAX_FILE_BYTES,
+    CorpusError,
+    epub_check_encryption,
+    epub_member,
+    epub_path,
+    epub_xml,
+    open_library,
+    read_catalog_entries,
+)
 
 
 EPUB_MEDIA_PARSER_VERSION = 2

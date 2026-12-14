@@ -47,8 +47,17 @@ jobs:
       - name: Frontend type-check and production build
         run: npm run build
 
-      - name: Python backend unit tests & bundle hygiene
+      - name: Workspace job lifecycle
+        run: npm run test:workspace
+
+      - name: Python backend unit tests and isolated CLI
         run: npm run test:backend
+
+      - name: Prepare and smoke-test packaged Python entry point
+        run: |
+          node scripts/prepare-backend.mjs
+          test ! -d src-tauri/resources/backend/tests
+          printf '{"command":"list"}' | python3 -I -X utf8 src-tauri/resources/backend/cli.py corpus "${RUNNER_TEMP}/subtext-smoke.sqlite3" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
 
       - name: Rust compile check & unit tests
         run: |

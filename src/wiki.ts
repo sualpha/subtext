@@ -98,7 +98,7 @@ export async function exportWikiCard(documentId: string, cardId: string) {
 // --- Harness v2.0 Compounding LLM-Wiki APIs ---
 export type LlmWikiPageType =
   | 'book_index'
-  | 'chapter_digest'
+  | 'chapter_digest' | 'volume_digest'
   | 'concept'
   | 'argument_chain'
   | 'person_arc'

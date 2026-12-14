@@ -1,15 +1,11 @@
+use crate::python::bundles::BACKUP_ENGINE;
+use crate::python::{call_python, run_python, PROCESS_ERROR};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::{call_python, run_python, PROCESS_ERROR};
-
-const BACKUP_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_task_schema.py"), "\n",
-    include_str!("../../backend/core/workspace_backup.py"),
-);
 const BUSY: &str = "备份或恢复任务正在进行，请稍候。";
 const PREVIEW_INVALID: &str = "恢复预览已失效，请重新选择备份文件。";
 

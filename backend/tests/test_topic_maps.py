@@ -21,6 +21,7 @@ import research_harness as rh
 import research_harness_spec as rhs
 import research_sessions as rs
 import topic_maps as tm
+from test_engine_ipc import engine_command
 
 
 class TopicMapsTests(unittest.TestCase):
@@ -234,7 +235,7 @@ class TopicMapsTests(unittest.TestCase):
             })
             self.assertFalse(bad_kinship["ok"])
             self.assertIn("尚未推演完成的生硬称谓", bad_kinship["error"])
-            self.assertIn("search_lexical", bad_kinship["error"])
+            self.assertIn("search_passages", bad_kinship["error"])
 
             # 2c) 用户明确要求「思维导图」时，必须服从 tree 且搭建多级分支（拦截擅自画成 network 或把 8+ 节点平挂在 root 下）
             rt.question = "再画一个主角家谱的思维导图"
@@ -369,7 +370,7 @@ class TopicMapsTests(unittest.TestCase):
                 db, self.doc_id, 0, len(self.book_text), "全书范围", include_external_refs=True,
             )
             runtime = rh.ResearchHarnessRuntime(db, manifest)
-            pin = runtime.dispatch("pin_evidence", {
+            pin = runtime.op_pin_evidence({
                 "source_kind": "reference", "ref_id": ref["ref_id"], "quote": quote, "proposition": quote,
             })
             self.assertTrue(pin["ok"])
@@ -390,8 +391,8 @@ class TopicMapsTests(unittest.TestCase):
             self.assertEqual(evidence["quote"], quote)
             self.assertNotEqual(evidence["quote"], self.book_text[:len(quote)])
 
-    def test_3_snapshot_carry_forward_cascade_delete_and_bootstrap_ipc(self):
-        """验证追更无损继承、删书级联清理，以及经 engine_bootstrap.py 启动的轻量化 IPC 正常响应。"""
+    def test_3_snapshot_carry_forward_cascade_delete_and_cli_ipc(self):
+        """验证追更无损继承、删书级联清理，以及经 cli.py 启动的轻量化 IPC 正常响应。"""
         with closing(corpus.open_library(self.db_path)) as db:
             _rt, diag, _e1, _e2 = self._create_verified_harness_map(db)
             map_id = diag["map_id"]
@@ -407,22 +408,17 @@ class TopicMapsTests(unittest.TestCase):
             shawn = next(n for n in loaded["nodes"] if n["id"] == "shawn")
             self.assertTrue(shawn["evidence"][0]["valid"])
 
-        # 验证 Rust TOPIC_MAPS_ENGINE 拼接脚本可经 engine_bootstrap.py 即时响应
-        bootstrap = (ROOT / "backend/core/engine_bootstrap.py").read_text(encoding="utf-8")
-        script = "\n".join(
-            (ROOT / f).read_text(encoding="utf-8")
-            for f in ("backend/core/markdown_export.py", "backend/research/topic_maps.py")
-        ).encode("utf-8")
+        # 验证 Rust TOPIC_MAPS_ENGINE 拼接脚本可经 cli.py 即时响应
+
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-X", "utf8", "-c", bootstrap, str(self.db_path)],
+            engine_command("topic_maps", self.db_path),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         try:
             assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(f"{len(script)}\n".encode("utf-8"))
-            proc.stdin.write(script)
+
             req = json.dumps({"command": "list", "document_id": v2_id}).encode("utf-8") + b"\n"
             proc.stdin.write(req)
             proc.stdin.flush()

@@ -12,27 +12,19 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-if "EngineError" not in globals():
-    from engine_settings import (
-        EngineError,
-        MeteredModel,
-        StructuredModel,
-        prepare_engine_tables,
-        resolve_companion_profile,
-        resolve_task_profile,
-        structured_schema,
-        task_model_error,
-    )
-if "prepare_book_profile_tables" not in globals():  # 独立运行时读取已存的体裁画像。
-    from book_profiler import compute_book_profile, prepare_book_profile_tables  # 桌面进程会预先内嵌此模块。
-if "read_agent_request" not in globals():
-    try:
-        from agent_runtime import CancelToken, read_agent_request
-    except ImportError:
-        CancelToken = None
-        read_agent_request = None
-if "PAGE_LENGTH" not in globals():  # 正文阅读和导览共用相同分页上限。
-    from corpus import PAGE_LENGTH  # 从原文领域取得分页长度。
+from engine_settings import (
+    EngineError,
+    MeteredModel,
+    StructuredModel,
+    prepare_engine_tables,
+    resolve_companion_profile,
+    resolve_task_profile,
+    structured_schema,
+    task_model_error,
+)
+from book_profiler import compute_book_profile, prepare_book_profile_tables  # 桌面进程会预先内嵌此模块。
+from agent_runtime import CancelToken, read_agent_request
+from corpus import PAGE_LENGTH  # 从原文领域取得分页长度。
 
 DEFAULT_GUIDE_MODE = "inquiry"  # 统一为体裁自适应启发式提问微导览，移除提要概括模式。
 LEGACY_GUIDE_MODES = {"inquiry", "suspense", "overview"}  # 兼容旧请求参数并统一归一为 inquiry。
@@ -153,15 +145,13 @@ def _guide_genre(db, doc):
                      (doc["document_id"], doc["text_hash"])).fetchone()  # 使用快照索引读取已存体裁。
     if row and row[0] in GENRE_LENS_META:
         return row[0]
-    profiler = globals().get("compute_book_profile")
-    if callable(profiler):
-        try:
-            computed = profiler(db, doc["document_id"])
-            g = computed.get("primary_genre") if isinstance(computed, dict) else None
-            if g in GENRE_LENS_META:
-                return g
-        except Exception:
-            pass
+    try:
+        computed = compute_book_profile(db, doc["document_id"])
+        g = computed.get("primary_genre") if isinstance(computed, dict) else None
+        if g in GENRE_LENS_META:
+            return g
+    except (ValueError, sqlite3.Error):
+        pass
     return "fiction_narrative"  # 未分类作品回退小说叙事视角。
 
 

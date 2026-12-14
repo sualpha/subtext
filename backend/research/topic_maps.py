@@ -12,8 +12,9 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-if "markdown_quote" not in globals():
-    from markdown_export import chapter_title_at, markdown_quote, markdown_text, write_markdown
+from markdown_export import (
+    chapter_title_at, markdown_quote, markdown_text, strip_inline_citations, write_markdown,
+)
 
 
 TM_VISUAL_FORMS = (
@@ -226,15 +227,15 @@ def render_topic_map_markdown(db, document_id, map_id):
         lines.extend([
             "## 一、主题核心解析",
             "",
-            markdown_text(analysis["thesis"]),
+            markdown_text(strip_inline_citations(analysis["thesis"])),
             "",
         ])
         for idx, dim in enumerate(analysis.get("dimensions") or [], start=1):
             lines.append(f"### {idx}. {markdown_text(dim.get('title') or '')}")
             if dim.get("summary"):
-                lines.append(markdown_text(dim["summary"]))
+                lines.append(markdown_text(strip_inline_citations(dim["summary"])))
             if dim.get("key_tension"):
-                lines.append(f"- **核心张力**：{markdown_text(dim['key_tension'])}")
+                lines.append(f"- **核心张力**：{markdown_text(strip_inline_citations(dim['key_tension']))}")
             lines.append("")
 
     nodes = tm.get("nodes") or []

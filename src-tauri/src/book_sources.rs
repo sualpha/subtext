@@ -1,4 +1,6 @@
-use super::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
+use crate::python::bundles::BOOK_SOURCES_ENGINE;
+use crate::python::{call_python, EngineReply, PROCESS_ERROR};
+use crate::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -7,19 +9,6 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 
-const BOOK_SOURCES_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    include_str!("../../backend/library/book_source_rules.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"), // 使用现有结构化模型与受控运行时。
-    "\n",
-    include_str!("../../backend/library/book_source_repair.py"), // 在书源命令入口前装载修复规则。
-    "\n",
-    include_str!("../../backend/library/book_sources.py"),
-);
 const STATE_ERROR: &str = "书源同步任务状态不可用，请重试。";
 
 #[derive(Clone, Default, Serialize)]
@@ -44,7 +33,7 @@ enum SyncOutput {
         total: u32,
         chapter_title: String,
     },
-    Reply(super::EngineReply),
+    Reply(EngineReply),
 }
 
 struct Job {
@@ -87,12 +76,12 @@ pub struct SyncStartInput {
 
 #[tauri::command]
 pub async fn list_book_sources(app: AppHandle) -> Result<Value, String> {
-    super::call_python(app, BOOK_SOURCES_ENGINE, json!({ "command": "list_sources" })).await
+    call_python(app, BOOK_SOURCES_ENGINE, json!({ "command": "list_sources" })).await
 }
 
 #[tauri::command]
 pub async fn book_source_repair_settings(app: AppHandle) -> Result<Value, String> { // 读取本次修复的模型与端点。
-    super::call_python(app, BOOK_SOURCES_ENGINE, json!({ "command": "book_source_repair_settings" })).await // 设置读取无需模型调用。
+    call_python(app, BOOK_SOURCES_ENGINE, json!({ "command": "book_source_repair_settings" })).await // 设置读取无需模型调用。
 } // 保持书源窗口对模型路由的只读访问。
 
 #[tauri::command]
@@ -102,7 +91,7 @@ pub async fn import_book_sources(
     auto_repair: Option<bool>, // 仅本次动作开启自动修复。
     approved_profile: Option<Value>, // 绑定到界面展示的引擎，防止静默更换。
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({ // 传递明确选择的导入方式。
@@ -119,7 +108,7 @@ pub async fn configure_book_source(
     app: AppHandle,
     input: ConfigureSourceInput,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({
@@ -136,7 +125,7 @@ pub async fn configure_book_source(
 
 #[tauri::command]
 pub async fn delete_book_source(app: AppHandle, source_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({ "command": "delete_source", "source_id": source_id }),
@@ -151,7 +140,7 @@ pub async fn search_book_sources(
     page: Option<u32>,
     source_id: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({
@@ -166,7 +155,7 @@ pub async fn search_book_sources(
 
 #[tauri::command]
 pub async fn list_source_explore(app: AppHandle, source_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({ "command": "list_explore", "source_id": source_id }),
@@ -181,7 +170,7 @@ pub async fn fetch_source_explore(
     url_template: String,
     page: Option<u32>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({
@@ -196,7 +185,7 @@ pub async fn fetch_source_explore(
 
 #[tauri::command]
 pub async fn list_book_subscriptions(app: AppHandle) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({ "command": "list_subscriptions" }),
@@ -206,7 +195,7 @@ pub async fn list_book_subscriptions(app: AppHandle) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn delete_book_subscription(app: AppHandle, sub_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_SOURCES_ENGINE,
         json!({ "command": "delete_subscription", "sub_id": sub_id }),
@@ -276,14 +265,14 @@ pub fn start_book_sync(app: AppHandle, input: SyncStartInput) -> Result<u64, Str
 }
 
 fn run_sync_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String> {
-    let mut bytes = serde_json::to_vec(&payload).map_err(|_| super::PROCESS_ERROR)?;
+    let mut bytes = serde_json::to_vec(&payload).map_err(|_| PROCESS_ERROR)?;
     bytes.push(b'\n');
     let mut child = spawn_worker(app, BOOK_SOURCES_ENGINE, TaskSpec { kind: "book_sync", label: "书源下载与追更", payload: &payload, legacy_job: Some(job_id) })?;
-    let mut stdin = child.stdin.take().ok_or(super::PROCESS_ERROR)?;
+    let mut stdin = child.stdin.take().ok_or(PROCESS_ERROR)?;
     if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
         drop(stdin);
         let _ = child.wait();
-        return Err(super::PROCESS_ERROR.into());
+        return Err(PROCESS_ERROR.into());
     }
     let state = app.state::<BookSyncJobs>();
     {
@@ -294,10 +283,10 @@ fn run_sync_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, S
             }
         }
     }
-    let stdout = child.stdout.take().ok_or(super::PROCESS_ERROR)?;
+    let stdout = child.stdout.take().ok_or(PROCESS_ERROR)?;
     let mut final_reply = None;
     for line in BufReader::new(stdout).lines() {
-        let line = line.map_err(|_| super::PROCESS_ERROR)?;
+        let line = line.map_err(|_| PROCESS_ERROR)?;
         if line.trim().is_empty() {
             continue;
         }
@@ -336,12 +325,9 @@ fn run_sync_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, S
     }
     let status = child.wait().map_err(|error| error.to_string())?;
     if !status.success() {
-        return Err(super::PROCESS_ERROR.into());
+        return Err(PROCESS_ERROR.into());
     }
-    match final_reply.ok_or(super::PROCESS_ERROR)? {
-        super::EngineReply::Success { data } => Ok(data),
-        super::EngineReply::Failure { error } => Err(error),
-    }
+    final_reply.ok_or(PROCESS_ERROR)?.into_result()
 }
 
 #[tauri::command]

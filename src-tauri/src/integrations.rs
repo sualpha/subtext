@@ -1,13 +1,8 @@
+use crate::python::bundles::SETTINGS_ENGINE;
+use crate::python::{call_python, run_python, PROCESS_ERROR};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::AppHandle;
-
-const SETTINGS_ENGINE: &str = concat!(
-    include_str!("../../backend/research/historical_search.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\nmain()\n",
-);
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,7 +15,7 @@ pub enum Provider {
 
 #[tauri::command]
 pub async fn load_engine_settings(app: AppHandle) -> Result<Value, String> {
-    let settings = super::call_python(
+    let settings = call_python(
         app.clone(),
         SETTINGS_ENGINE,
         json!({ "command": "preferences" }),
@@ -44,17 +39,17 @@ pub async fn probe_engine(app: AppHandle, provider: Provider) -> Result<Value, S
         })
         .await;
     }
-    super::call_python(app, SETTINGS_ENGINE, json!({ "command": "probe", "provider": provider })).await
+    call_python(app, SETTINGS_ENGINE, json!({ "command": "probe", "provider": provider })).await
 }
 
 #[tauri::command]
 pub async fn start_workbuddy_login(app: AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         super::workbuddy::ensure_started(&app)?;
-        super::run_python(&app, SETTINGS_ENGINE, json!({ "command": "workbuddy_login" }))
+        run_python(&app, SETTINGS_ENGINE, json!({ "command": "workbuddy_login" }))
     })
     .await
-    .map_err(|_| super::PROCESS_ERROR)?
+    .map_err(|_| PROCESS_ERROR)?
 }
 
 #[tauri::command]
@@ -64,7 +59,7 @@ pub async fn end_workbuddy_login(app: AppHandle) -> Result<Value, String> {
         let _ = super::workbuddy::ensure_started(&app_wb);
     })
     .await;
-    super::call_python(app, SETTINGS_ENGINE, json!({ "command": "workbuddy_logout" })).await
+    call_python(app, SETTINGS_ENGINE, json!({ "command": "workbuddy_logout" })).await
 }
 
 #[tauri::command]
@@ -74,7 +69,7 @@ pub async fn save_engine_settings(
     model: Option<String>,
     effort: Option<String>,
 ) -> Result<Value, String> {
-    let result = super::call_python(
+    let result = call_python(
         app.clone(),
         SETTINGS_ENGINE,
         json!({ "command": "save", "provider": provider, "model": model, "effort": effort }),
@@ -85,12 +80,12 @@ pub async fn save_engine_settings(
 
 #[tauri::command]
 pub async fn load_ai_usage(app: AppHandle) -> Result<Value, String> {
-    super::call_python(app, SETTINGS_ENGINE, json!({ "command": "usage_summary" })).await
+    call_python(app, SETTINGS_ENGINE, json!({ "command": "usage_summary" })).await
 }
 
 #[tauri::command]
 pub async fn load_document_ai_usage(app: AppHandle, document_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SETTINGS_ENGINE,
         json!({ "command": "document_usage_summary", "document_id": document_id }),
@@ -109,7 +104,7 @@ pub struct CompatConfigInput {
 
 #[tauri::command]
 pub async fn load_compat_config(app: AppHandle) -> Result<Value, String> {
-    super::call_python(app, SETTINGS_ENGINE, json!({ "command": "read_compat" })).await
+    call_python(app, SETTINGS_ENGINE, json!({ "command": "read_compat" })).await
 }
 
 #[tauri::command]
@@ -117,7 +112,7 @@ pub async fn save_compat_config(
     app: AppHandle,
     config: CompatConfigInput,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SETTINGS_ENGINE,
         json!({
@@ -133,12 +128,12 @@ pub async fn save_compat_config(
 
 #[tauri::command]
 pub async fn load_task_routing(app: AppHandle) -> Result<Value, String> {
-    super::call_python(app, SETTINGS_ENGINE, json!({ "command": "read_task_routing" })).await
+    call_python(app, SETTINGS_ENGINE, json!({ "command": "read_task_routing" })).await
 }
 
 #[tauri::command]
 pub async fn save_task_routing(app: AppHandle, routing: Value) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SETTINGS_ENGINE,
         json!({ "command": "save_task_routing", "routing": routing }),
@@ -157,7 +152,7 @@ pub struct FactSearchConfigInput {
 
 #[tauri::command]
 pub async fn load_fact_search_config(app: AppHandle) -> Result<Value, String> {
-    super::call_python(app, SETTINGS_ENGINE, json!({ "command": "read_fact_search" })).await
+    call_python(app, SETTINGS_ENGINE, json!({ "command": "read_fact_search" })).await
 }
 
 #[tauri::command]
@@ -165,7 +160,7 @@ pub async fn save_fact_search_config(
     app: AppHandle,
     config: FactSearchConfigInput,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SETTINGS_ENGINE,
         json!({
@@ -185,7 +180,7 @@ pub async fn test_fact_search_config(
     provider: Option<String>,
     base_url: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SETTINGS_ENGINE,
         json!({

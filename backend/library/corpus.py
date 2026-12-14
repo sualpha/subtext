@@ -11,6 +11,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -18,21 +19,16 @@ from xml.parsers import expat  # 用于识别书内目录的文档类型声明�
 from zipfile import BadZipFile, ZipFile
 from zlib import error as CompressionError
 
-if "compute_book_profile" not in globals():
-    try:
-        from book_profiler import (
-            PROFILE_GENRE_LABELS,
-            PROFILE_SHORT_LABELS,
-            compute_book_profile,
-            resolve_graph_mode,
-            set_book_genre,
-        )
-    except ImportError:
-        PROFILE_GENRE_LABELS = {}
-        PROFILE_SHORT_LABELS = {}
-        compute_book_profile = None
-        resolve_graph_mode = None
-        set_book_genre = None
+from book_spine import ensure_book_spine
+from chapter_headings import has_custom_chapter_catalog, iter_txt_chapter_headings
+
+from book_profiler import (
+    PROFILE_GENRE_LABELS,
+    PROFILE_SHORT_LABELS,
+    compute_book_profile,
+    resolve_graph_mode,
+    set_book_genre,
+)
 
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -47,7 +43,6 @@ PAGE_LENGTH = 6_000
 SEARCH_LIMIT = 50
 SUMMARY_FIELDS = "document_id, title, filename, encoding, char_count, imported_at"
 FORMATS = {".txt": "txt", ".md": "markdown", ".markdown": "markdown", ".epub": "epub"}
-TXT_CHAPTER = re.compile(r"第[0-9０-９零〇一二三四五六七八九十百千万两]+[章节回卷部篇幕].*")
 ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
 SETEXT_HEADING = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 MARKDOWN_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
@@ -58,6 +53,8 @@ class CorpusError(Exception):
 
 
 def plain_chapters(text, *, markdown):
+    if not markdown:
+        return list(islice(iter_txt_chapter_headings(text), MAX_CHAPTERS + 1))
     chapters = []
     offset = 0
     previous = None
@@ -66,29 +63,25 @@ def plain_chapters(text, *, markdown):
         start = offset
         offset += len(line) + 1
         title = line.strip()
-        if not markdown:
-            if len(title) <= 120 and TXT_CHAPTER.fullmatch(title):
-                chapters.append((start, title, 1))
-        else:
-            marker = MARKDOWN_FENCE.match(line)
-            atx = ATX_HEADING.match(line)
-            setext = SETEXT_HEADING.match(line)
-            if fence:
-                if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                    fence = None
-            elif marker:
-                fence = marker[1]
-            elif atx:
-                heading = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", atx[2]).strip()
-                if heading:
-                    chapters.append((start, heading[:120], len(atx[1])))
-            elif setext:
-                if previous:
-                    chapters.append((*previous, 1 if setext[1].startswith("=") else 2))
-            elif title and not line.startswith(("    ", "\t")) and len(title) <= 120:
-                previous = (start, title)
-                continue
-            previous = None
+        marker = MARKDOWN_FENCE.match(line)
+        atx = ATX_HEADING.match(line)
+        setext = SETEXT_HEADING.match(line)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        elif atx:
+            heading = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", atx[2]).strip()
+            if heading:
+                chapters.append((start, heading[:120], len(atx[1])))
+        elif setext:
+            if previous:
+                chapters.append((*previous, 1 if setext[1].startswith("=") else 2))
+        elif title and not line.startswith(("    ", "\t")) and len(title) <= 120:
+            previous = (start, title)
+            continue
+        previous = None
         if len(chapters) > MAX_CHAPTERS:
             break
     return chapters
@@ -404,6 +397,11 @@ def open_library(path):
                     PRIMARY KEY (document_id, start_offset)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS document_catalog_overrides (
+                    document_id TEXT PRIMARY KEY REFERENCES source_documents(document_id) ON DELETE CASCADE
+                )
+            """)
             # 单独保存 EPUB 目录树，允许多个目录标签指向同一原文位置。
             db.execute("""
                 CREATE TABLE IF NOT EXISTS epub_navigation (
@@ -571,6 +569,7 @@ def import_document(db, path, expected_hash=None, *, companion_upload=False):
             if navigation is not None:  # 与新快照目录同时保存导航树。
                 save_epub_navigation(db, document_id, navigation)  # 写入派生数据，不改动原文字节。
         document = find_imported_file(db, path.name, original_hash)
+    ensure_book_spine(db, document["document_id"])
     return {"document": document_summary(document, db, allow_write=True), "reused": inserted.rowcount == 0}
 
 
@@ -608,7 +607,7 @@ def read_catalog_entries(db, document_id, filename, full_text=None):  # 阅读�
         SELECT start_offset, title, level FROM document_chapters
         WHERE document_id = ? ORDER BY start_offset
     """, (document_id,)).fetchall()  # 绑定当前作品快照标识。
-    if not chapters and FORMATS[Path(filename).suffix.lower()] == "txt":
+    if not chapters and FORMATS[Path(filename).suffix.lower()] == "txt" and not has_custom_chapter_catalog(db, document_id):
         # 早期 TXT 快照没有目录索引，可直接从原有正文重建。
         if full_text is None:  # 阅读页按需读取正文，导读复用已经加载的快照。
             full_text = db.execute(  # 通过快照主键读取正文。
@@ -674,6 +673,7 @@ def read_page(db, document_id, start_offset, include_catalog=False):
         "text": row["text"],
     }
     if include_catalog:
+        ensure_book_spine(db, document_id)
         page["catalog"] = make_catalog(db, document_id, row["filename"])
     return page
 
@@ -716,7 +716,8 @@ def rebuild_catalog(db, document_id, pattern=None):
     text = row["normalized_text"]
     fmt = FORMATS[Path(row["filename"]).suffix.lower()]  # 重建规则取决于原始文件格式。
     navigation = None  # 使用自定义规则时移除旧的内置导航投影。
-    if pattern is not None and str(pattern).strip():
+    custom_pattern = pattern is not None and bool(str(pattern).strip())
+    if custom_pattern:
         raw_pattern = str(pattern).strip()
         if len(raw_pattern) > 120:
             raise CorpusError("自定义分章表达式长度不能超过 120 个字符。")
@@ -747,6 +748,10 @@ def rebuild_catalog(db, document_id, pattern=None):
             "INSERT INTO document_chapters (document_id, start_offset, title, level) VALUES (?, ?, ?, ?)",
             ((document_id, *chapter) for chapter in chapters),
         )
+        if custom_pattern:
+            db.execute("INSERT OR IGNORE INTO document_catalog_overrides VALUES (?)", (document_id,))
+        else:
+            db.execute("DELETE FROM document_catalog_overrides WHERE document_id = ?", (document_id,))
         if fmt == "epub":  # 在单次事务内同步展示目录和依赖的正文范围。
             save_epub_navigation(db, document_id, navigation)  # 支持在书内目录和自定义目录之间切换。
     return catalog_from_chapters(chapters, navigation)  # 阅读页立即采用新目录。
@@ -785,6 +790,7 @@ def delete_document(db, document_id):
         "knowledge_assertions",
         "knowledge_assessments",
         "knowledge_entities",
+        "book_spines",
         "knowledge_scan_ranges",
         "knowledge_graph_blueprints",
         "knowledge_chapter_signals",
@@ -871,5 +877,5 @@ def corpus_main():
     print(json.dumps(result, ensure_ascii=True))
 
 
-if __name__ == "__main__" and not globals().get("_SUBTEXT_CORPUS_LIBRARY_ONLY"):  # 被其他引擎嵌入时只加载原文接口。
+if __name__ == "__main__":
     corpus_main()

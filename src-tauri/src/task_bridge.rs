@@ -1,8 +1,13 @@
+mod worker;
+pub(crate) use worker::{run_worker, start_interactive};
+
+use crate::python::bundles::ROUTER;
+use crate::python::{spawn_python, spawn_python_with_endpoint};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{self, BufRead, BufReader, Cursor, Read, Write},
     process::{Child, ChildStdin, ChildStdout},
     sync::{mpsc, Arc, Mutex},
@@ -12,10 +17,6 @@ use std::{
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
-const ROUTER: &str = concat!(
-    include_str!("../../backend/core/agent_task_schema.py"), "\n",
-    include_str!("../../backend/core/agent_router.py"),
-);
 const ROUTER_ERROR: &str = "本地任务调度器不可用。";
 const ROUTER_INTERRUPTED: &str = "本地任务调度器已中断，请在任务中心查看。";
 
@@ -86,7 +87,7 @@ impl Wire {
                         }
                     }
                 }
-                "exit" | "error" | "need_script" | "duplicate" => {
+                "exit" | "error" | "duplicate" => {
                     if let Some(route) = routes.workers.remove(id) {
                         let result = match kind {
                             "exit" if frame["code"] != 0 && frame["reason"] == "watchdog_stall" =>
@@ -107,7 +108,6 @@ impl Wire {
 struct RouterClient {
     child: Child,
     wire: Arc<Wire>,
-    scripts: HashSet<String>,
 }
 
 impl RouterClient {
@@ -115,7 +115,7 @@ impl RouterClient {
         let mut token = [0u8; 32];
         getrandom::fill(&mut token).map_err(|_| ROUTER_ERROR)?;
         let token: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut child = super::spawn_python_with_endpoint(app, ROUTER, None)?;
+        let mut child = spawn_python_with_endpoint(app, ROUTER, None)?;
         let Some(input) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -148,8 +148,8 @@ impl RouterClient {
             }
             reader_wire.fail_routes();
         });
-        let mut client = Self { child, wire, scripts: HashSet::new() };
-        if client.wire.send(json!({"op":"hello", "protocol":1, "bootstrap":super::ENGINE_BOOTSTRAP, "notify":true})).is_err()
+        let mut client = Self { child, wire };
+        if client.wire.send(json!({"op":"hello", "protocol":1, "notify":true})).is_err()
             || started.recv_timeout(Duration::from_secs(12)).is_err()
         {
             let _ = client.child.kill();
@@ -164,17 +164,7 @@ impl RouterClient {
             && self.wire.routes.lock().is_ok_and(|routes| !routes.closed)
     }
 
-    fn cache_script(&mut self, script: &str) -> Result<String, String> {
-        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
-        if !self.scripts.contains(&digest) {
-            self.wire.send(json!({"op":"script", "sha256":digest, "source":script})).map_err(|_| ROUTER_ERROR)?;
-            self.scripts.insert(digest.clone());
-        }
-        Ok(digest)
-    }
-
-    fn spawn(&mut self, app: &AppHandle, script: &str, spec: TaskSpec<'_>) -> Result<WorkerHandle, String> {
-        let digest = self.cache_script(script)?;
+    fn spawn(&mut self, app: &AppHandle, engine: &str, spec: TaskSpec<'_>) -> Result<WorkerHandle, String> {
         let id = Uuid::new_v4().to_string();
         let (output, reader) = mpsc::channel();
         let (exit, exited) = mpsc::channel();
@@ -197,7 +187,7 @@ impl RouterClient {
         }));
         let env = endpoint.map(|e| json!({"workbuddy_socket":e.socket_path, "workbuddy_token":e.token}));
         if self.wire.send(json!({
-            "op": "spawn", "task_id": id, "task_kind": spec.kind, "script_sha": digest,
+            "op": "spawn", "task_id": id, "task_kind": spec.kind, "engine_key": engine,
             "env": env.unwrap_or_else(|| json!({})),
             "meta": {"document_id":document, "label":label, "idempotency_key":key,
                 "resume":spec.resume_payload(), "send_grant":grant, "document_ids":spec.payload["document_ids"], "parent_id":spec.payload["resume_task_id"]}
@@ -306,39 +296,20 @@ impl TaskSpec<'_> {
     }
 }
 
-pub fn spawn_worker(app: &AppHandle, script: &'static str, spec: TaskSpec<'_>) -> Result<WorkerHandle, String> {
+pub fn spawn_worker(app: &AppHandle, engine: &'static str, spec: TaskSpec<'_>) -> Result<WorkerHandle, String> {
     if enabled() {
         let state = app.state::<TaskBridge>();
         let mut state = state.0.lock().map_err(|_| ROUTER_ERROR)?;
         if let Some(router) = state.connect(app) {
-            return router.spawn(app, script, spec);
+            return router.spawn(app, engine, spec);
         }
     }
-    let mut child = super::spawn_python(app, script)?;
+    let mut child = spawn_python(app, engine)?;
     Ok(WorkerHandle {
         stdin: child.stdin.take().map(WorkerStdin::Direct),
         stdout: child.stdout.take().map(WorkerStdout::Direct),
         process: WorkerProcess::Direct(child),
     })
-}
-
-pub(crate) fn run_worker(app: &AppHandle, script: &'static str, spec: TaskSpec<'_>) -> Result<Value, String> {
-    let bytes = serde_json::to_vec(spec.payload).map_err(|_| super::PROCESS_ERROR)?;
-    let mut worker = spawn_worker(app, script, spec)?;
-    let mut input = worker.stdin.take().ok_or(super::PROCESS_ERROR)?;
-    input.write_all(&bytes).map_err(|_| super::PROCESS_ERROR)?;
-    drop(input);
-    finish_worker(worker)
-}
-
-pub(crate) fn finish_worker(mut worker: WorkerHandle) -> Result<Value, String> {
-    let mut bytes = Vec::new();
-    worker.stdout.take().ok_or(super::PROCESS_ERROR)?.read_to_end(&mut bytes).map_err(|_| super::PROCESS_ERROR)?;
-    if !worker.wait().map_err(|error| error.to_string())?.success() { return Err(super::PROCESS_ERROR.into()); }
-    match serde_json::from_slice(&bytes).map_err(|_| super::PROCESS_ERROR)? {
-        super::EngineReply::Success { data } => Ok(data),
-        super::EngineReply::Failure { error } => Err(error),
-    }
 }
 
 pub enum WorkerStdin {
@@ -509,9 +480,7 @@ pub(crate) fn local_event(app: &AppHandle, kind: &'static str, payload: Value) {
             let bridge = app.state::<TaskBridge>();
             let decision = bridge.0.lock().ok().and_then(|mut state| {
                 let router = state.connect(&app)?;
-                let precompute: Option<Value> = None;
-                router.request(json!({"op":"event", "type":kind, "payload":payload,
-                    "precompute_script":precompute})).ok()
+                router.request(json!({"op":"event", "type":kind, "payload":payload})).ok()
             });
             decision
         } else { None };
@@ -567,7 +536,7 @@ mod tests {
 
     #[test]
     fn routed_input_drop_sends_close_frame() {
-        let executable = crate::resolve_python_executable(std::env::var_os("SUBTEXT_PYTHON"), None);
+        let executable = crate::python::resolve_python_executable(std::env::var_os("SUBTEXT_PYTHON"), None);
         let mut child = Command::new(executable)
             .args(["-I", "-X", "utf8", "-c", "import sys; print(sys.stdin.readline(), end='')"])
             .stdin(Stdio::piped())

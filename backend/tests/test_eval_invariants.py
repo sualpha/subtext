@@ -12,10 +12,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import corpus
-import curated_bundle_tool as cbt
 import engine_settings as engine
 import global_research as gr
-import knowledge_engine as ke
 import research_sessions as rs
 import semantic_index as sem
 import wiki_topics as wt
@@ -135,61 +133,10 @@ class EvalInvariantsAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             sem.save_embedding_config(db, "local_bge")
             self.assertTrue(sem.semantic_search(db, self.doc_a, "铜炉")["results"])
 
-    def test_T05_T06_grounding_closure_same_source_dedup_and_stale_assessment_rejection(self):
-        """T05 / T06 / INV-10 / INV-13 / INV-14：拦截循环自证、同源重复计权与陈旧评估提交。"""
-        # T05: A 仅由 B 支持、B 仅由 A 支持（无原始接地）必须被拦截；C 有原文接地、D 由 C 支持则合法。
-        grounded = ke.validate_grounding_closure([
-            {"id": "A", "grounded": False, "supports_from": ["B"]},
-            {"id": "B", "grounded": False, "supports_from": ["A"]},
-            {"id": "C", "grounded": True, "supports_from": []},
-            {"id": "D", "grounded": False, "supports_from": ["C"]},
-        ])
-        self.assertEqual(grounded, {"C", "D"})
-        self.assertNotIn("A", grounded)
-        self.assertNotIn("B", grounded)
 
-        # T05: 同源证据去重。
-        deduped = ke.deduplicate_evidence_anchors([
-            {"start_offset": 10, "end_offset": 20, "quote_hash": "abc"},
-            {"start_offset": 10, "end_offset": 20, "quote_hash": "abc"},
-            {"start_offset": 30, "end_offset": 40, "quote_hash": "def"},
-        ])
-        self.assertEqual(len(deduped), 2)
-
-        # T06: 评估绑定旧快照哈希时拒绝提交。
-        with closing(corpus.open_library(self.db_path)) as db:
-            with self.assertRaisesRegex(ke.KnowledgeError, "陈旧评估"):
-                ke.commit_knowledge_proposal(
-                    db, self.doc_a,
-                    {"entities": [{"name": "林知远", "facts": [{"claim_type": "explicit_fact", "content": "望雪", "quote": "林知远站在长廊下"}]}]},
-                    source_kind="private_on_demand", coverage_label="测试",
-                    scope_start=0, scope_end=len(self.text_a),
-                    license_note="测试", provider="codex",
-                    expected_snapshot_hash="0" * 64,
-                )
-
-    def test_T08_T14_T20_version_isolation_task_routing_without_silent_cloud_fallback(self):
+    def test_T14_T20_version_isolation_task_routing_without_silent_cloud_fallback(self):
         """T08 / T14 / T20 / INV-03 / INV-04：同名角色跨版本隔离；任务路由失败不静默降级至云端模型。"""
         with closing(corpus.open_library(self.db_path)) as db:
-            # T08: 两个版本中都有「林知远」，各自独立实体，互不串扰。
-            ke.commit_knowledge_proposal(
-                db, self.doc_a,
-                {"entities": [{"name": "林知远", "facts": [{"claim_type": "attribution", "content": "自称从未去过江南", "attribution": "林知远", "quote": "我从未去过江南。"}]}]},
-                source_kind="private_on_demand", coverage_label="甲版",
-                scope_start=0, scope_end=len(self.text_a), license_note="测试", provider="codex",
-            )
-            ke.commit_knowledge_proposal(
-                db, self.doc_b,
-                {"entities": [{"name": "林知远", "facts": [{"claim_type": "explicit_fact", "content": "在江南画舫独酌", "quote": "林知远在江南画舫独酌"}]}]},
-                source_kind="private_on_demand", coverage_label="乙版",
-                scope_start=0, scope_end=len(self.text_b), license_note="测试", provider="codex",
-            )
-            world_a = ke.get_narrative_world(db, self.doc_a)
-            world_b = ke.get_narrative_world(db, self.doc_b)
-            self.assertNotEqual(world_a["entities"][0]["entity_id"], world_b["entities"][0]["entity_id"])
-            self.assertEqual(world_a["entities"][0]["facts"][0]["claim_type"], "attribution")
-            self.assertEqual(world_b["entities"][0]["facts"][0]["claim_type"], "explicit_fact")
-
             # T14: 不同版本会话严格隔离。
             s_a = rs.create_session(db, self.doc_a, title="甲版会话")
             s_b = rs.create_session(db, self.doc_b, title="乙版会话")
@@ -346,70 +293,6 @@ class EvalInvariantsAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("混合检索", p_hybrid["coverage_note"])
                 self.assertTrue(any("原文相似度检索" in ex["reason"] for ex in p_hybrid["excerpts"]))  # 验证召回来源的显示名称。
 
-    def test_T13_curated_bundle_tool_build_verify_and_tamper_rejection(self):
-        """T13 / FR-01 / ARCH §7.1：精选知识包打包、SHA-256 锚点校验、统一提交与篡改拦截。"""
-        draft_path = self.root / "draft.json"
-        bundle_path = self.root / "curated.json"
-        draft = {
-            "entities": [{
-                "name": "林知远",
-                "aliases": ["知远"],
-                "role_summary": "主线人物",
-                "facts": [{
-                    "claim_type": "attribution",
-                    "content": "对周明自称从未去过江南",
-                    "attribution": "林知远",
-                    "quote": "我从未去过江南。",
-                }],
-            }],
-            "relationships": [{
-                "source_name": "林知远",
-                "target_name": "周明",
-                "relation_kind": "cooccurrence",
-                "label": "长廊对话",
-                "claim_type": "explicit_fact",
-                "content": "两人在长廊下交谈",
-                "quote": "林知远站在长廊下，对周明说",
-            }],
-            "events": [{
-                "title": "梦中铜炉裂开",
-                "summary": "林知远夜里梦见旧铜炉裂开",
-                "event_kind": "dream",
-                "participants": ["林知远"],
-                "story_order_hint": 1,
-                "quote": "夜里林知远梦见旧铜炉裂开。",
-            }],
-        }
-        draft_path.write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
-
-        built = cbt.build_curated_bundle(
-            self.book_a, draft_path, bundle_path,
-            source_edition="测试精校底本 v1", license_note="CC0 测试样本",
-        )
-        self.assertEqual(built["expected_text_hash"], self.hash_a)
-        self.assertEqual(built["grounded_count"], 3)
-
-        verified = cbt.verify_curated_bundle(self.book_a, bundle_path)
-        self.assertTrue(verified["verified"])
-        self.assertEqual(verified["anchors_verified"], 3)
-
-        # 通过 Knowledge Engine 统一提交成功。
-        with closing(corpus.open_library(self.db_path)) as db:
-            receipt = ke.import_curated_bundle(db, self.doc_a, bundle_path)
-            self.assertEqual(receipt["grounded_count"], 3)
-            world = ke.get_narrative_world(db, self.doc_a)
-            self.assertEqual(world["events"][0]["event_kind"], "dream")
-
-            # 跨底本导入（doc_b 哈希不匹配）必须拒绝。
-            with self.assertRaisesRegex(ke.KnowledgeError, "SHA-256"):
-                ke.import_curated_bundle(db, self.doc_b, bundle_path)
-
-        # 篡改引文哈希后 verify_curated_bundle 必须失败。
-        tampered = json.loads(bundle_path.read_text(encoding="utf-8"))
-        tampered["entities"][0]["facts"][0]["quote_hash"] = "0" * 64
-        bundle_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
-        with self.assertRaisesRegex(cbt.CuratedBundleError, "quote_hash"):
-            cbt.verify_curated_bundle(self.book_a, bundle_path)
 
     def test_T24_epub_script_stripping_and_short_chinese_exact_search(self):
         """T24 / FR-01 / FR-02：EPUB 剔除脚本样式且支持中文一至二字精确检索定位。"""

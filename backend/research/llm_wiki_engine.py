@@ -13,25 +13,19 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from uuid import uuid4
 
-if "MarkdownExportError" not in globals():
-    from markdown_export import chapter_title_at, markdown_quote, markdown_text
-if "compute_book_profile" not in globals():
-    try:
-        from book_profiler import compute_book_profile
-    except ImportError:
-        compute_book_profile = None
-if "refresh_chapter_semantic_headers" not in globals():
-    try:
-        from semantic_index import refresh_chapter_semantic_headers
-    except ImportError:
-        refresh_chapter_semantic_headers = None
+from agent_runtime import ctl
+from markdown_export import chapter_title_at, markdown_quote, markdown_text, strip_inline_citations
+from book_profiler import compute_book_profile
+from semantic_index import refresh_chapter_semantic_headers
 
 
 LLM_WIKI_PAGE_TYPES = {
     "book_index": "全书总纲",
     "chapter_digest": "章回提要",
+    "volume_digest": "卷级档案",
     "concept": "核心概念",
     "argument_chain": "论证链",
     "person_arc": "人物弧光",
@@ -39,7 +33,7 @@ LLM_WIKI_PAGE_TYPES = {
 }
 
 LLM_WIKI_TIER_LABELS = {
-    "verified": "独立复核已验证",
+    "verified": "已核验原文引文",
     "mixed": "含已验证与导航线索",
     "navigational_candidate": "骨架编译（导航线索）",
 }
@@ -230,6 +224,23 @@ def _lw_merge_anchors(old_anchors, new_anchors):
     return merged[:40]
 
 
+@contextmanager
+def _wiki_page_transaction(db):
+    if not db.in_transaction:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+        return
+    db.execute("SAVEPOINT write_wiki_page")
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK TO write_wiki_page")
+        raise
+    finally:
+        db.execute("RELEASE write_wiki_page")
+
+
 def upsert_llm_wiki_page(
     db,
     document_id,
@@ -254,20 +265,20 @@ def upsert_llm_wiki_page(
     clean_summary = str(summary or "").strip()[:500]
     clean_body = str(markdown_body or "").strip()[:16000]
 
-    existing = db.execute("""
-        SELECT * FROM llm_wiki_pages
-        WHERE document_id = ? AND snapshot_hash = ? AND slug = ?
-    """, (document_id, snapshot_hash, clean_slug)).fetchone()
+    with _wiki_page_transaction(db):
+        existing = db.execute("""
+            SELECT * FROM llm_wiki_pages
+            WHERE document_id = ? AND snapshot_hash = ? AND slug = ?
+        """, (document_id, snapshot_hash, clean_slug)).fetchone()
 
-    if existing is None:
-        page_id = uuid4().hex
-        version = 1
-        final_anchors = _lw_merge_anchors([], anchors)
-        turn_ids = [source_turn_id] if source_turn_id else []
-        final_tier = verification_tier
-        final_summary = clean_summary
-        final_body = clean_body
-        with db:
+        if existing is None:
+            page_id = uuid4().hex
+            version = 1
+            final_anchors = _lw_merge_anchors([], anchors)
+            turn_ids = [source_turn_id] if source_turn_id else []
+            final_tier = verification_tier
+            final_summary = clean_summary
+            final_body = clean_body
             db.execute("""
                 INSERT INTO llm_wiki_pages (
                     page_id, document_id, snapshot_hash, slug, page_type, title,
@@ -290,21 +301,24 @@ def upsert_llm_wiki_page(
                 final_tier, change_note or "初始创建", now,
             ))
             _lw_sync_links(db, document_id, snapshot_hash, clean_slug, final_body)
-    else:
-        page_id = existing["page_id"]
-        version = int(existing["version"]) + 1
-        old_anchors = json.loads(existing["anchors_json"] or "[]")
-        old_turns = json.loads(existing["source_turn_ids_json"] or "[]")
-        if source_turn_id and source_turn_id not in old_turns:
-            old_turns.append(source_turn_id)
-        final_anchors = _lw_merge_anchors(old_anchors, anchors) if merge_existing else _lw_merge_anchors([], anchors)
-        final_tier = _lw_merge_tier(existing["verification_tier"], verification_tier) if merge_existing else verification_tier
-        final_summary = clean_summary or existing["summary"]
-        if merge_existing and existing["markdown_body"] and clean_body and clean_body not in existing["markdown_body"]:
-            final_body = (existing["markdown_body"].rstrip() + "\n\n---\n\n" + clean_body)[:18000]
         else:
-            final_body = clean_body or existing["markdown_body"]
-        with db:
+            page_id = existing["page_id"]
+            if source_turn_id and source_turn_id in json.loads(existing["source_turn_ids_json"] or "[]"):
+                return {"page_id": page_id, "slug": clean_slug, "page_type": clean_type, "title": existing["title"],
+                        "version": existing["version"], "verification_tier": existing["verification_tier"],
+                        "anchor_count": len(json.loads(existing["anchors_json"] or "[]"))}
+            version = int(existing["version"]) + 1
+            old_anchors = json.loads(existing["anchors_json"] or "[]")
+            old_turns = json.loads(existing["source_turn_ids_json"] or "[]")
+            if source_turn_id and source_turn_id not in old_turns:
+                old_turns.append(source_turn_id)
+            final_anchors = _lw_merge_anchors(old_anchors, anchors) if merge_existing else _lw_merge_anchors([], anchors)
+            final_tier = _lw_merge_tier(existing["verification_tier"], verification_tier) if merge_existing else verification_tier
+            final_summary = clean_summary or existing["summary"]
+            if merge_existing and existing["markdown_body"] and clean_body and clean_body not in existing["markdown_body"]:
+                final_body = (existing["markdown_body"].rstrip() + "\n\n---\n\n" + clean_body)[:18000]
+            else:
+                final_body = clean_body or existing["markdown_body"]
             db.execute("""
                 UPDATE llm_wiki_pages
                 SET title = ?, summary = ?, markdown_body = ?, anchors_json = ?,
@@ -327,15 +341,15 @@ def upsert_llm_wiki_page(
             ))
             _lw_sync_links(db, document_id, snapshot_hash, clean_slug, final_body)
 
-    return {
-        "page_id": page_id,
-        "slug": clean_slug,
-        "page_type": clean_type,
-        "title": clean_title,
-        "version": version,
-        "verification_tier": final_tier,
-        "anchor_count": len(final_anchors),
-    }
+        return {
+            "page_id": page_id,
+            "slug": clean_slug,
+            "page_type": clean_type,
+            "title": clean_title,
+            "version": version,
+            "verification_tier": final_tier,
+            "anchor_count": len(final_anchors),
+        }
 
 
 def _lw_sync_links(db, document_id, snapshot_hash, from_slug, markdown_body):
@@ -623,7 +637,7 @@ LLM_WIKI_COMPILE_SCHEMA = _lw_structured_schema({
 LLM_WIKI_COMPILE_PROMPT = (
     "你是 Subtext 的 LLM-Wiki 复利知识编译员，负责将原著章节编译为高度结构化、可交叉互链且每条观点绑定逐字原文的 Wiki 知识页。\n"
     "要求：\n"
-    "1) 先提炼本章 chapter_summary（100-220 字）与 chapter_body（核心推进/论点结构，可用 [[concept/概念名]] 等双向链接标记关联）。\n"
+    "1) 先提炼本章 chapter_summary（约 120 字）与 chapter_body（核心推进/论点结构，可用 [[concept/概念名]] 等双向链接标记关联）。\n"
     "2) 提炼本章最核心的 1～4 个可跨章复用的知识页（knowledge_pages）：\n"
     "   - 哲学/心理学/思想书重点提炼 concept（核心概念定义与辨析）与 argument_chain（核心命题—论据—思想实验—反驳，严格区分作者本人主张与被引述批判的靶子观点！）；\n"
     "   - 人物传记与小说重点提炼 person_arc（人物阶段转折、心理动机）与 motif_thread（核心意象/伏笔线索）。\n"
@@ -828,7 +842,7 @@ async def compile_llm_wiki_chapters(
             except Exception:
                 pass
         all_chapter_links[ch_slug] = f"- [[{ch_slug}|{ci}. {ch['title']}]]：{str(parsed.get('chapter_summary') or '')[:90]}"
-        if control := globals().get("ctl"):
+        if control := ctl:
             control.emit("unit_done", unit_key=f"wiki:ch:{ci}", snapshot_hash=snap,
                          digest=hashlib.sha256(saved_ch["page_id"].encode()).hexdigest(), payload=None)
 
@@ -901,7 +915,7 @@ def writeback_verified_turn_to_wiki(
     *,
     profile=None,
 ):
-    """研究轮次通过独立 Evidence Engine 复核后，自动将已验证断言与原文锚点复利回写至 LLM-Wiki。"""
+    """将本轮通过核验的内容与原文锚点回写至同快照 LLM-Wiki。"""
     work_evidences = [
         ev for ev in (verified_evidences or [])
         if isinstance(ev, dict) and ev.get("source_kind", "work") == "work"
@@ -962,7 +976,7 @@ def writeback_verified_turn_to_wiki(
         markdown_body="\n\n".join(md_parts),
         anchors=anchors,
         verification_tier="verified",
-        change_note=f"独立复核通过自动回写（{len(anchors)} 处原文锚点）",
+        change_note=f"引文核验后自动回写（{len(anchors)} 处原文锚点）",
         source_turn_id=turn_id,
         merge_existing=True,
     )
@@ -976,7 +990,7 @@ def writeback_verified_turn_to_wiki(
         slug="book_index/overview",
         page_type="book_index",
         title=f"《{doc_title}》知识总纲",
-        summary=f"《{doc_title}》LLM-Wiki 复利知识索引（持续沉淀独立复核通过的研究结论）。",
+        summary=f"《{doc_title}》LLM-Wiki 复利知识索引（积累原文引文和研究笔记）。",
         markdown_body=f"### 已验证研究沉淀\n\n{index_entry}",
         anchors=[],
         verification_tier="verified",
@@ -1023,7 +1037,7 @@ def render_llm_wiki_notebook_markdown(db, document_id):
             "",
             f"- 词条标识 · `{detail['slug']}`",
             "",
-            detail["markdown_body"],
+            strip_inline_citations(detail["markdown_body"]),
         ])
         if detail["anchors"]:
             lines.extend(["", "### 绑定原著锚点"])
@@ -1035,3 +1049,105 @@ def render_llm_wiki_notebook_markdown(db, document_id):
                 else:
                     lines.append("  > 原文引文校验未通过或快照已变更，仅保留原坐标记录。")
     return "\n".join(lines) + "\n"
+
+
+def map_digest_cards(db, doc, chapters, names, *, text, volumes=()):
+    """Snapshot-verified cards used as navigation in the book map."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='llm_wiki_pages'").fetchone():
+        return []
+    rows = db.execute("""SELECT slug,title,summary,page_type,anchors_json,verification_tier FROM llm_wiki_pages
+        WHERE document_id=? AND snapshot_hash=? ORDER BY updated_at DESC LIMIT 500""",
+                      (doc.document_id, doc.snapshot_hash)).fetchall()
+    cards = []
+    spans = [(c["body_start"], c["body_end"]) for c in chapters]
+    selected_volumes = set(volumes) | {c["volume"] for c in chapters if c.get("volume")}
+    for row in rows:
+        anchors = [a for a in _lw_verify_anchors(text, json.loads(row["anchors_json"] or "[]"))
+                   if a["verified_against_snapshot"]]
+        matching = [a for a in anchors if any(lo <= a["start_offset"] < a["end_offset"] <= hi for lo, hi in spans)]
+        volume_match = row["page_type"] == "volume_digest" and row["title"] in selected_volumes
+        if not matching and not volume_match and not (names and any(name in row["title"] for name in names) and anchors):
+            continue
+        cards.append({"slug": row["slug"], "title": row["title"], "summary": row["summary"][:150],
+                      "page_type": row["page_type"], "navigation_only": True,
+                      "anchors": [{k: a[k] for k in ("start_offset", "end_offset", "quote_hash")}
+                                  for a in (matching or anchors)[:4]]})
+        if len(cards) == 12:
+            break
+    return cards
+
+
+def save_progressive_cards(db, doc, text, spine, windows, digests, cited, turn_id, *, notes=()):
+    """Write back strictly grounded, extractive navigation after successful delivery."""
+    from book_spine import chapter_at
+    from verifier import anchor_is_exact
+
+    anchors_by_chapter = {}
+    for item in cited:
+        if item.get("document_id") != doc.document_id or not anchor_is_exact(item, text, doc.scope_start, doc.scope_end):
+            continue
+        chapter = chapter_at(spine["chapters"], item["start_offset"])
+        if chapter and item["end_offset"] <= chapter["body_end"] and chapter["discourse_role"] == "main_text":
+            anchors_by_chapter.setdefault(chapter["global_index"], []).append({
+                k: item[k] for k in ("start_offset", "end_offset", "quote_hash", "quote", "claim_type", "attribution")
+            })
+    for window in windows:
+        if window["document_id"] != doc.document_id:
+            continue
+        lo, hi = window["start_offset"], window["end_offset"]
+        chapter = chapter_at(spine["chapters"], lo)
+        if not chapter or chapter["discourse_role"] != "main_text" or lo >= chapter["body_end"]:
+            continue
+        if not anchors_by_chapter.get(chapter["global_index"]):
+            end = min(hi, lo + 120, chapter["body_end"])
+            quote = text[lo:end]
+            anchors_by_chapter[chapter["global_index"]] = [{"start_offset": lo, "end_offset": end,
+                "quote_hash": _lw_sha256(quote), "quote": quote, "claim_type": "structural"}]
+    updated = []
+    volume_links = {}
+    bound = {ev["evidence_id"]: ev for ev in cited if ev.get("document_id") == doc.document_id}
+    by_chapter = {}
+    for note in notes:
+        for eid in note["evidence_ids"]:
+            if eid not in bound:
+                continue
+            ev = bound[eid]
+            chapter = chapter_at(spine["chapters"], ev["start_offset"])
+            if chapter and note.get("observation"):
+                observations = by_chapter.setdefault(chapter["global_index"], [])
+                if note["observation"] not in observations:
+                    observations.append(note["observation"])
+    for index, anchors in sorted(anchors_by_chapter.items())[:80]:
+        chapter = spine["chapters"][index-1]
+        # Subagent summaries are navigation candidates. They inherit no certainty from a valid quote.
+        mapped = digests.get(index, {})
+        summary = str(mapped.get("chapter_summary") or anchors[0]["quote"])[:120]
+        key_objects = [entry["name"] for entry in spine["entities"]
+                       if any(chapter_index == index for chapter_index, _ in entry["chapters"])][:6]
+        alias_notes = ["/".join(pair["names"]) for pair in spine["aliases"] if pair["global_index"] == index][:4]
+        body = [summary]
+        if key_objects:
+            body.append("涉及对象 · " + "、".join(key_objects))
+        if alias_notes:
+            body.append("同章共指线索 · " + "、".join(alias_notes))
+        if by_chapter.get(index):
+            body.extend(["### 本轮对照笔记", *(f"- {note}" for note in by_chapter[index][:4])])
+        slug = f"chapter_digest/offset-{chapter['body_start']}"
+        page = upsert_llm_wiki_page(
+            db, doc.document_id, doc.snapshot_hash, slug=slug, page_type="chapter_digest",
+            title=" › ".join(chapter["path"]), summary=summary, markdown_body="\n\n".join(body),
+            anchors=anchors[:6], verification_tier="navigational_candidate",
+            change_note="研究精读导航", source_turn_id=turn_id, merge_existing=True,
+        )
+        updated.append({"slug": page["slug"], "title": page["title"], "page_type": "chapter_digest"})
+        if chapter["volume"]:
+            volume_links.setdefault(chapter["volume"], []).append((page, anchors[0]))
+    for volume, pages in volume_links.items():
+        slug = "volume_digest/" + _lw_sha256(volume)[:16]
+        body = "\n".join(f"- [[{page['slug']}|{page['title']}]]" for page, _anchor in pages)
+        upsert_llm_wiki_page(db, doc.document_id, doc.snapshot_hash, slug=slug, page_type="volume_digest",
+                             title=volume, summary=f"{volume}的已查章节索引", markdown_body=body,
+                             anchors=[anchor for _page, anchor in pages][:10],
+                             verification_tier="navigational_candidate", change_note="研究精读导航",
+                             source_turn_id=turn_id, merge_existing=True)
+    return updated

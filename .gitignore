@@ -27,3 +27,5 @@ src-tauri/resources/python/
 src-tauri/resources/models/
 src-tauri/resources/lexicon/
 public/fonts/lxgw-wenkai/
+
+/src-tauri/resources/backend/

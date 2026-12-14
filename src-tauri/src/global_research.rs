@@ -1,39 +1,15 @@
-use super::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
+use crate::exports::export_markdown;
+use crate::python::bundles::GLOBAL_ENGINE;
+use crate::python::{call_python, EngineReply, PROCESS_ERROR};
+use crate::task_bridge::{start_interactive, TaskSpec, WorkerStdin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::BufRead,
     sync::Mutex,
 };
 use tauri::{AppHandle, Manager, State};
 
-const GLOBAL_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    include_str!("../../backend/library/semantic_index.py"),
-    "\n",
-    include_str!("../../backend/research/hybrid_long_rag.py"),
-    "\n",
-    include_str!("../../backend/research/harness_context.py"),
-    "\n",
-    include_str!("../../backend/knowledge/llm_wiki_engine.py"),
-    "\n",
-    include_str!("../../backend/research/rlm_runner.py"),
-    "\n",
-    include_str!("../../backend/research/historical_search.py"),
-    "\n",
-    include_str!("../../backend/research/research_harness_spec.py"),
-    "\n",
-    include_str!("../../backend/research/research_harness.py"),
-    "\n",
-    include_str!("../../backend/research/global_research.py"),
-);
 const STATE_ERROR: &str = "分组研究任务状态不可用，请重试。";
 
 #[derive(Deserialize)]
@@ -59,7 +35,7 @@ enum CrossWorkOutput {
         step: crate::research::TraceStep,
     },
     Progress { phase: String },
-    Reply(super::EngineReply),
+    Reply(EngineReply),
 }
 
 struct Job {
@@ -104,7 +80,7 @@ pub async fn list_external_references(
     app: AppHandle,
     document_id: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         GLOBAL_ENGINE,
         json!({ "command": "list_references", "document_id": document_id }),
@@ -157,14 +133,14 @@ fn read_cross_work_output(
     mut report_phase: impl FnMut(String),
     mut report_trace: impl FnMut(crate::research::TraceStep),
     mut report_rlm: impl FnMut(crate::research::RlmProgressEvent),
-) -> Result<super::EngineReply, String> {
+) -> Result<EngineReply, String> {
     let mut reply = None;
     for line in reader.lines() {
-        let line = line.map_err(|_| super::PROCESS_ERROR)?;
+        let line = line.map_err(|_| PROCESS_ERROR)?;
         if reply.is_some() {
-            return Err(super::PROCESS_ERROR.into());
+            return Err(PROCESS_ERROR.into());
         }
-        match serde_json::from_str(&line).map_err(|_| super::PROCESS_ERROR)? {
+        match serde_json::from_str(&line).map_err(|_| PROCESS_ERROR)? {
             CrossWorkOutput::StrategyResolved { .. } => {}
             CrossWorkOutput::RlmProgress { rlm, .. } => report_rlm(rlm),
             CrossWorkOutput::TraceStep { step, .. } => report_trace(step),
@@ -172,14 +148,12 @@ fn read_cross_work_output(
             CrossWorkOutput::Reply(result) => reply = Some(result),
         }
     }
-    reply.ok_or_else(|| super::PROCESS_ERROR.into())
+    reply.ok_or_else(|| PROCESS_ERROR.into())
 }
 
 fn run_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String> {
-    let mut bytes = serde_json::to_vec(&payload).map_err(|_| STATE_ERROR)?;
-    bytes.push(b'\n');
     let state = app.state::<CrossWorkJobs>();
-    let mut child = {
+    let child = {
         let mut jobs = state.0.lock().map_err(|_| STATE_ERROR)?;
         let job = jobs
             .current
@@ -189,61 +163,48 @@ fn run_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String
         if job.cancelled {
             return Err("分组研究任务已取消。".into());
         }
-        let mut child = spawn_worker(app, GLOBAL_ENGINE, TaskSpec { kind: "cross_work", label: "多书联合研究", payload: &payload, legacy_job: Some(job_id) })?;
-        let write = child.stdin.take().ok_or(STATE_ERROR).and_then(|mut pipe| {
-            pipe.write_all(&bytes).map_err(|_| STATE_ERROR)?;
-            job.pipe = Some(pipe);
-            Ok(())
-        });
-        if let Err(error) = write {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.into());
-        }
+        let (child, pipe) = start_interactive(
+            app,
+            GLOBAL_ENGINE,
+            TaskSpec {
+                kind: "cross_work",
+                label: "多书联合研究",
+                payload: &payload,
+                legacy_job: Some(job_id),
+            },
+            STATE_ERROR,
+        )?;
+        job.pipe = Some(pipe);
         child
     };
-    let reply = child
-        .stdout
-        .take()
-        .ok_or_else(|| super::PROCESS_ERROR.into())
-        .and_then(|stdout| {
-            read_cross_work_output(
-                BufReader::new(stdout),
-                |phase| {
-                    if let Ok(mut jobs) = state.0.lock() {
-                        if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
-                            job.phase = phase;
+    child.finish_stream(|reader| {
+        read_cross_work_output(
+            reader,
+            |phase| {
+                if let Ok(mut jobs) = state.0.lock() {
+                    if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
+                        job.phase = phase;
+                    }
+                }
+            },
+            |step| {
+                if let Ok(mut jobs) = state.0.lock() {
+                    if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
+                        if job.trace.len() < 48 {
+                            job.trace.push(step);
                         }
                     }
-                },
-                |step| {
-                    if let Ok(mut jobs) = state.0.lock() {
-                        if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
-                            if job.trace.len() < 48 {
-                                job.trace.push(step);
-                            }
-                        }
+                }
+            },
+            |rlm| {
+                if let Ok(mut jobs) = state.0.lock() {
+                    if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
+                        job.rlm_progress = Some(rlm);
                     }
-                },
-                |rlm| {
-                    if let Ok(mut jobs) = state.0.lock() {
-                        if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
-                            job.rlm_progress = Some(rlm);
-                        }
-                    }
-                },
-            )
-        });
-    if reply.is_err() {
-        let _ = child.kill();
-    }
-    if !child.wait().map_err(|error| error.to_string())?.success() {
-        return Err(super::PROCESS_ERROR.into());
-    }
-    match reply? {
-        super::EngineReply::Success { data } => Ok(data),
-        super::EngineReply::Failure { error } => Err(error),
-    }
+                }
+            },
+        )
+    })
 }
 
 #[tauri::command]
@@ -283,7 +244,7 @@ pub async fn list_cross_work_reports(
     app: AppHandle,
     group_id: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         GLOBAL_ENGINE,
         json!({ "command": "list_reports", "group_id": group_id }),
@@ -293,7 +254,7 @@ pub async fn list_cross_work_reports(
 
 #[tauri::command]
 pub async fn get_cross_work_report(app: AppHandle, report_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         GLOBAL_ENGINE,
         json!({ "command": "get_report", "report_id": report_id }),
@@ -303,7 +264,7 @@ pub async fn get_cross_work_report(app: AppHandle, report_id: String) -> Result<
 
 #[tauri::command]
 pub async fn delete_cross_work_report(app: AppHandle, report_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         GLOBAL_ENGINE,
         json!({ "command": "delete_report", "report_id": report_id }),
@@ -316,7 +277,7 @@ pub async fn export_cross_work_report(
     app: AppHandle,
     report_id: String,
 ) -> Result<Option<Value>, String> {
-    super::export_markdown(
+    export_markdown(
         app,
         "导出分组研究问答报告",
         "分组联合研究",

@@ -1,17 +1,12 @@
+use crate::exports::export_markdown;
+use crate::python::bundles::READING;
+use crate::python::call_python;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
-use crate::call_python;
-
 #[derive(Default)]
 pub(crate) struct PositionWrites(tokio::sync::Mutex<()>);
-
-const READING: &str = concat!(
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/library/reading_state.py"),
-);
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ReadingPreferences {
@@ -222,7 +217,7 @@ pub(crate) async fn export_reading_annotations(
     document_id: String,
     include_quotes: bool,
 ) -> Result<Option<Value>, String> {
-    super::export_markdown(
+    export_markdown(
         app,
         "导出当前版本的批注",
         "批注",

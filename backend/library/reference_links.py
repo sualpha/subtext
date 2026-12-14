@@ -24,18 +24,17 @@ from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 from zlib import error as CompressionError
 
-if "read_catalog_entries" not in globals():
-    from corpus import (
-        MAX_EPUB_TEXT_BYTES,
-        MAX_FILE_BYTES,
-        EpubMetadataTree,
-        epub_check_encryption,
-        epub_member,
-        epub_path,
-        epub_xml,
-        open_library,
-        read_catalog_entries,
-    )
+from corpus import (
+    MAX_EPUB_TEXT_BYTES,
+    MAX_FILE_BYTES,
+    EpubMetadataTree,
+    epub_check_encryption,
+    epub_member,
+    epub_path,
+    epub_xml,
+    open_library,
+    read_catalog_entries,
+)
 
 
 REFERENCE_PARSER_VERSION = 2
@@ -917,5 +916,5 @@ def reference_links_main():
         print(json.dumps({"status": "failure", "error": str(error)}, ensure_ascii=False))
 
 
-if __name__ == "__main__" and not globals().get("_SUBTEXT_DEFER_MAIN"):
+if __name__ == "__main__":
     reference_links_main()

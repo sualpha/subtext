@@ -26,7 +26,7 @@ use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, watch, Semaphore};
 
-use crate::{imports::ImportDrafts, PROCESS_ERROR};
+use crate::{imports::ImportDrafts, python::PROCESS_ERROR};
 
 const DEFAULT_PORT: u16 = 17890;
 const MAX_UPLOAD: usize = 50 * 1024 * 1024;

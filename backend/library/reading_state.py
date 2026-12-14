@@ -7,8 +7,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-if "MarkdownExportError" not in globals():
-    from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
+from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
 
 
 BOOKMARK_PREVIEW_LENGTH = 48

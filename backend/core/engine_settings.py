@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from agent_runtime import agent_model_slot, ctl
 from contextlib import closing, suppress  # 用于跳过无法读取的可选安装登记。
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1389,32 +1390,37 @@ class MeteredModel:
         self.completion_tokens = 0
 
     async def request(self, instructions, payload, schema, *, on_chunk=None):
-        self.model.last_usage = None
+        return await self._request(self.model, instructions, payload, schema, on_chunk=on_chunk)
+
+    async def parallel_request(self, instructions, payload, schema):
+        from copy import copy
+
+        model = copy(self.model)
+        model._wb_session_box = None
+        return await self._request(model, instructions, payload, schema)
+
+    async def _request(self, model, instructions, payload, schema, *, on_chunk=None):
+        model.last_usage = None
         status = "failed"
         try:
-            gate = globals().get("agent_model_slot")
             req_kwargs = {"on_chunk": on_chunk} if on_chunk is not None else {}
-            if gate is None:
-                result = await self.model.request(instructions, payload, schema, **req_kwargs)
-            else:
-                async with gate(self.model):
-                    result = await self.model.request(instructions, payload, schema, **req_kwargs)
+            async with agent_model_slot(model):
+                result = await model.request(instructions, payload, schema, **req_kwargs)
             status = "completed"
             return result
         except asyncio.CancelledError:
             status = "cancelled"
             raise
         finally:
-            tokens = self.model.last_usage or {}
+            tokens = model.last_usage or {}
             prompt = tokens.get("prompt_tokens")
             completion = tokens.get("completion_tokens")
             if prompt is not None or completion is not None:
                 self.tokens_reported = True
                 self.prompt_tokens += prompt or 0
                 self.completion_tokens += completion or 0
-            if control := globals().get("ctl"):
-                if status != "cancelled":
-                    control.emit("usage", prompt_tokens=prompt, completion_tokens=completion)
+            if status != "cancelled":
+                ctl.emit("usage", prompt_tokens=prompt, completion_tokens=completion)
             with closing(sqlite3.connect(self.db_path, timeout=15.0)) as db:
                 record_usage(db, self.model.provider, self.model.model, self.task_kind, 1, status,
                              prompt, completion, document_id=self.document_id)
@@ -1944,15 +1950,8 @@ def main():
                     cfg = read_fact_search_config(db)
                     target_prov = request.get("provider") or cfg["provider"]
                     target_url = request.get("base_url") if request.get("base_url") is not None else cfg["base_url"]
-                    test_fn = globals().get("test_fact_search_provider")
-                    if test_fn is None:
-                        try:
-                            from historical_search import test_fact_search_provider as test_fn
-                        except ImportError:
-                            test_fn = None
-                    if test_fn is None:
-                        raise EngineError("考据搜索测试模块未加载。")
-                    result = test_fn(target_prov, base_url=target_url, api_key=load_fact_search_key())
+                    from historical_search import test_fact_search_provider
+                    result = test_fact_search_provider(target_prov, base_url=target_url, api_key=load_fact_search_key())
                 else:
                     raise EngineError("不支持的设置操作。")
         reply = {"status": "success", "data": result}

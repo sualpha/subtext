@@ -1,18 +1,9 @@
-use super::task_bridge::{run_worker, TaskSpec};
+use crate::python::bundles::SEMANTIC_ENGINE;
+use crate::python::{call_python, PROCESS_ERROR};
+use crate::task_bridge::{run_worker, TaskSpec};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};
 use tauri::{AppHandle, Manager};
-
-const SEMANTIC_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/library/semantic_index.py"),
-    "\nsemantic_main()\n",
-);
 
 enum BuildState {
     Building,
@@ -24,7 +15,7 @@ pub(crate) struct SemanticJobs(Mutex<HashMap<String, BuildState>>);
 
 fn begin_build(app: &AppHandle, document_id: &str) -> Result<bool, String> {
     let state = app.state::<SemanticJobs>();
-    let mut jobs = state.0.lock().map_err(|_| super::PROCESS_ERROR)?;
+    let mut jobs = state.0.lock().map_err(|_| PROCESS_ERROR)?;
     if matches!(jobs.get(document_id), Some(BuildState::Building)) {
         return Ok(false);
     }
@@ -71,7 +62,7 @@ pub(crate) fn restore_without_index_writes(
     restore: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
     let state = app.state::<SemanticJobs>();
-    let mut jobs = state.0.lock().map_err(|_| super::PROCESS_ERROR)?;
+    let mut jobs = state.0.lock().map_err(|_| PROCESS_ERROR)?;
     if jobs.values().any(|status| matches!(status, BuildState::Building)) {
         return Err("检索索引正在写入，请等待构建结束后重试恢复。".into()); // 涵盖两种索引。
     }
@@ -84,7 +75,7 @@ pub(crate) fn restore_without_index_writes(
 
 #[tauri::command]
 pub async fn load_embedding_config(app: AppHandle) -> Result<Value, String> {
-    super::call_python(app, SEMANTIC_ENGINE, json!({ "command": "read_config" })).await
+    call_python(app, SEMANTIC_ENGINE, json!({ "command": "read_config" })).await
 }
 
 #[tauri::command]
@@ -93,7 +84,7 @@ pub async fn save_embedding_config(
     backend: String,
     model: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SEMANTIC_ENGINE,
         json!({ "command": "save_config", "backend": backend, "model": model }),
@@ -103,14 +94,14 @@ pub async fn save_embedding_config(
 
 #[tauri::command]
 pub async fn semantic_index_status(app: AppHandle, document_id: String) -> Result<Value, String> {
-    let mut status = super::call_python(
+    let mut status = call_python(
         app.clone(),
         SEMANTIC_ENGINE,
         json!({ "command": "status", "document_id": document_id }),
     )
     .await?;
     let state = app.state::<SemanticJobs>();
-    let jobs = state.0.lock().map_err(|_| super::PROCESS_ERROR)?;
+    let jobs = state.0.lock().map_err(|_| PROCESS_ERROR)?;
     match jobs.get(&document_id) {
         Some(BuildState::Building) => status["building"] = json!(true),
         Some(BuildState::Failed { error, retry_local }) => {
@@ -140,7 +131,7 @@ pub async fn build_semantic_index(
         run_worker(&worker_app, SEMANTIC_ENGINE, TaskSpec {
             kind: "semantic_index", label: "检索索引构建", payload: &payload, legacy_job: None, // 手动构建使用当前配置的索引类型。
         })
-    }).await.unwrap_or_else(|_| Err(super::PROCESS_ERROR.into()));
+    }).await.unwrap_or_else(|_| Err(PROCESS_ERROR.into()));
     finish_build(&app, &document_id, &result, false);
     result
 }
@@ -153,7 +144,7 @@ pub async fn semantic_search_document(
     limit: Option<u32>,
     expected_external_endpoint: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         SEMANTIC_ENGINE,
         json!({

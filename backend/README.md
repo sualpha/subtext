@@ -1,20 +1,35 @@
-# Subtext Python Backend
+# Subtext 后端
 
-本目录按架构基线（[docs/Subtext_ARCH_v1.0.md](../docs/Subtext_ARCH_v1.0.md)）的领域职责划分为四个生产子目录与独立测试目录。生产环境下由 `src-tauri/src/*.rs` 通过 `include_str!` 按需内嵌，并以隔离 UTF-8 子进程运行（零第三方 Python 运行时依赖，仅使用 Python 3.10+ 标准库）。
+后端采用 Python 3.10+ 标准库。体系与数据边界见 [ARCH v2.0](../docs/Subtext_ARCH_v2.0.md)。
 
-## 目录结构
+| 位置 | 职责 |
+| --- | --- |
+| `cli.py` | 注册桌面引擎键，加载相应模块并维持 UTF-8 stdio 协议。 |
+| `core/` | 系统凭据、模型、任务调度、WorkBuddy、备份和导出。 |
+| `library/` | 导入、原文、目录、L0 全书地图（v3 专名与对话清洗）、阅读状态、书源、本地混合索引。 |
+| `research/` | 单书及多书六原语研究、80 万字独立子代理扫章预算、双循环超窗自救压缩、L1 知识库、覆盖和逐字核验、十形态导图、考据、伴读与收藏。 |
+| `tests/` | 隔离 CLI、授权和坐标、模型契约、旧库兼容及离线回归。 |
 
-| 目录 | 对应领域 / 职责 | 核心模块 |
-| --- | --- | --- |
-| `core/` | 进程引导、任务路由、AI 引擎凭据、WorkBuddy 代理、备份与导出 | `engine_bootstrap.py`, `agent_runtime.py`, `agent_task_schema.py`, `agent_router.py`, `engine_settings.py`, `workbuddy_lite.py`, `markdown_export.py`, `workspace_backup.py` |
-| `library/` | Corpus Engine：不可变原文快照、书目画像、书封与 EPUB 插图、文内注码寻址、书源解析/修复与追更、阅读状态与混合语义索引 | `corpus.py`, `book_profiler.py`, `book_covers.py`, `epub_media.py`, `reference_links.py`, `book_source_rules.py`, `book_source_repair.py`, `book_sources.py`, `reading_state.py`, `semantic_index.py` |
-| `knowledge/` | Knowledge Engine：认识论存储与提交闸门、世界投影、符号校验、DISCERN 防剧透消歧、LLM-Wiki 复利知识与离线精选包校验 | `knowledge_store.py`, `knowledge_projection.py`, `knowledge_engine.py`, `symbolic_rules.py`, `discern_projection.py`, `llm_wiki_engine.py`, `wiki_topics.py`, `curated_bundle_tool.py` |
-| `research/` | Retrieval & Research Engine：混合长窗 RAG、上下文裁剪、RLM 并发扫章、Agent Harness 与双闸门主题导图、史实原型考据、伴读微导览/划词、单书/多书/片段研究与收藏 | `hybrid_long_rag.py`, `harness_context.py`, `rlm_runner.py`, `research_harness_spec.py`, `research_harness.py`, `research_sessions.py`, `topic_maps.py`, `historical_search.py`, `chapter_guide.py`, `quick_lookup.py`, `global_research.py`, `passage_research.py`, `saved_studies.py` |
-| `tests/` | 全量单元测试与架构不变量验收套件（`T01`–`T24`） | `test_*.py` |
-
-## 运行测试
+## 启动与验证
 
 ```sh
-# macOS / Linux / Windows 通用
+python3 -I -X utf8 backend/cli.py corpus /path/to/library.sqlite3 <<'JSON'
+{"command":"list"}
+JSON
 npm run test:backend
+npm run test:backend -- backend.tests.test_engine_ipc backend.tests.test_research_agenda
 ```
+
+Rust 调试版直接从工作区读取 Python 模块。发行构建及 Windows 发行单测前均通过 `scripts/prepare-backend.mjs` 将运行时模块复制到 `src-tauri/resources/backend/`，随后由 Tauri 打包至应用的资源目录。资源同步排除测试与缓存。
+
+## 真书评测
+
+```sh
+python3 scripts/evaluate-research.py 琥珀之剑 \
+  --term 苏菲 --term 布兰多 --chapter 超我 --chapter 布兰多的路 --chapter 一切故事的末尾
+
+python3 scripts/evaluate-research.py 琥珀之剑 '布兰多的关键选择和底线如何变化？' \
+  --term 布兰多 --strategy auto --strategy hybrid_rag --allow-model
+```
+
+指定 `--db` 可使用其他书库。评测先打开只读数据库，再为每组建立临时副本。默认只运行本地地图、检索和覆盖检查。启用模型后会向所选模型发送授权样本。要在本机比较，可同时提供 `--local-url` 和 `--local-model`。报告包含查证工具、实际精读分位、锚点、耗时和模型上报用量，适合与人工标注证据对照。

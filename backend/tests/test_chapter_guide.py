@@ -16,7 +16,6 @@ import chapter_guide
 import corpus
 import engine_settings
 import workspace_backup
-from backend.tests import backend_file
 from test_engine_ipc import engine_command, engine_input
 
 
@@ -49,13 +48,7 @@ class ChapterGuideTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.library = self.root / "guide_library.sqlite3"
-        self.script = "\n".join(
-            backend_file(name).read_text(encoding="utf-8")
-            for name in ("agent_runtime.py", "engine_settings.py", "book_profiler.py")  # 按桌面 IPC 的顺序加载基础模块。
-        )
-        self.script += "\n_SUBTEXT_CORPUS_LIBRARY_ONLY = True\n"  # 与桌面进程一样只嵌入原文接口。
-        self.script += backend_file("corpus.py").read_text(encoding="utf-8")  # 加载阅读页使用的目录实现。
-        self.script += "\n" + backend_file("chapter_guide.py").read_text(encoding="utf-8")  # 最后执行导读入口。
+
 
     def _import_text(self, name, text):
         path = self.root / name
@@ -204,7 +197,7 @@ class ChapterGuideTests(unittest.TestCase):
         req = {"command": "get_guide_state", "document_id": doc_id,
                "page_start": page["start_offset"], "page_end": page["end_offset"]}
         completed = subprocess.run(
-            engine_command(self.library), input=engine_input(self.script, req),
+            engine_command("chapter_guide", self.library), input=engine_input(req),
             capture_output=True, check=True, timeout=15,
         )
         reply = json.loads(completed.stdout)
@@ -495,15 +488,16 @@ class ChapterGuideTests(unittest.TestCase):
             self.assertEqual(prof["effective_effort"], "low")
 
             # 构造本机防剧透知识实体：第一章仅应呈现「林青」，严禁泄露第二章真名「陆尘」
-            import knowledge_store
-            knowledge_store.prepare_knowledge_tables(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS knowledge_entities (
+                entity_id TEXT PRIMARY KEY, document_id TEXT, snapshot_hash TEXT, name TEXT,
+                aliases_json TEXT, entity_kind TEXT, role_summary TEXT, lifecycle TEXT, alias_reveals_json TEXT)""")
             snap = db.execute("SELECT text_hash FROM source_documents WHERE document_id = ?", (doc_id,)).fetchone()[0]
             with db:
                 db.execute("""
                     INSERT INTO knowledge_entities (
                         entity_id, document_id, snapshot_hash, name, aliases_json,
-                        entity_kind, role_summary, lifecycle, alias_reveals_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, '', '')
+                        entity_kind, role_summary, lifecycle, alias_reveals_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
                 """, (
                     "ent_1", doc_id, snap, "陆尘", json.dumps(["林青"], ensure_ascii=False),
                     "person", "隐姓埋名的主角",

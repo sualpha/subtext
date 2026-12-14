@@ -6,6 +6,7 @@
 规则解析与受控 HTTP 抓取实现位于 `book_source_rules.py`。
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -21,16 +22,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-if "CancelToken" not in globals():
-    from agent_runtime import CancelToken, ctl, read_agent_request
-if "BookSourceError" not in globals():
-    from book_source_rules import (
-        BookSourceError, DEFAULT_REQUEST_INTERVAL, DownloadRequestPacer, MAX_AUTO_RETRY_WAIT,
-        MAX_CHAPTER_PAGES, MAX_SOURCE_BYTES, MAX_TOC_PAGES, _decode_bytes, _execute_bounded_js,
-        _fetch_parsed, _http_fetch_bytes, _parse_legado_url_spec, _parse_source_headers,
-        css_select, evaluate_rule, inspect_bundle, normalize_title, now_iso, parse_html_dom,
-        sha256_str, validate_source_definition, web_url,
-    )
+from agent_runtime import CancelToken, ctl, read_agent_request
+from book_source_rules import (
+    BookSourceError, DEFAULT_REQUEST_INTERVAL, DownloadRequestPacer, MAX_AUTO_RETRY_WAIT,
+    MAX_CHAPTER_PAGES, MAX_SOURCE_BYTES, MAX_TOC_PAGES, _decode_bytes, _execute_bounded_js,
+    _fetch_parsed, _http_fetch_bytes, _parse_legado_url_spec, _parse_source_headers,
+    css_select, evaluate_rule, inspect_bundle, normalize_title, now_iso, parse_html_dom,
+    sha256_str, validate_source_definition, web_url,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1138,12 +1137,7 @@ def _commit_subscription_snapshot(db, sub_row):
             "scope_start": chapters_meta[old_chapters][0],
         }
     # 下载完成写入快照后立即判定并固化书籍类型标识（小说 / 传记纪实 / 思想专著等）
-    _compute_fn = globals().get("compute_book_profile")
-    if _compute_fn is None:
-        try:
-            from book_profiler import compute_book_profile as _compute_fn
-        except ImportError:
-            _compute_fn = None
+    from book_profiler import compute_book_profile as _compute_fn
     if _compute_fn is not None:
         try:
             prof = _compute_fn(db, document_id)
@@ -1454,6 +1448,8 @@ def sync_subscription(db, source_id=None, book_url=None, sub_id=None, *,
 
 
 def book_sources_main():
+    from book_source_repair import book_source_repair_profile, repair_book_sources
+
     try:
         raw_line = read_agent_request()
         request = json.loads(raw_line)
@@ -1535,7 +1531,4 @@ def book_sources_main():
 
 
 if __name__ == "__main__":
-    if "repair_book_sources" not in globals():  # 直接运行 Python 时加载修复模块。
-        import asyncio  # 内嵌桌面入口已由模型模块提供。
-        from book_source_repair import book_source_repair_profile, repair_book_sources  # 导入完成后才启动命令处理。
     book_sources_main()

@@ -9,11 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from backend.tests import backend_file
 from test_engine_ipc import engine_command, engine_input
-
-
-ENGINE = backend_file("corpus.py").read_text(encoding="utf-8")
 
 
 class CorpusTests(unittest.TestCase):
@@ -26,8 +22,8 @@ class CorpusTests(unittest.TestCase):
 
     def call(self, command, **arguments):
         completed = subprocess.run(
-            engine_command(self.library),
-            input=engine_input(ENGINE, {"command": command, **arguments}),
+            engine_command("corpus", self.library),
+            input=engine_input({"command": command, **arguments}),
             capture_output=True,
             timeout=10,
         )

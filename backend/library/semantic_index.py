@@ -30,18 +30,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-if "ctl" not in globals():
-    try:
-        from agent_runtime import ctl
-    except ImportError:
-        ctl = None
-if "MarkdownExportError" not in globals():
-    from markdown_export import chapter_title_at
-if "EngineError" not in globals():
-    from engine_settings import (
-        EngineError, load_api_key, openai_compat_embed, read_compat_config,
-        record_usage, token_or_none,
-    )
+from agent_runtime import ctl
+from markdown_export import chapter_title_at
+from engine_settings import (
+    EngineError, load_api_key, openai_compat_embed, read_compat_config,
+    record_usage, token_or_none,
+)
 
 
 DEFAULT_LOCAL_BACKEND = "local_bge"
@@ -1346,6 +1340,7 @@ def hybrid_retrieve_chunks(
     expected_external_endpoint=None,
     strict=False,
     allow_external_query=False,
+    prefer_local=False,
 ):
     """统一混合检索接口：在授权范围 [range_start, range_end) 内并行跑 FTS5 BM25F 与 Dense BLOB 点积，经 RRF (k=60) 融合。"""
     clean_q = (query or "").strip()
@@ -1357,7 +1352,7 @@ def hybrid_retrieve_chunks(
         db,
         document_id,
         source["text_hash"],
-        prefer_configured=True,
+        prefer_configured=not prefer_local,
         expected_external_endpoint=expected_external_endpoint,
         strict=strict,
     )

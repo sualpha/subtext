@@ -12,20 +12,19 @@ import threading
 import time
 import zlib
 
-if "CatalogRpc" not in globals():
-    import asyncio
-    import json
-    import os
-    import sys
-    from pathlib import Path
-    from tempfile import TemporaryDirectory
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-    from engine_settings import (
-        APP_INFO, NO_TOOLS, WORKBUDDY_BROKER_ENV, CatalogRpc, EngineError, WorkBuddySessionMissing,
-        _win_cred_delete_chunked, _win_cred_read_chunked, _win_cred_write_chunked, _wrap_windows_argv,
-        cli_token_usage, find_workbuddy,
-        stop_process, token_or_none, workbuddy_lite, workbuddy_session_models,
-    )
+from engine_settings import (
+    APP_INFO, NO_TOOLS, WORKBUDDY_BROKER_ENV, CatalogRpc, EngineError, WorkBuddySessionMissing,
+    _win_cred_delete_chunked, _win_cred_read_chunked, _win_cred_write_chunked, _wrap_windows_argv,
+    cli_token_usage, find_workbuddy,
+    stop_process, token_or_none, workbuddy_lite, workbuddy_session_models,
+)
 
 WB_KEYCHAIN_SERVICE = "app.subtext.desktop"
 WB_KEYCHAIN_ACCOUNT = "workbuddy_lite_session_v1"

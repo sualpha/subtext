@@ -1,3 +1,5 @@
+use crate::python::bundles::BROKER;
+use crate::python::spawn_python_with_endpoint;
 use serde::Deserialize;
 use std::{
     io::{BufRead, BufReader},
@@ -9,12 +11,6 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-const BROKER: &str = concat!(
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/core/workbuddy_lite.py"),
-    "\nasyncio.run(serve_workbuddy_lite())\n",
-);
 const START_ERROR: &str = "无法启动本机 WorkBuddy 登录会话，请检查 Python 运行时。";
 
 #[derive(Clone, Deserialize)]
@@ -51,7 +47,7 @@ pub(crate) fn ensure_started(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     *broker = None;
-    let mut child = super::spawn_python_with_endpoint(app, BROKER, None)?;
+    let mut child = spawn_python_with_endpoint(app, BROKER, None)?;
     let endpoint = child.stdout.take().and_then(|stdout| {
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {

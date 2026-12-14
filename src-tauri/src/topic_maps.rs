@@ -1,3 +1,5 @@
+use crate::python::bundles::TOPIC_MAPS_ENGINE;
+use crate::python::call_python;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tauri::AppHandle;
@@ -6,16 +8,9 @@ use tauri_plugin_dialog::DialogExt;
 const MAX_EXPORT_PNG_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXPORT_SVG_BYTES: usize = 16 * 1024 * 1024;
 
-// Topic Visual Maps IPC bridge (storage, quote re-verification, and Markdown/PNG/SVG export)
-pub(crate) const TOPIC_MAPS_ENGINE: &str = concat!(
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/research/topic_maps.py"),
-);
-
 #[tauri::command]
 pub async fn list_topic_maps(app: AppHandle, document_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         TOPIC_MAPS_ENGINE,
         json!({ "command": "list", "document_id": document_id }),
@@ -29,7 +24,7 @@ pub async fn get_topic_map(
     document_id: String,
     map_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         TOPIC_MAPS_ENGINE,
         json!({ "command": "get", "document_id": document_id, "map_id": map_id }),
@@ -43,7 +38,7 @@ pub async fn delete_topic_map(
     document_id: String,
     map_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         TOPIC_MAPS_ENGINE,
         json!({ "command": "delete", "document_id": document_id, "map_id": map_id }),
@@ -76,7 +71,7 @@ pub async fn export_topic_map_markdown(
         .map_err(|_| "无法解析导出文件路径。".to_string())?
         .to_string_lossy()
         .to_string();
-    let mut res = super::call_python(
+    let mut res = call_python(
         app,
         TOPIC_MAPS_ENGINE,
         json!({

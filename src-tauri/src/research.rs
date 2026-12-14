@@ -1,4 +1,7 @@
-use super::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
+use crate::exports::export_markdown;
+use crate::python::bundles::RESEARCH_ENGINE;
+use crate::python::{call_python, EngineReply, PROCESS_ERROR};
+use crate::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -8,41 +11,6 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 
 // Research Sessions & Genre-Adaptive Agent Harness IPC bridge (novels route to Knowledge Ledger; non-fiction routes to LLM-Wiki)
-const RESEARCH_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    include_str!("../../backend/library/semantic_index.py"),
-    "\n",
-    include_str!("../../backend/research/hybrid_long_rag.py"),
-    "\n",
-    include_str!("../../backend/research/harness_context.py"),
-    "\n",
-    include_str!("../../backend/knowledge/llm_wiki_engine.py"),
-    "\n",
-    include_str!("../../backend/knowledge/symbolic_rules.py"),
-    "\n",
-    include_str!("../../backend/knowledge/discern_projection.py"),
-    "\n",
-    include_str!("../../backend/knowledge/knowledge_store.py"),
-    "\n",
-    include_str!("../../backend/knowledge/knowledge_projection.py"),
-    "\n",
-    include_str!("../../backend/research/rlm_runner.py"),
-    "\n",
-    include_str!("../../backend/research/historical_search.py"),
-    "\n",
-    include_str!("../../backend/research/research_harness_spec.py"),
-    "\n",
-    include_str!("../../backend/research/research_harness.py"),
-    "\n",
-    include_str!("../../backend/research/research_sessions.py"),
-);
 const STATE_ERROR: &str = "研究任务状态不可用，请重试。";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -150,7 +118,7 @@ enum ResearchOutput {
         step: TraceStep,
     },
     Progress { phase: ResearchPhase },
-    Reply(super::EngineReply),
+    Reply(EngineReply),
 }
 
 #[derive(Default)]
@@ -244,7 +212,7 @@ pub async fn get_book_profile(
     document_id: String,
     force: Option<bool>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         RESEARCH_ENGINE,
         json!({
@@ -258,7 +226,7 @@ pub async fn get_book_profile(
 
 #[tauri::command]
 pub async fn list_research_sessions(app: AppHandle, document_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         RESEARCH_ENGINE,
         json!({ "command": "list_sessions", "document_id": document_id }),
@@ -273,7 +241,7 @@ pub async fn create_research_session(
 ) -> Result<Value, String> {
     let mut payload = serde_json::to_value(input).map_err(|_| STATE_ERROR)?;
     payload["command"] = json!("create_session");
-    super::call_python(app, RESEARCH_ENGINE, payload).await
+    call_python(app, RESEARCH_ENGINE, payload).await
 }
 
 #[tauri::command]
@@ -282,7 +250,7 @@ pub async fn get_research_session(
     document_id: String,
     session_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         RESEARCH_ENGINE,
         json!({ "command": "get_session", "document_id": document_id, "session_id": session_id }),
@@ -297,7 +265,7 @@ pub async fn update_research_session(
 ) -> Result<Value, String> {
     let mut payload = serde_json::to_value(input).map_err(|_| STATE_ERROR)?;
     payload["command"] = json!("update_session");
-    super::call_python(app, RESEARCH_ENGINE, payload).await
+    call_python(app, RESEARCH_ENGINE, payload).await
 }
 
 #[tauri::command]
@@ -306,7 +274,7 @@ pub async fn delete_research_session(
     document_id: String,
     session_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         RESEARCH_ENGINE,
         json!({ "command": "delete_session", "document_id": document_id, "session_id": session_id }),
@@ -350,10 +318,10 @@ fn read_research_output(
     mut report_rlm: impl FnMut(RlmProgressEvent),
     mut report_question: impl FnMut(UserQuestionEvent),
     mut close_question: impl FnMut(String), // 按请求 ID 转发关闭事件。
-) -> Result<super::EngineReply, String> {
+) -> Result<EngineReply, String> {
     let mut reply = None;
     for line in reader.lines() {
-        let line = line.map_err(|_| super::PROCESS_ERROR)?;
+        let line = line.map_err(|_| PROCESS_ERROR)?;
         if line.trim().is_empty() {
             continue;
         }
@@ -376,7 +344,7 @@ fn read_research_output(
 #[cfg(test)]
 mod output_tests {
     use super::read_research_output;
-    use crate::EngineReply;
+    use crate::python::EngineReply;
     use serde_json::json;
 
     #[test]
@@ -472,7 +440,7 @@ fn run_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String
         return Err(error);
     }
     let reply = child.stdout.take()
-        .ok_or_else(|| super::PROCESS_ERROR.into())
+        .ok_or_else(|| PROCESS_ERROR.into())
         .and_then(|stdout| {
             read_research_output(
                 BufReader::new(stdout),
@@ -543,13 +511,10 @@ fn run_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String
     if !status.success() {
         return Err(match status.code() {
             Some(code) => format!("本地文本引擎异常退出（代码 {code}），请重试。"),
-            None => super::PROCESS_ERROR.into(),
+            None => PROCESS_ERROR.into(),
         });
     }
-    match reply? {
-        super::EngineReply::Success { data } => Ok(data),
-        super::EngineReply::Failure { error } => Err(error),
-    }
+    reply?.into_result()
 }
 
 #[tauri::command]
@@ -666,7 +631,7 @@ pub async fn save_research_turn_feedback(
     category: Option<String>,
     note: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         RESEARCH_ENGINE,
         json!({
@@ -687,7 +652,7 @@ pub async fn export_research_session(
     document_id: String,
     session_id: String,
 ) -> Result<Option<Value>, String> {
-    super::export_markdown(
+    export_markdown(
         app,
         "导出研究会话",
         "研究会话",

@@ -9,9 +9,9 @@ import {
   syncCompanionWrites, type UnlistenFn,
 } from './utils/transport'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import {
-  activeBookSync, bookSyncStatus, cancelBookSync, startBookSync, type BookSyncProgress,
-} from './bookSources'
+import { startBookSync } from './bookSources'
+import { useBookSync } from './composables/useBookSync'
+import { useWikiCompile } from './composables/useWikiCompile'
 import {
   cancelBookChapterGuide, getChapterGuideState, guideBoundsKey, saveChapterGuideSettings, // 使用正文页的实际码点范围。
   startChapterGuideJob, type ChapterGuideFinishedEvent, type ChapterGuideState, // 每项任务只处理一页。
@@ -24,10 +24,7 @@ import {
   agentAckSuggestion, agentCancelTask, agentDeleteTask, agentListSuggestions, agentListTasks, agentResumeTask, // 接入任务中心的删除命令。
   agentRouterEnabled, agentTaskLabels, type AgentResume, type AgentSuggestion, type AgentTask,
 } from './agentTasks'
-import { // 工作区统一查询、启动和停止 Wiki 预编译任务。
-  activeLlmWikiCompile, cancelLlmWikiCompile, llmWikiCompileStatus, previewLlmWikiCompile, // 使用现有桌面命令管理任务。
-  startLlmWikiCompile, type LlmWikiCompileOutcome, type LlmWikiCompileRun, // 两处视图读取相同的运行与结束状态。
-} from './wiki' // 保留任务中心已有的预览与续跑入口。
+import { previewLlmWikiCompile } from './wiki'
 import DialogFrame from './components/DialogFrame.vue'
 import TaskCenter from './components/TaskCenter.vue'
 import BookDiscovery from './components/BookDiscovery.vue'
@@ -248,7 +245,7 @@ function handleWorkspaceDblClick(event: MouseEvent) {
     'button, a, input, textarea, select, label, summary, details, [contenteditable="true"], '
     + '[role="button"], [role="tab"], [role="menuitem"], [role="toolbar"], [role="dialog"], '
     + '.selection-toolbar, .ann-inline-popover, .lookup-popover, .toc-drawer, '
-    + '.reading-prefs-drawer, .reader-progress-dock',
+    + '.reading-prefs-drawer',
   )) {
     return
   }
@@ -1801,56 +1798,14 @@ async function cycleTheme() {
   }
 }
 
-let bgSyncJobId: number | undefined
-let bgSyncTimer: ReturnType<typeof setTimeout> | undefined
-const bgSync = ref<{ progress: BookSyncProgress; cancelling: boolean } | null>(null)
-
-function stopBgSyncPoll() {
-  if (bgSyncTimer !== undefined) window.clearTimeout(bgSyncTimer)
-  bgSyncTimer = undefined
-}
-
-async function pollBgSync(jobId: number) {
-  stopBgSyncPoll()
-  bgSyncJobId = jobId
-  try {
-    const update = await bookSyncStatus(jobId)
-    if (unmounting || bgSyncJobId !== jobId) return
-    if (update.state === 'running' || update.state === 'cancelling') {
-      bgSync.value = { progress: update.progress, cancelling: update.state === 'cancelling' }
-      bgSyncTimer = window.setTimeout(() => { void pollBgSync(jobId) }, 600)
-      return
-    }
-    bgSync.value = null
-    bgSyncJobId = undefined
-    if (update.state === 'finished') {
-      const { subscription, document, partial, error: partialErr } = update.result
-      if (document) handleBookSourceSynced(document)
-      if (partialErr) {
-        notice.value = `《${subscription.title}》后台下载中断（已保存 ${subscription.downloaded_chapters} 章）：${partialErr}`
-      } else if (update.cancelled || partial) {
-        notice.value = `《${subscription.title}》已暂停后台下载（已保存 ${subscription.downloaded_chapters}/${subscription.remote_chapters} 章）。`
-      } else {
-        notice.value = `《${subscription.title}》已在后台下载完成（共 ${subscription.downloaded_chapters} 章）并入库。`
-      }
-    } else if (update.state === 'failed') {
-      notice.value = `后台下载失败：${update.error}`
-    }
-  } catch {
-    bgSync.value = null
-    bgSyncJobId = undefined
-  }
-}
-
-function handleBookSyncStarted(jobId: number) {
-  void pollBgSync(jobId)
-}
-
-async function pauseBackgroundSync() {
-  if (bgSyncJobId === undefined) return
-  if (bgSync.value) bgSync.value = { ...bgSync.value, cancelling: true }
-  await cancelBookSync(bgSyncJobId).catch(() => {})
-}
+const { bgSync, handleBookSyncStarted, restoreBookSync, pauseBackgroundSync } = useBookSync(
+  handleBookSourceSynced,
+  message => { notice.value = message },
+)
+const {
+  wikiCompile, wikiCompileOutcome, wikiCompilePreview, startCurrentWikiCompile,
+  confirmWikiCompile, startWorkspaceWikiCompile, stopWorkspaceWikiCompile,
+} = useWikiCompile(book, () => { bookUsageRevision.value += 1 })
 
 const routerEnabled = ref(false)
 const routerReady = ref(false)
@@ -1864,102 +1819,6 @@ const taskReviewEngines = ref<string[]>([])
 const taskReviewBusy = ref(false)
 const taskReviewError = ref('')
 const taskReviewPreviewId = ref<string>()
-const wikiCompile = ref<LlmWikiCompileRun>() // 在两处入口之间共享唯一的运行任务。
-const wikiCompileOutcome = ref<LlmWikiCompileOutcome>() // 按快照发布已结束的任务结果。
-let wikiCompileTimer: ReturnType<typeof setTimeout> | undefined // 全工作区仅轮询一次任务进度。
-
-function finishWikiCompile(documentId: string, status: LlmWikiCompileOutcome['status']) { // 统一发布任务结束结果。
-  wikiCompileOutcome.value = { documentId, status } // 结果归属于开始任务时的快照。
-  wikiCompile.value = undefined // 两处入口一起退出运行状态。
-  bookUsageRevision.value += 1 // 刷新已上报的模型用量。
-} // 视图根据快照更新自己的提示和书籍画像。
-
-async function pollWikiCompile(jobId: number, documentId: string) { // 读取后端真实任务状态。
-  try { // 将查询失败发布给两个入口。
-    const status = await llmWikiCompileStatus(jobId) // 读取运行阶段、进度或终态。
-    const current = wikiCompile.value // 异步读取完成后重新取得当前任务。
-    if (unmounting || current?.jobId !== jobId) return // 过期响应不覆盖当前任务。
-    if (status.state === 'running' || status.state === 'cancelling') { // 停止请求后继续等待后端确认。
-      current.progress = status.progress // 两处视图同步更新章节进度。
-      if (status.state === 'cancelling') current.cancelling = true // 已在停止时禁用再次点击。
-      wikiCompileTimer = setTimeout(() => { void pollWikiCompile(jobId, documentId) }, 450) // 沿用现有轮询间隔。
-      return // 后端仍保有任务，不开放启动入口。
-    } // 其余状态均为任务终态。
-    finishWikiCompile(documentId, status) // 发布已完成、已停止或失败的结果。
-  } catch (error) { // 以现有界面错误格式显示状态读取失败。
-    if (!unmounting && wikiCompile.value?.jobId === jobId) { // 只处理仍然对应本次任务的错误。
-      finishWikiCompile(documentId, { state: 'failed', error: errorMessage(error) }) // 恢复重试入口并显示错误。
-    } // 忽略组件退出后返回的错误。
-  } // 轮询生命周期由工作区统一清理。
-} // 两处视图由响应式状态刷新。
-
-async function startWorkspaceWikiCompile(input: Parameters<typeof startLlmWikiCompile>[0]) { // 复用桌面命令参数，包括任务中心的续跑范围。
-  if (wikiCompile.value) throw new Error('已有 LLM-Wiki 预编译任务正在运行，请等待完成或先取消。') // 阻止重复请求。
-  const documentId = input.documentId // 切书时保留原任务的快照归属。
-  wikiCompileOutcome.value = undefined // 新任务开始时清除上一条反馈。
-  wikiCompile.value = { documentId } // 调用尚未返回时两处入口也进入运行状态。
-  try { // 任务启动后由工作区接管轮询。
-    const jobId = await startLlmWikiCompile(input) // 保留原有用户授权和任务参数。
-    if (unmounting) return // 应用卸载后停止调度界面更新。
-    wikiCompile.value = { documentId, jobId } // 取得编号后可使用停止入口。
-    void pollWikiCompile(jobId, documentId) // 刷新后端进度。
-  } catch (error) { // 启动失败时恢复入口。
-    wikiCompile.value = undefined // 清理启动中的状态。
-    throw error // 任务对话框和快捷入口分别沿用自己的错误提示。
-  } // 其余生命周期由轮询管理。
-} // 任务中心和两个视图使用同一入口。
-
-const wikiCompilePreview = ref<Awaited<ReturnType<typeof previewLlmWikiCompile>> & { documentId: string; title: string }>()
-const wikiCompilePreviewLoading = ref(false)
-
-async function startCurrentWikiCompile() {
-  const current = book.value
-  if (!current || wikiCompile.value || wikiCompilePreviewLoading.value) return
-  wikiCompilePreviewLoading.value = true
-  try {
-    const preview = await previewLlmWikiCompile(current.document_id)
-    if (book.value?.document_id === current.document_id) {
-      wikiCompilePreview.value = { ...preview, documentId: current.document_id, title: current.title }
-    }
-  } catch (error) {
-    wikiCompileOutcome.value = { documentId: current.document_id, status: { state: 'failed', error: errorMessage(error) } }
-  } finally {
-    wikiCompilePreviewLoading.value = false
-  }
-}
-
-async function confirmWikiCompile() {
-  const preview = wikiCompilePreview.value
-  if (!preview || preview.engine_error || !preview.chapter_indices.length || wikiCompile.value) return
-  try {
-    await startWorkspaceWikiCompile({
-      documentId: preview.documentId, chapterIndices: preview.chapter_indices,
-      previewId: preview.preview_id, authorized: true,
-    })
-    wikiCompilePreview.value = undefined
-  } catch (error) {
-    wikiCompilePreview.value = { ...preview, engine_error: errorMessage(error) }
-  }
-}
-
-async function stopWorkspaceWikiCompile() { // 两处停止按钮指向同一个任务。
-  const current = wikiCompile.value // 保存发出停止请求时的任务状态。
-  if (current?.jobId === undefined || current.cancelling) return // 任务未取得编号或已在停止时忽略重复操作。
-  current.cancelling = true // 两处按钮同时进入等待状态。
-  try { // 等后端收到停止请求并通过轮询确认最终结果。
-    await cancelLlmWikiCompile(current.jobId) // 仅取消当前共享任务。
-  } catch { // 请求失败时允许重试，正在轮询的任务继续显示。
-    current.cancelling = false // 恢复该任务的停止按钮。
-  } // 后端确认之前维持运行状态。
-} // 停止操作不提前清除任务状态。
-
-watch(() => book.value?.document_id, async documentId => { // 打开书籍时接回后端已在运行的预编译。
-  if (!documentId || wikiCompile.value) return // 已经跟踪的任务在切书时保留。
-  const active = await activeLlmWikiCompile(documentId).catch(() => null) // 检查对应原文快照的运行任务。
-  if (!active || unmounting || wikiCompile.value || book.value?.document_id !== documentId) return // 查询期间切书或启动任务时丢弃旧响应。
-  wikiCompile.value = { documentId, jobId: active.job_id, progress: active.progress, cancelling: active.state === 'cancelling' } // 还原进度与停止状态。
-  void pollWikiCompile(active.job_id, documentId) // 接续已有任务的轮询。
-}, { immediate: true }) // 同步恢复打开的作品。
 let taskTimer: ReturnType<typeof setTimeout> | undefined
 let taskRefreshRequest = 0 // 防止删除前发起的轮询覆盖删除后的任务列表。
 const bookSuggestions = computed(() => agentSuggestions.value.filter(item => item.document_id === book.value?.document_id))
@@ -2142,7 +2001,7 @@ async function resumeAgentTask(task: AgentTask) {
       const jobId = await startBookSync({
         sub_id: draft.payload.sub_id, resume_task_id: draft.task_id, resume_saved: true,
       })
-      void pollBgSync(jobId)
+      handleBookSyncStarted(jobId)
       dialog.value = null
       await refreshAgentTasks()
       return
@@ -2323,11 +2182,7 @@ onMounted(() => {
     routerEnabled.value = true
     void refreshAgentTasks()
   }).catch(() => {})
-  void activeBookSync().then(st => {
-    if (st && (st.state === 'running' || st.state === 'cancelling') && st.job_id) {
-      void pollBgSync(st.job_id)
-    }
-  }).catch(() => {})
+  void restoreBookSync()
 })
 onBeforeUnmount(() => {
   unmounting = true
@@ -2344,14 +2199,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('subtext:annotations-synced', handleAnnotationSync)
   extraUnlisteners.forEach(stop => stop())
   if (taskTimer !== undefined) clearTimeout(taskTimer)
-  if (wikiCompileTimer !== undefined) clearTimeout(wikiCompileTimer) // 退出工作区时结束任务状态轮询。
   stopIndexUpdates?.()
   stopGuideUpdate?.()
   stopGuideFinished?.()
   stopPageGuide() // 卸载时取消本页生成和等待中的计时器。
   clearImmersiveHideTimer()
   if (bookmarkToastTimer !== undefined) window.clearTimeout(bookmarkToastTimer)
-  stopBgSyncPoll()
   document.removeEventListener('visibilitychange', saveWhenHidden)
   window.removeEventListener('pagehide', storeReadingPosition)
   window.removeEventListener('keydown', handleGlobalKeydown)

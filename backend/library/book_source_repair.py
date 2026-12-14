@@ -10,25 +10,23 @@ import json
 import re
 import urllib.parse
 
-if "BookSourceError" not in globals():
-    from book_source_rules import (
-        CORE_REQUIRED_RULE_FIELDS,
-        MAX_IMPORT_SOURCES,
-        BookSourceError,
-        _inspect_rule_syntax,
-        _parse_legado_url_spec,
-        inspect_bundle,
-        validate_source_definition,
-        web_url,
-    )
+from book_source_rules import (
+    CORE_REQUIRED_RULE_FIELDS,
+    MAX_IMPORT_SOURCES,
+    BookSourceError,
+    _inspect_rule_syntax,
+    _parse_legado_url_spec,
+    inspect_bundle,
+    validate_source_definition,
+    web_url,
+)
 
-if "StructuredModel" not in globals():
-    from engine_settings import (
-        EngineError,
-        MeteredModel,
-        StructuredModel,
-        resolve_task_profile,
-    )
+from engine_settings import (
+    EngineError,
+    MeteredModel,
+    StructuredModel,
+    resolve_task_profile,
+)
 
 
 _BSR_RULE_GROUPS = ("ruleSearch", "ruleBookInfo", "ruleToc", "ruleContent", "ruleExplore")
@@ -260,14 +258,8 @@ def _bsr_sanitize_for_model(candidate, allowed_fields):
 
 async def repair_book_sources(db, db_path, content, approved_profile=None):
     """先执行纯本机静态格式修复，仅对具备修复线索的不兼容规则执行单次受控 AI 转换，全部重新静态校验后入库。"""
-    read_input = globals().get("read_book_source_input")
-    store_import = globals().get("_store_book_source_import")
-    if read_input is None or store_import is None:
-        import book_sources as _bs
-        read_input = _bs.read_book_source_input
-        store_import = _bs._store_book_source_import
-
-    raw_text = read_input(content, auto_repair=True)
+    from book_sources import _store_book_source_import as store_import, read_book_source_input
+    raw_text = read_book_source_input(content, auto_repair=True)
     data = _bsr_parse_relaxed_json(raw_text)
     items = data if isinstance(data, list) else [data]
     if not items or len(items) > MAX_IMPORT_SOURCES:

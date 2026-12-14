@@ -7,7 +7,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import corpus
-from backend.tests import backend_file
 from test_engine_ipc import engine_command, engine_input
 
 
@@ -20,8 +19,7 @@ class ReadingStateTests(unittest.TestCase):
         self.library = self.root / "含空格 的书库.sqlite3"
         self.text = "𠮷😀\n雪落了，雪夜很静。"
         self.document_id = self.import_text(self.text)
-        self.script = "\n".join(backend_file(name).read_text(encoding="utf-8")
-                                for name in ("markdown_export.py", "reading_state.py"))
+
 
     def import_text(self, text):
         self.source.write_text(text, encoding="utf-8")
@@ -33,7 +31,7 @@ class ReadingStateTests(unittest.TestCase):
         if command in ("load_preferences", "save_preferences"):
             request.pop("document_id")
         completed = subprocess.run(
-            engine_command(self.library), input=engine_input(self.script, request),
+            engine_command("reading", self.library), input=engine_input(request),
             capture_output=True, check=True, timeout=10,
         )
         return json.loads(completed.stdout)

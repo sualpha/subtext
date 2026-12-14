@@ -1,27 +1,12 @@
+use crate::python::bundles::BOOK_COVERS_ENGINE;
+use crate::python::call_python;
+use crate::storage::{library_path, open_readonly_db};
 use base64::Engine;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::params;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
-
-const BOOK_COVERS_ENGINE: &str = concat!(
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    "_SUBTEXT_CORPUS_LIBRARY_ONLY = True\n",
-    include_str!("../../backend/library/corpus.py"),
-    "\n",
-    include_str!("../../backend/library/book_covers.py"),
-);
-
-fn open_readonly_db(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
-    Ok(conn)
-}
 
 /// 尝试在 Rust 侧直接读取全部已缓存封面和阅读进度（< 2ms）；若有未提封的 EPUB 则返回 None 回退 Python 批量提取一次。
 fn load_book_covers_fast(library_path: &Path, document_ids: &[String]) -> Option<Value> {
@@ -154,7 +139,7 @@ pub(crate) async fn load_book_covers(
     if document_ids.is_empty() {
         return Ok(json!({ "covers": {}, "progress": {} }));
     }
-    let lib_path = super::library_path(&app)?;
+    let lib_path = library_path(&app)?;
     let ids_clone = document_ids.clone();
     let fast = tauri::async_runtime::spawn_blocking(move || {
         load_book_covers_fast(&lib_path, &ids_clone)
@@ -166,7 +151,7 @@ pub(crate) async fn load_book_covers(
         return Ok(hit);
     }
 
-    super::call_python(
+    call_python(
         app,
         BOOK_COVERS_ENGINE,
         json!({
@@ -200,7 +185,7 @@ pub(crate) async fn pick_and_set_book_cover(
     let path = file.into_path().map_err(|_| "无法读取所选封面文件。".to_string())?;
     let path_str = path.to_str().ok_or("封面路径包含不支持的字符。")?.to_owned();
 
-    let result = super::call_python(
+    let result = call_python(
         app,
         BOOK_COVERS_ENGINE,
         json!({
@@ -218,7 +203,7 @@ pub(crate) async fn reset_book_cover(
     app: AppHandle,
     document_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         BOOK_COVERS_ENGINE,
         json!({

@@ -1,40 +1,16 @@
-use serde::Deserialize;
+use crate::python::bundles::{QUICK_LOOKUP_ENGINE, REFERENCE_LINKS_ENGINE};
+use crate::python::{call_python, read_progress, spawn_python, BlankLines, PROCESS_ERROR};
+use crate::storage::library_path;
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufReader, Write},
     process::ChildStdin,
     sync::Mutex,
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-const REFERENCE_LINKS_ENGINE: &str = concat!(
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    "_SUBTEXT_CORPUS_LIBRARY_ONLY = True\n",
-    include_str!("../../backend/library/corpus.py"),
-    "\n",
-    include_str!("../../backend/library/reference_links.py"),
-);
-
-const QUICK_LOOKUP_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/research/historical_search.py"),
-    "\n",
-    include_str!("../../backend/research/quick_lookup.py"),
-);
-
 const LOOKUP_JOB_ERROR: &str = "伴读查询状态不可用，请重试。";
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LookupOutput {
-    Progress { progress: Value },
-    Reply(super::EngineReply),
-}
 
 struct ActiveLookupJob {
     id: u64,
@@ -61,7 +37,7 @@ pub async fn ensure_and_list_page_references(
 ) -> Result<Value, String> {
     let force = force_rebuild.unwrap_or(false);
     if !force {
-        let lib_path = super::library_path(&app)?;
+        let lib_path = library_path(&app)?;
         let doc_clone = document_id.clone();
         let fast = tauri::async_runtime::spawn_blocking(move || {
             super::lexicon::read_page_references_fast(&lib_path, &doc_clone, start_offset, end_offset)
@@ -74,7 +50,7 @@ pub async fn ensure_and_list_page_references(
         }
     }
 
-    super::call_python(
+    call_python(
         app,
         REFERENCE_LINKS_ENGINE,
         json!({
@@ -99,7 +75,7 @@ pub async fn lookup_local_term(
     context_before: Option<String>,
     context_after: Option<String>,
 ) -> Result<Value, String> {
-    let lib_path = super::library_path(&app)?;
+    let lib_path = library_path(&app)?;
     let chapter_idx = current_chapter_index.unwrap_or(1);
     let ctx_before = context_before.unwrap_or_default();
     let ctx_after = context_after.unwrap_or_default();
@@ -133,7 +109,7 @@ pub async fn lookup_local_term(
 
 #[tauri::command]
 pub async fn get_custom_lexicon_status(app: AppHandle) -> Result<Value, String> {
-    let lib_path = super::library_path(&app)?;
+    let lib_path = library_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || super::lexicon::get_custom_lexicon_status(&lib_path))
         .await
         .map_err(|_| "无法读取本机个人词表状态。".to_owned())?
@@ -141,7 +117,7 @@ pub async fn get_custom_lexicon_status(app: AppHandle) -> Result<Value, String> 
 
 #[tauri::command]
 pub async fn import_custom_lexicon(app: AppHandle) -> Result<Option<Value>, String> {
-    let lib_path = super::library_path(&app)?;
+    let lib_path = library_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let Some(selected) = app
             .dialog()
@@ -163,7 +139,7 @@ pub async fn import_custom_lexicon(app: AppHandle) -> Result<Option<Value>, Stri
 
 #[tauri::command]
 pub async fn clear_custom_lexicon(app: AppHandle) -> Result<Value, String> {
-    let lib_path = super::library_path(&app)?;
+    let lib_path = library_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || super::lexicon::clear_custom_lexicon(&lib_path))
         .await
         .map_err(|_| "清空本机个人词表未完成，请重试。".to_owned())?
@@ -174,7 +150,7 @@ pub async fn get_quick_lookup_state(
     app: AppHandle,
     document_id: String,
 ) -> Result<Value, String> {
-    if let Ok(lib_path) = super::library_path(&app) {
+    if let Ok(lib_path) = library_path(&app) {
         let doc_clone = document_id.clone();
         let fast = tauri::async_runtime::spawn_blocking(move || {
             super::lexicon::read_quick_lookup_state_fast(&lib_path, &doc_clone)
@@ -186,7 +162,7 @@ pub async fn get_quick_lookup_state(
             return Ok(hit);
         }
     }
-    super::call_python(
+    call_python(
         app,
         QUICK_LOOKUP_ENGINE,
         json!({
@@ -206,7 +182,7 @@ pub async fn save_quick_lookup_settings(
     auto_expand_context: Option<bool>,
     confirm_endpoint: Option<bool>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         QUICK_LOOKUP_ENGINE,
         json!({
@@ -330,7 +306,7 @@ fn run_lookup_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value,
         if job.cancelled {
             return Err("伴读查询已取消。".into());
         }
-        let mut child = super::spawn_python(app, QUICK_LOOKUP_ENGINE)?;
+        let mut child = spawn_python(app, QUICK_LOOKUP_ENGINE)?;
         let write = child.stdin.take().ok_or(LOOKUP_JOB_ERROR).and_then(|mut pipe| {
             pipe.write_all(&bytes).map_err(|_| LOOKUP_JOB_ERROR)?;
             let _ = pipe.flush();
@@ -345,42 +321,22 @@ fn run_lookup_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value,
         child
     };
 
-    let mut reply = None;
-    let read_res: Result<super::EngineReply, String> = child
-        .stdout
-        .take()
-        .ok_or_else(|| super::PROCESS_ERROR.into())
+    let read_res = child.stdout.take()
+        .ok_or_else(|| PROCESS_ERROR.to_owned())
         .and_then(|stdout| {
-            for line in BufReader::new(stdout).lines() {
-                let line = line.map_err(|_| super::PROCESS_ERROR)?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<LookupOutput>(&line)
-                    .map_err(|_| super::PROCESS_ERROR)?
-                {
-                    LookupOutput::Progress { progress } => {
-                        crate::companion_gateway::emit_all(&app, "quick-lookup-stream",
-                            json!({
-                                "job_id": job_id,
-                                "progress": progress,
-                            }),
-                        );
-                    }
-                    LookupOutput::Reply(r) => {
-                        reply = Some(r);
-                    }
-                }
-            }
-            reply.ok_or_else(|| super::PROCESS_ERROR.into())
+            read_progress(BufReader::new(stdout), BlankLines::Skip, |progress| {
+                crate::companion_gateway::emit_all(&app, "quick-lookup-stream",
+                    json!({
+                        "job_id": job_id,
+                        "progress": progress,
+                    }),
+                );
+            })
         });
 
-    let status = child.wait().map_err(|_| super::PROCESS_ERROR)?;
+    let status = child.wait().map_err(|_| PROCESS_ERROR)?;
     if !status.success() && read_res.is_err() {
-        return Err(super::PROCESS_ERROR.into());
+        return Err(PROCESS_ERROR.into());
     }
-    match read_res? {
-        super::EngineReply::Success { data } => Ok(data),
-        super::EngineReply::Failure { error } => Err(error),
-    }
+    read_res?.into_result()
 }

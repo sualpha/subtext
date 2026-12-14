@@ -8,8 +8,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-if "MarkdownExportError" not in globals():
-    from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
+from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
 
 FEEDBACK_CATEGORIES = {
     "uncertain": "存疑", "attribution": "归属错误", "support": "证据不足",

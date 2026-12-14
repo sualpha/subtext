@@ -1,5 +1,6 @@
 import { invoke, isTauriDesktop } from './utils/transport'
 import { markdownQuote, shareCompanionMarkdown } from './utils/companionExport'
+import { stripInlineCitations } from './utils/inlineCitations'
 import type { Provider } from './integrations'
 import type { TextRange } from './library'
 
@@ -114,6 +115,10 @@ export interface ResearchDeliverableSection {
 }
 
 export interface ResearchDeliverable {
+  agenda?: {
+    methods: string[]
+    questions: { id: string; question: string; evidence_needed: string; evidence_ids: string[] }[]
+  } | null
   sections?: ResearchDeliverableSection[]
   follow_up_suggestions?: string[]
   clarifications?: { question: string; answer: string }[]
@@ -281,6 +286,7 @@ export interface ResearchTurn {
     | 'agent_llm_wiki'
     | 'agent_hybrid_rag'
     | 'agent_rlm'
+    | 'agent_longitudinal_arc'
   coverage_note: string
   provider: Provider | string
   model: string | null
@@ -442,10 +448,16 @@ export async function exportResearchSession(documentId: string, sessionId: strin
   if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_research_session', { documentId, sessionId })
   const session = await getResearchSession(documentId, sessionId)
   const turns = session.turns.flatMap(turn => [
-    `## ${turn.question}`, turn.summary, turn.limitations,
+    `## ${turn.question}`,
+    stripInlineCitations(turn.summary),
+    ...(turn.deliverable?.sections ?? []).flatMap(sec => [
+      `### ${sec.heading}`,
+      stripInlineCitations(sec.content),
+    ]),
+    stripInlineCitations(turn.limitations),
     ...turn.points.flatMap(point => [
       `### ${CLAIM_TYPE_LABELS[point.claim_type]} · ${point.start_offset}–${point.end_offset}`,
-      point.interpretation, point.quote ? markdownQuote(point.quote) : '',
+      stripInlineCitations(point.interpretation), point.quote ? markdownQuote(point.quote) : '',
     ]),
   ])
   return shareCompanionMarkdown(session.title, [

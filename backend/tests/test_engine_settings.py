@@ -59,12 +59,12 @@ class EnginePreferencesTests(unittest.TestCase):
             })
 
     def test_persists_across_the_same_python_ipc_process_boundary(self):
-        script = Path(engine.__file__).read_text(encoding="utf-8") + "\nmain()\n"
+
         with tempfile.TemporaryDirectory() as directory:
-            command = engine_command(Path(directory) / "library.sqlite3")
+            command = engine_command("settings", Path(directory) / "library.sqlite3")
 
             def send(request):
-                child = subprocess.run(command, input=engine_input(script, request),
+                child = subprocess.run(command, input=engine_input(request),
                                        capture_output=True, check=True, timeout=5)
                 return json.loads(child.stdout)
 
@@ -121,7 +121,7 @@ class EnginePreferencesTests(unittest.TestCase):
                 self.assertEqual(summary["reported_completion_tokens"], 140)
 
     def test_book_usage_migrates_existing_log_and_keeps_versions_separate(self):
-        script = Path(engine.__file__).read_text(encoding="utf-8") + "\nmain()\n"
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             library = root / "library.sqlite3"
@@ -158,7 +158,7 @@ class EnginePreferencesTests(unittest.TestCase):
 
             def read_usage(document_id):
                 response = subprocess.run(
-                    engine_command(library), input=engine_input(script, {
+                    engine_command("settings", library), input=engine_input({
                         "command": "document_usage_summary", "document_id": document_id,
                     }), capture_output=True, check=True, timeout=5,
                 )

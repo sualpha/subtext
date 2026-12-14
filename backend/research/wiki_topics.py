@@ -12,36 +12,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-if "CancelToken" not in globals():
-    from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
+from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
 
-if "MarkdownExportError" not in globals():
-    from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
-if "EngineError" not in globals():
-    try:
-        from engine_settings import (
-            EngineError, MeteredModel, StructuredModel, resolve_task_profile, task_model_error,
-        )
-    except ImportError:
-        class EngineError(Exception):
-            pass
-        MeteredModel = None
-        StructuredModel = object
-        resolve_task_profile = None
-        task_model_error = None
-if "get_llm_wiki_index" not in globals():
-    try:
-        from llm_wiki_engine import (
-            _lw_chapter_count, _lw_chapter_digests, _lw_default_chapter_indices, prepare_llm_wiki_tables,  # 共用章节计数和批次选择规则。
-            compile_llm_wiki_chapters, get_llm_wiki_index, read_llm_wiki_page,
-            render_llm_wiki_notebook_markdown, search_llm_wiki,
-        )
-    except ImportError:
-        compile_llm_wiki_chapters = None
-        get_llm_wiki_index = None
-        read_llm_wiki_page = None
-        render_llm_wiki_notebook_markdown = None
-        search_llm_wiki = None
+from markdown_export import (
+    MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, strip_inline_citations, write_markdown,
+)
+from engine_settings import (
+    EngineError, MeteredModel, StructuredModel, resolve_task_profile, task_model_error,
+)
+from llm_wiki_engine import (
+    _lw_chapter_count, _lw_chapter_digests, _lw_default_chapter_indices, prepare_llm_wiki_tables,  # 共用章节计数和批次选择规则。
+    compile_llm_wiki_chapters, get_llm_wiki_index, read_llm_wiki_page,
+    render_llm_wiki_notebook_markdown, search_llm_wiki,
+)
 
 
 VALID_CARD_KINDS = {"entity", "event", "session"}
@@ -183,7 +166,7 @@ def generate_wiki_card(db, document_id, card_kind, subject_id):
             WHERE document_id = ? AND subject_kind = 'entity' AND subject_id = ?
               AND verification <> 'rejected'
             ORDER BY updated_at DESC
-        """, (document_id, subject_id)).fetchall()
+        """, (document_id, subject_id)).fetchall() if table_exists(db, "knowledge_assertions") else []
         fact_entries, interp_entries = [], []
         for a in assertions:
             dependencies["assertions"][a["assertion_id"]] = {
@@ -525,12 +508,12 @@ def render_wiki_card_markdown(db, document_id, card_id):
     for sec in card["content"].get("sections", []):
         lines.extend(["", f"## {markdown_text(sec['heading'])}"])
         if sec.get("summary"):
-            lines.extend(["", markdown_text(sec["summary"])])
+            lines.extend(["", markdown_text(strip_inline_citations(sec["summary"]))])
         if sec.get("aliases"):
             lines.extend(["", f"- 相关称呼/参与者 · {'、'.join(markdown_text(a) for a in sec['aliases'])}"])
         for entry in sec.get("entries", []):
             label = CLAIM_LABELS.get(entry.get("claim_type", ""), "断言")
-            lines.extend(["", f"- **[{label}]** {markdown_text(entry['content'])}"])
+            lines.extend(["", f"- **[{label}]** {markdown_text(strip_inline_citations(entry['content']))}"])
             for lk in entry.get("evidence", []):
                 if lk.get("quote"):
                     lines.extend(["", *markdown_quote(lk["quote"])])

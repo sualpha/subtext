@@ -21,6 +21,7 @@
     "check:lexicon": "node scripts/prepare-lexicon.mjs --check",
     "prepare:fonts": "node scripts/prepare-fonts.mjs",
     "check:fonts": "node scripts/prepare-fonts.mjs --check",
+    "test:workspace": "node --test scripts/test-workspace-jobs.mjs",
     "test:backend": "node scripts/run-backend-tests.mjs"
   },
   "dependencies": {

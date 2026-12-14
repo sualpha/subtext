@@ -12,25 +12,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-if "CancelToken" not in globals():
-    from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
+from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
 
-if "MarkdownExportError" not in globals():
-    from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
-if "EngineError" not in globals():
-    from engine_settings import (
-        EngineError, MeteredModel, StructuredModel, resolve_task_profile, structured_schema, task_model_error,
-    )
-if "run_harness_research" not in globals():
-    try:
-        from research_harness import (
-            HarnessError, build_multi_doc_manifest, run_harness_research,
-        )
-    except ImportError:
-        class HarnessError(Exception):
-            pass
-        build_multi_doc_manifest = None
-        run_harness_research = None
+from markdown_export import (
+    MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, strip_inline_citations, write_markdown,
+)
+from engine_settings import (
+    EngineError, MeteredModel, StructuredModel, resolve_task_profile, structured_schema, task_model_error,
+)
+from research_harness import (
+    HarnessError, build_multi_doc_manifest, run_harness_research,
+)
 
 
 MAX_REF_BYTES = 8 * 1024 * 1024
@@ -986,6 +978,9 @@ async def execute_cross_work_harness(db_path, context, primary_model, review_mod
             "end_offset": ev["end_offset"],
             "quote_hash": ev["quote_hash"],
             "chapter": ev.get("chapter"),
+            "coordinate": ev.get("coordinate"),
+            "discourse_role": ev.get("discourse_role"),
+            "speaker_hint": ev.get("speaker_hint"),
             "quote": ev["quote"],
             "proposition": ev.get("proposition", ""),
         }
@@ -1014,7 +1009,7 @@ async def execute_cross_work_harness(db_path, context, primary_model, review_mod
         "points": points,
         "web_sources": result.get("verified_web_evidences") or [],
         "trace": result["trace"],
-        "deliverable": {"sections": result["sections"]},
+        "deliverable": {"sections": result["sections"], "coverage_strata": result["coverage_strata"]},
         "omitted": result["omitted"],
         "attempts": result["attempts"],
         "prompt_tokens": result["prompt_tokens"],
@@ -1182,9 +1177,9 @@ def render_cross_work_markdown(db, report_id):
             f"- [外部考据 · {markdown_text(r.get('ref_kind_label', '外部资料'))}] "
             f"**{markdown_text(r['title'])}**（{markdown_text(r.get('author', ''))}）· SHA-256 `{r['snapshot_hash'][:16]}…`"
         )
-    lines.extend(["", "## 综合回答", "", markdown_text(rep["summary"]), "", "## 通过证据复核的要点"])
+    lines.extend(["", "## 综合回答", "", markdown_text(strip_inline_citations(rep["summary"])), "", "## 通过证据复核的要点"])
     for idx, pt in enumerate(rep["points"], start=1):
-        lines.extend(["", f"### {idx}. {markdown_text(pt['dimension'])}", "", markdown_text(pt["analysis"])])
+        lines.extend(["", f"### {idx}. {markdown_text(pt['dimension'])}", "", markdown_text(strip_inline_citations(pt["analysis"]))])
         for c in pt.get("citations", []):
             lines.append("")
             tag = "外部考据" if c.get("source_kind") == "reference" else "原著"
@@ -1196,13 +1191,12 @@ def render_cross_work_markdown(db, report_id):
     if rep.get("web_sources"):
         lines.extend(["", "## 外部史实/原型考据快照（非原著正文）"])
         for ws in rep["web_sources"]:
-            wid = f"[{ws['evidence_id']}] " if ws.get("evidence_id") else ""
             src_label = markdown_text(ws.get("source_label") or ws.get("domain") or "外部信源")
             tier = markdown_text(ws.get("tier_label") or "外部资料")
             title_txt = markdown_text(ws.get("title") or ws.get("url") or "")
             lines.extend([
-                "", f"### {wid}{src_label}（{tier}）· {title_txt}", "",
-                markdown_text(ws.get("note") or ""), "",
+                "", f"### {src_label}（{tier}）· {title_txt}", "",
+                markdown_text(strip_inline_citations(ws.get("note") or "")), "",
                 f"- 链接 · {ws.get('url') or ''}", "",
             ])
             if ws.get("snippet"):
@@ -1211,7 +1205,7 @@ def render_cross_work_markdown(db, report_id):
         lines.extend(["", "## Agent 探索轨迹", ""])
         for step in rep["trace"]:
             lines.append(f"- 第 {step.get('step_index')} 步 · {markdown_text(step.get('summary') or '')}")
-    lines.extend(["", "## 范围限定与局限", "", markdown_text(rep["limitations"])])
+    lines.extend(["", "## 范围限定与局限", "", markdown_text(strip_inline_citations(rep["limitations"]))])
     return "\n".join(lines) + "\n"
 
 

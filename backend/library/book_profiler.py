@@ -108,7 +108,11 @@ def prepare_book_profile_tables(db):
 
 def estimate_effective_context_chars(model_name=None, provider=None):
     """估算当前模型在保持高注意力精度下的有效中文字符直读窗口。"""
-    name = (model_name or "").lower().strip()
+    if not isinstance(model_name, str) and model_name is not None:
+        model_name = getattr(model_name, "model", None)
+    if not isinstance(provider, str) and provider is not None:
+        provider = getattr(provider, "provider", None)
+    name = model_name.lower().strip() if isinstance(model_name, str) else ""
     if any(k in name for k in ("gemini-2", "gemini-3", "gemini-1.5", "claude-3", "claude-4", "sonnet", "opus", "gpt-4.1", "gpt-5", "o3", "o4")):
         return 180_000
     if any(k in name for k in ("deepseek", "qwen", "glm", "kimi", "moonshot", "gpt-4o", "codex", "mistral", "llama-3.3", "llama-4")):
@@ -184,7 +188,7 @@ def compute_book_profile(db, document_id, *, model_name=None, provider=None, for
             "graph_mode": graph_mode,
             "graph_tab_label": graph_tab_label,
             "skip_background_index": skip_bg_idx,
-            "should_suggest_wiki": bool(cached["should_suggest_wiki"]),
+            "should_suggest_wiki": int(cached["char_count"]) > 12_000,
             "signals": cached_extra.get("signals") or {},
             "updated_at": cached["updated_at"],
         }
@@ -252,10 +256,7 @@ def compute_book_profile(db, document_id, *, model_name=None, provider=None, for
 
     length_tier = _classify_length_tier(char_count, short_limit)
     recommended = _default_strategy_for_profile(length_tier, primary_genre)
-    should_suggest_wiki = bool(
-        char_count > 12_000
-        and primary_genre in ("philosophy_psychology", "biography_nonfiction")
-    )
+    should_suggest_wiki = char_count > 12_000
 
     conceptual_density = round(philo_cue_rate, 2)
     chronicle_density = round(bio_cue_rate, 2)
@@ -337,10 +338,7 @@ def set_book_genre(db, document_id, primary_genre):
     snapshot_hash = prof["snapshot_hash"]
     length_tier = prof["length_tier"]
     recommended = _default_strategy_for_profile(length_tier, clean_genre)
-    should_suggest_wiki = bool(
-        prof["char_count"] > 12_000
-        and clean_genre in ("philosophy_psychology", "biography_nonfiction")
-    )
+    should_suggest_wiki = prof["char_count"] > 12_000
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     meta = {"signals": prof.get("signals") or {}, "user_override": True}
     with db:

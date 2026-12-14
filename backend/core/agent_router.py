@@ -1,4 +1,4 @@
-"""Local stdio router. It runs only fixed sources supplied by the desktop host."""
+"""Local stdio router. Workers load registered engines through the same installed CLI."""
 import base64
 import hashlib
 import hmac
@@ -24,8 +24,7 @@ ROUTER_KINDS = {
 }
 MODEL_TASKS = {"research_turn", "cross_work", "knowledge_build", "wiki_compile", "passage", "chapter_guide"}
 ROUTER_PREFIX = b"\x1eSUBTEXT_CTL "
-if "ROUTER_SCHEMA" not in globals():
-    from agent_task_schema import ROUTER_SCHEMA
+from agent_task_schema import ROUTER_SCHEMA
 
 
 def router_now():
@@ -54,6 +53,8 @@ class TaskStore:
         db.execute("""UPDATE agent_tasks SET state='interrupted', exit_reason='router_interrupted',
                    finished_at=?, updated_at=?, idempotency_key=NULL
                    WHERE state IN ('queued','running')""", (now, now))
+        db.execute("""UPDATE agent_suggestions SET state='expired',resolved_at=?
+                   WHERE action_kind='open_knowledge_build' AND state='pending'""", (now,))
         self._sync_interrupted_suggestion(db, now)  # 启动时依据现存断点更新中断建议。
 
     @staticmethod  # 按数据库中的可续跑任务重算中断建议。
@@ -250,20 +251,19 @@ class RouterWorker:
 
 
 class AgentRouter:
-    def __init__(self, library, bootstrap, output, *, notify=False):
+    def __init__(self, library, cli_path, engine_keys, output, *, notify=False):
         self.store = TaskStore(library)
         self.library = library
-        self.bootstrap = bootstrap
+        self.cli_path = cli_path
+        self.engine_keys = engine_keys
         self.output = output
         self.notify = notify
         self.output_lock = threading.Lock()
         self.lock = threading.RLock()
         self.stopping = threading.Event()
-        self.scripts = {}
         self.workers = {}
         self.held = {}
         self.queued = []
-        self.precompute = {}
         try:
             limits = json.loads(os.environ.get("SUBTEXT_POOL_LIMITS", "{}"))
         except ValueError:
@@ -339,9 +339,9 @@ class AgentRouter:
 
     def spawn(self, frame):
         task_id = frame["task_id"]
-        source = self.scripts.get(frame["script_sha"])
-        if source is None:
-            self.emit("need_script", task_id=task_id, script_sha=frame["script_sha"])
+        engine = frame.get("engine_key")
+        if engine not in self.engine_keys:
+            self.emit("error", task_id=task_id, error="unknown_engine")
             return
         kind = frame["task_kind"]
         with self.lock:
@@ -360,7 +360,7 @@ class AgentRouter:
                        SUBTEXT_POOL_LIMITS=router_json(self.limits))
             try:
                 process = subprocess.Popen(
-                    [sys.executable, "-I", "-X", "utf8", "-c", self.bootstrap, self.library],
+                    [sys.executable, "-I", "-X", "utf8", str(self.cli_path), engine, self.library],
                     env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **flags,
                 )
             except OSError:
@@ -368,8 +368,6 @@ class AgentRouter:
                 self.emit("exit", task_id=task_id, code=-1, reason="startup_failure")
                 return
             worker = self.workers[task_id] = RouterWorker(self, task_id, kind, process, frame.get("meta", {}).get("budget"))
-            worker.inputs.put(str(len(source)).encode() + b"\n")
-            worker.inputs.put(source)
             now = router_now()
             self.store.post("UPDATE agent_tasks SET state='running',started_at=?,updated_at=? WHERE task_id=?",
                             (now, now, task_id))
@@ -504,14 +502,6 @@ class AgentRouter:
         while not self.stopping.wait(2):
             now = time.monotonic()
             with self.lock:
-                if not self.workers and self.precompute:
-                    doc, (snapshot, script) = self.precompute.popitem()
-                    task_id = uuid4().hex
-                    self.spawn({"task_id": task_id, "task_kind": "precompute", "script_sha": script, "track": False})
-                    if worker := self.workers.get(task_id):
-                        worker.inputs.put(router_json({"command": "precompute_candidates", "document_id": doc,
-                                                       "snapshot_hash": snapshot}).encode() + b"\n")
-                        worker.inputs.put(None)
                 workers = list(self.workers.values())
             for worker in workers:
                 self.inspect_worker(worker, now)
@@ -543,7 +533,7 @@ class AgentRouter:
             time.sleep(0.05)
         self.store.close()
 
-    def event(self, event_type, payload, precompute_script=None):
+    def event(self, event_type, payload):
         if event_type not in {"document.imported", "document.snapshot_carried_forward", "document.deleted"}:
             return
         current_id = payload.get("document_id")
@@ -558,10 +548,10 @@ class AgentRouter:
                 db.execute("""UPDATE agent_suggestions SET state='expired',resolved_at=?
                            WHERE document_id=? AND state='pending'""", (now, expired))
             if event_type == "document.deleted":
-                return None, False
+                return False
             row = db.execute("SELECT text_hash,char_count FROM source_documents WHERE document_id=?", (current_id,)).fetchone()
             if row is None or row[0] == payload.get("old_snapshot_hash"):
-                return None, False
+                return False
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             build_index = row["char_count"] > 50_000 and (
                 "semantic_indices" not in tables or not db.execute(
@@ -570,9 +560,8 @@ class AgentRouter:
                 ).fetchone()
             )
             if event_type != "document.snapshot_carried_forward" or not payload.get("new_chapters"):
-                return None, build_index
+                return build_index
             rules = (
-                ("knowledge_rescan_on_append", "knowledge_scan_ranges", "open_knowledge_build", "补扫小说世界"),
                 ("wiki_compile_on_append", "llm_wiki_pages", "open_wiki_compile", "补编 Wiki"),
             )
             for rule, table, action, title in rules:
@@ -592,18 +581,9 @@ class AgentRouter:
                                 "scope_start": payload.get("scope_start")}),
                             f"{rule}:{current_id}:{row[0]}", now))
 
-            if "knowledge_scan_ranges" in tables and db.execute(
-                "SELECT 1 FROM knowledge_scan_ranges WHERE document_id=? AND snapshot_hash=?", (current_id, row[0])
-            ).fetchone():
-                return row[0], build_index
-            return None, build_index
+            return build_index
 
-        snapshot, build_index = self.store.run(apply)
-        with self.lock:
-            if old_id or event_type == "document.deleted":
-                self.precompute.pop(old_id or current_id, None)
-            if snapshot and precompute_script in self.scripts:
-                self.precompute[current_id] = (snapshot, precompute_script)
+        build_index = self.store.run(apply)
         if self.notify:
             self.emit("suggestion", document_id=current_id)
         return {"build_local_index": build_index}
@@ -653,13 +633,7 @@ class AgentRouter:
     def handle(self, frame):
         op = frame.get("op")
         task_id = frame.get("task_id")
-        if op == "script":
-            source = frame["source"].encode()
-            digest = hashlib.sha256(source).hexdigest()
-            if frame["sha256"] != digest:
-                raise ValueError("script checksum")
-            self.scripts[digest] = source
-        elif op == "spawn":
+        if op == "spawn":
             self.spawn(frame)
         elif op in {"stdin", "close_stdin", "cancel", "kill"}:
             with self.lock:
@@ -676,7 +650,7 @@ class AgentRouter:
             if frame.get("request_id"):
                 self.emit("reply", request_id=frame["request_id"], data=None)
         elif op == "event":
-            data = self.event(frame["type"], frame.get("payload", {}), frame.get("precompute_script"))
+            data = self.event(frame["type"], frame.get("payload", {}))
             if frame.get("request_id"):
                 self.emit("reply", request_id=frame["request_id"], data=data)
         elif op in {"resume", "suggestions", "ack_suggestion", "interrupted_indices"}:
@@ -706,14 +680,14 @@ class AgentRouter:
             self.emit("reply", request_id=frame["request_id"], data=data)  # 返回是否允许删除。
 
 
-def router_main():
+def router_main(cli_path, engine_keys):
     input_pipe, output = sys.stdin.buffer, sys.stdout.buffer
     handshake = json.loads(input_pipe.readline())
     token = handshake.get("token")
     if (handshake.get("op") != "hello" or handshake.get("protocol") != 1 or
             not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token)):
         return
-    router = AgentRouter(sys.argv[1], handshake["bootstrap"], output, notify=handshake.get("notify") is True)
+    router = AgentRouter(sys.argv[1], cli_path, engine_keys, output, notify=handshake.get("notify") is True)
     try:
         router.emit("ready", protocol=1, router_version="1")
         for line in input_pipe:
@@ -732,7 +706,3 @@ def router_main():
                                 message="本地任务调度器未完成请求。")
     finally:
         router.shutdown()
-
-
-if __name__ == "__main__":
-    router_main()

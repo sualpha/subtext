@@ -17,26 +17,19 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-if "EngineError" not in globals():
-    from engine_settings import (
-        EngineError,
-        MeteredModel,
-        PROVIDERS,
-        StructuredModel,
-        prepare_engine_tables,
-        resolve_companion_profile,
-        resolve_task_profile,
-        structured_schema,
-        task_model_error,
-    )
-if "lookup_quick_encyclopedia" not in globals():
-    from historical_search import lookup_quick_encyclopedia
-if "CancelToken" not in globals():
-    try:
-        from agent_runtime import CancelToken, read_agent_request
-    except ImportError:
-        CancelToken = None
-        read_agent_request = None
+from engine_settings import (
+    EngineError,
+    MeteredModel,
+    PROVIDERS,
+    StructuredModel,
+    prepare_engine_tables,
+    resolve_companion_profile,
+    resolve_task_profile,
+    structured_schema,
+    task_model_error,
+)
+from historical_search import lookup_quick_encyclopedia
+from agent_runtime import CancelToken, read_agent_request
 
 
 def _ql_open_db(path):
@@ -778,5 +771,5 @@ def quick_lookup_main():
         print(json.dumps({"status": "failure", "error": str(error)}, ensure_ascii=False), flush=True)
 
 
-if __name__ == "__main__" and not globals().get("_SUBTEXT_DEFER_MAIN"):
+if __name__ == "__main__":
     quick_lookup_main()

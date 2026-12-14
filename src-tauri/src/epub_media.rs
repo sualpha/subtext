@@ -1,27 +1,12 @@
-use rusqlite::{params, Connection, OpenFlags};
+use crate::python::bundles::EPUB_MEDIA_ENGINE;
+use crate::python::call_python;
+use crate::storage::{library_path, open_readonly_db};
+use rusqlite::params;
 use serde_json::{json, Value};
 use std::path::Path;
 use tauri::AppHandle;
 
 const EPUB_MEDIA_PARSER_VERSION: i64 = 2;
-
-const EPUB_MEDIA_ENGINE: &str = concat!(
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    "_SUBTEXT_CORPUS_LIBRARY_ONLY = True\n",
-    include_str!("../../backend/library/corpus.py"),
-    "\n",
-    include_str!("../../backend/library/epub_media.py"),
-);
-
-fn open_readonly_db(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
-    Ok(conn)
-}
 
 fn map_media_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
     Ok(json!({
@@ -150,7 +135,7 @@ pub(crate) async fn ensure_and_list_epub_media(
     let want_all = include_all.unwrap_or(false);
     let force = force_rebuild.unwrap_or(false);
     if !force {
-        let lib_path = super::library_path(&app)?;
+        let lib_path = library_path(&app)?;
         let doc_clone = document_id.clone();
         let fast = tauri::async_runtime::spawn_blocking(move || {
             read_epub_media_fast(&lib_path, &doc_clone, start_offset, end_offset, want_all)
@@ -163,7 +148,7 @@ pub(crate) async fn ensure_and_list_epub_media(
         }
     }
 
-    super::call_python(
+    call_python(
         app,
         EPUB_MEDIA_ENGINE,
         json!({
@@ -187,7 +172,7 @@ pub(crate) async fn read_epub_media_batch(
     if media_ids.is_empty() {
         return Ok(json!({ "items": {} }));
     }
-    super::call_python(
+    call_python(
         app,
         EPUB_MEDIA_ENGINE,
         json!({

@@ -242,7 +242,7 @@ class HistoricalFactSearchTests(unittest.IsolatedAsyncioTestCase):
                     "action": "call_tools",
                     "brief_note": "先查书内原文，再检索江宁织造真实时代背景与原型论文。",
                     "tool_calls": [
-                        {"name": "read_window", "arguments_json": json.dumps({"start_offset": 0, "length": 300})},
+                        {"name": "read_passages", "arguments_json": json.dumps({"start_offset": 0, "length": 300})},
                         {"name": "search_historical_and_web", "arguments_json": json.dumps({"query": "江宁织造 曹雪芹", "focus": "prototype"})},
                     ],
                     "final_answer": {"summary": "", "limitations": "", "sections": [], "follow_up_suggestions": []},
@@ -252,7 +252,7 @@ class HistoricalFactSearchTests(unittest.IsolatedAsyncioTestCase):
                     "brief_note": "先验证防造假拒绝伪造摘录，再锁定真实的书内引文与外部快照。",
                     "tool_calls": [
                         {
-                            "name": "pin_evidence",
+                            "name": "record_note",
                             "arguments_json": json.dumps({
                                 "claim_type": "explicit_fact",
                                 "proposition": "书中提及顺治年间江宁织造衙门采办云锦的旧账。",

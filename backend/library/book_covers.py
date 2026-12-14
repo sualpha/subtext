@@ -25,16 +25,15 @@ from urllib.parse import unquote, urlsplit
 from zipfile import BadZipFile, ZipFile
 from zlib import error as CompressionError
 
-if "open_library" not in globals():
-    from corpus import (
-        MAX_FILE_BYTES,
-        CorpusError,
-        epub_check_encryption,
-        epub_member,
-        epub_path,
-        epub_xml,
-        open_library,
-    )
+from corpus import (
+    MAX_FILE_BYTES,
+    CorpusError,
+    epub_check_encryption,
+    epub_member,
+    epub_path,
+    epub_xml,
+    open_library,
+)
 
 
 MAX_COVER_BYTES = 4 * 1024 * 1024

@@ -1,6 +1,5 @@
 import asyncio
-import agent_runtime
-
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -11,9 +10,6 @@ from tempfile import TemporaryDirectory
 
 import corpus
 import engine_settings
-import markdown_export
-import research_harness_spec
-import research_harness
 import research_sessions as sessions
 from test_engine_ipc import engine_command, engine_input
 
@@ -41,15 +37,12 @@ class ResearchSessionsTests(unittest.IsolatedAsyncioTestCase):
             engine_settings.save_preferences(db, "codex", "demo-model", "medium")
 
     def test_sessions_are_isolated_and_concatenated_script_runs_cleanly(self):
-        script = "\n".join(
-            Path(mod.__file__).read_text(encoding="utf-8")
-            for mod in (agent_runtime, markdown_export, engine_settings, research_harness_spec, research_harness, sessions)
-        )
-        cmd = engine_command(self.db_path)
+
+        cmd = engine_command("research", self.db_path)
 
         def call(command, **payload):
             proc = subprocess.run(
-                cmd, input=engine_input(script, {"command": command, **payload}),
+                cmd, input=engine_input({"command": command, **payload}),
                 capture_output=True, check=True, timeout=10,
             )
             reply = json.loads(proc.stdout)
@@ -86,11 +79,10 @@ class ResearchSessionsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(preview["compat_base_url"], "https://first.example.com/v1")
             engine_settings.save_compat_config(db, "https://second.example.com/v1", "新端点")
 
-        script = "\n".join(Path(mod.__file__).read_text(encoding="utf-8")
-                           for mod in (agent_runtime, markdown_export, engine_settings, research_harness_spec, research_harness, sessions))
+
         request = {"command": "run_turn", "document_id": self.doc_id, "session_id": session["session_id"],
                    "question": question, "preview_id": preview["preview_id"], "authorized": True}
-        result = subprocess.run(engine_command(self.db_path), input=engine_input(script, request),
+        result = subprocess.run(engine_command("research", self.db_path), input=engine_input(request),
                                 capture_output=True, check=True, timeout=5)
         reply = json.loads(result.stdout)
         self.assertEqual(reply["status"], "failure")
@@ -238,6 +230,48 @@ class ResearchSessionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome["status"], "insufficient_evidence")
         self.assertEqual(outcome["points"], [])
         self.assertIn("暂未找到", outcome["summary"])
+
+    def test_exported_markdown_strips_inline_citation_codes(self):
+        with closing(corpus.open_library(self.db_path)) as db:
+            session = sessions.create_session(db, self.doc_id)
+            preview = sessions.prepare_turn_preview(
+                db, self.doc_id, session["session_id"], "旧铜炉代表什么？",
+            )
+            quote = "周明递过一只旧铜炉"
+            start = self.text.index(quote)
+            outcome = {
+                "turn_id": "t_export_clean",
+                "status": "completed",
+                "summary": "旧铜炉象征临别约定 [E274] [E276]、[E278] 。",
+                "limitations": "仅限于当前段落 [E274]。",
+                "points": [{
+                    "evidence_id": "E274",
+                    "claim_type": "explicit_fact",
+                    "interpretation": "周明以旧铜炉相赠 [E274]。",
+                    "start_offset": start,
+                    "end_offset": start + len(quote),
+                    "quote": quote,
+                    "quote_hash": hashlib.sha256(quote.encode("utf-8")).hexdigest(),
+                }],
+                "deliverable": {
+                    "sections": [{
+                        "heading": "赠炉细节",
+                        "content": "临别前周明递过旧铜炉 [E274] [E276] ，并提到江南封冻 [W12]。",
+                        "evidence_ids": ["E274", "E276"],
+                    }],
+                },
+                "omitted": 0,
+                "attempts": 1,
+            }
+            sessions.persist_turn(db, preview, outcome)
+            md = sessions.render_session_markdown(db, self.doc_id, session["session_id"])
+            self.assertIn("旧铜炉象征临别约定。", md)
+            self.assertIn("临别前周明递过旧铜炉，并提到江南封冻。", md)
+            self.assertIn("#### 观点 1（原文事实）", md)
+            self.assertIn(quote, md)
+            self.assertNotIn("E274", md)
+            self.assertNotIn("E276", md)
+            self.assertNotIn("W12", md)
 
 
 if __name__ == "__main__":

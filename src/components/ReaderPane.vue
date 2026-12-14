@@ -2,7 +2,7 @@
 import {
   Bookmark as BookmarkIcon, BookOpen, ChevronDown, ChevronLeft, ChevronRight, CornerUpLeft,
   Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, Maximize2, MessageSquarePlus, Minimize2,
-  MoreHorizontal, SkipBack, SkipForward, Sparkles, Type, X,
+  MoreHorizontal, Sparkles, Type, X,
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
@@ -20,6 +20,7 @@ import {
   type LocalQuoteMatch, type ReferenceLink,
 } from '../quickLookup'
 import type { ReadingPreferences } from '../readingPreferences'
+import { PagedWheelGesture } from '../utils/wheelPaging'
 import ChapterGuideCard from './ChapterGuideCard.vue'
 import ReaderAnnotationPopover from './ReaderAnnotationPopover.vue'
 import ReaderLookupPopover, {
@@ -115,8 +116,6 @@ const tocToggle = ref<HTMLButtonElement | null>(null)
 const tocPanel = ref<HTMLElement | null>(null)
 const mobileTocOpen = computed(() => props.mobile && showToc.value && Boolean(props.catalog?.chapters.length))
 const scrollVisibleOffset = ref<number | null>(null)
-const isScrubbing = ref(false)
-const scrubOffset = ref(0)
 const swipeHint = ref<{ dir: 'prev' | 'next'; label: string; progress: number; blocked: boolean } | null>(null)
 let controlledScrollTop: number | undefined
 let swipeAccumX = 0
@@ -151,9 +150,7 @@ const pagedAnimate = ref(false)
 let pagedResizeObserver: ResizeObserver | null = null
 let pagedMeasureRaf: number | undefined
 let pendingPagedRestoreOffset: number | null = null
-let pagedWheelAccum = 0
-let pagedWheelCooldownUntil = 0
-let pagedWheelResetTimer: number | undefined
+const pagedWheel = new PagedWheelGesture()
 
 const pagedGeometry = computed(() => {
   const hostW = pagedHostWidth.value
@@ -221,13 +218,6 @@ const pagedRightPageNumber = computed(() =>
   pagedGeometry.value.effectiveColumns === 2 && pagedLeftPageNumber.value < totalPagedColumns.value
     ? pagedLeftPageNumber.value + 1 : null,
 )
-
-const pagedPageRangeLabel = computed(() => {
-  const left = pagedLeftPageNumber.value
-  const right = pagedRightPageNumber.value
-  if (right !== null && right > left) return `${left}–${right}`
-  return String(left)
-})
 
 const canTurnPrevVisual = computed(() => {
   if (!props.page) return false
@@ -994,7 +984,7 @@ onBeforeUnmount(() => {
   pagedResizeObserver?.disconnect()
   pagedResizeObserver = null
   if (pagedMeasureRaf !== undefined) window.cancelAnimationFrame(pagedMeasureRaf)
-  if (pagedWheelResetTimer !== undefined) window.clearTimeout(pagedWheelResetTimer)
+  pagedWheel.reset()
   if (swipeResetTimer !== undefined) window.clearTimeout(swipeResetTimer)
   if (swipeUnlockTimer !== undefined) window.clearTimeout(swipeUnlockTimer)
   if (swipeHintClearTimer !== undefined) window.clearTimeout(swipeHintClearTimer)
@@ -1009,7 +999,7 @@ watch([() => props.page, () => props.loading, () => props.book?.document_id], ()
   subbarDimmed.value = false
   lastScrollTop = 0
   swipeAccumX = 0
-  pagedWheelAccum = 0
+  pagedWheel.clearAccumulation()
 })
 
 watch(() => props.book?.document_id, () => {
@@ -1017,6 +1007,7 @@ watch(() => props.book?.document_id, () => {
   currentSpread.value = 0
   totalPagedColumns.value = 1
   totalPagedSpreads.value = 1
+  pagedWheel.reset()
 })
 
 watch([isPaged, pagedCanvasHost], ([paged]) => {
@@ -1301,10 +1292,9 @@ function jumpNextStep() {
 }
 
 const maxBookOffset = computed(() => Math.max(1, (props.book?.char_count ?? 1) - 1))
-const displayedOffset = computed(() => (isScrubbing.value ? scrubOffset.value : readingOffset.value))
 const scrubPercentNum = computed(() => {
   if (!props.book || props.book.char_count <= 1) return 0
-  return Math.max(0, Math.min(100, (displayedOffset.value / maxBookOffset.value) * 100))
+  return Math.max(0, Math.min(100, (readingOffset.value / maxBookOffset.value) * 100))
 })
 const scrubPercentText = computed(() => {
   const v = scrubPercentNum.value
@@ -1312,27 +1302,6 @@ const scrubPercentText = computed(() => {
   if (v >= 99.95) return '100%'
   return `${v.toFixed(1)}%`
 })
-const scrubPreviewChapter = computed(() => {
-  const ch = chapterAt(props.catalog, scrubOffset.value)
-  if (ch) return ch.title
-  return scrubOffset.value === 0 ? '书籍开头' : '正文'
-})
-const scrubPreviewSegment = computed(() => Math.floor(scrubOffset.value / PAGE_SEGMENT_SIZE) + 1)
-
-function onScrubInput(event: Event) {
-  const val = Number((event.target as HTMLInputElement).value)
-  if (!Number.isFinite(val)) return
-  isScrubbing.value = true
-  scrubOffset.value = Math.max(0, Math.min(maxBookOffset.value, Math.round(val)))
-}
-
-function onScrubChange(event: Event) {
-  const val = Number((event.target as HTMLInputElement).value)
-  isScrubbing.value = false
-  if (!Number.isFinite(val) || !props.book) return
-  const clamped = Math.max(0, Math.min(maxBookOffset.value, Math.round(val)))
-  emit('jumpToOffset', clamped)
-}
 
 const SWIPE_TRIGGER_PX = 95
 const SWIPE_HINT_DEADZONE = 18
@@ -1354,6 +1323,10 @@ function isHorizontallyScrollableTarget(target: EventTarget | null): boolean {
 
 function scheduleSwipeReset() {
   if (swipeResetTimer !== undefined) window.clearTimeout(swipeResetTimer)
+  if (swipeUnlockTimer !== undefined) {
+    window.clearTimeout(swipeUnlockTimer)
+    swipeUnlockTimer = undefined
+  }
   swipeResetTimer = window.setTimeout(() => {
     swipeResetTimer = undefined
     swipeAccumX = 0
@@ -1372,8 +1345,8 @@ function scheduleSwipeReset() {
 }
 
 function handleReaderWheel(event: WheelEvent) {
-  if (!props.book || !props.page || props.loading) return
-  if (popoverTarget.value || annotationPopoverTarget.value || isScrubbing.value) return
+  if (!props.book) return
+  if (popoverTarget.value || annotationPopoverTarget.value) return
   if (event.ctrlKey || event.metaKey || event.altKey) return
   if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
 
@@ -1381,32 +1354,35 @@ function handleReaderWheel(event: WheelEvent) {
   const rawDy = event.deltaMode === 1 ? event.deltaY * 24 : event.deltaY
   const absX = Math.abs(rawDx)
   const absY = Math.abs(rawDy)
+  const blocked = !props.page || props.loading || pendingPagedRestoreOffset !== null
 
   if (isPaged.value) {
     // 若指针位于可滚动的导览浮层详情内，允许其正常纵滚不触发翻页
     const targetEl = event.target instanceof HTMLElement ? event.target : null
     if (targetEl?.closest('.chapter-guide-body')) return
-    if (absX < 1 && absY < 1) return
+    if (absX < 0.5 && absY < 0.5) return
     event.preventDefault()
-    if (pagedWheelResetTimer !== undefined) window.clearTimeout(pagedWheelResetTimer)
-    pagedWheelResetTimer = window.setTimeout(() => {
-      pagedWheelResetTimer = undefined
-      pagedWheelAccum = 0
-    }, 180)
-    if (Date.now() < pagedWheelCooldownUntil) return
-    const delta = absX > absY * 1.15 ? rawDx : rawDy
-    if (pagedWheelAccum !== 0 && Math.sign(delta) !== Math.sign(pagedWheelAccum)) {
-      pagedWheelAccum = 0
-    }
-    pagedWheelAccum += delta
-    if (Math.abs(pagedWheelAccum) >= 40) {
-      const dir: 'prev' | 'next' = pagedWheelAccum > 0 ? 'next' : 'prev'
-      pagedWheelAccum = 0
-      pagedWheelCooldownUntil = Date.now() + 300
+    const dir = pagedWheel.onWheel({
+      dx: rawDx,
+      dy: rawDy,
+      now: Date.now(),
+      disabled: blocked,
+    })
+    if (dir) {
       turnVisualPage(dir)
     }
     return
   }
+
+  // 滚动模式下若仍处于一次横滑惯性锁定期，持续吸收残余水平惯性（含加载中与斜向漂移）
+  if (swipeLocked && absX >= 1) {
+    if (absX > absY * 0.75 && !isHorizontallyScrollableTarget(event.target)) {
+      event.preventDefault()
+    }
+    scheduleSwipeReset()
+    return
+  }
+  if (blocked) return
 
   // 仅响应明显的双指水平滑动，严防纵向滚屏误触
   if (absX < 2 || absX <= absY * 1.5) return
@@ -1890,73 +1866,6 @@ defineExpose({
         <span class="reader-swipe-hint-label">{{ swipeHint.label }}</span>
         <ChevronRight v-if="swipeHint.dir === 'next'" aria-hidden="true" />
       </div>
-
-      <!-- 底部章节进度跳转条（支持上一章/下一章直跳、拖拽实时预览章节名并保留原位置返回） -->
-      <footer
-        v-if="book && page"
-        class="reader-progress-dock"
-        :class="{ 'is-dimmed': subbarDimmed && !isScrubbing, 'is-scrubbing': isScrubbing }"
-        aria-label="章节进度跳转栏"
-        data-non-corpus="true"
-      >
-        <button
-          class="progress-chap-btn"
-          type="button"
-          :disabled="loading || !canJumpPrev"
-          :title="hasChapters ? (prevChapter ? `上一章：${prevChapter.title}` : '已是第一章') : '上一段'"
-          :aria-label="hasChapters ? '上一章' : '上一段'"
-          @click="jumpPrevStep"
-        >
-          <SkipBack aria-hidden="true" /><span>{{ hasChapters ? '上一章' : '上一段' }}</span>
-        </button>
-
-        <div class="progress-scrubber-wrap">
-          <div
-            v-if="isScrubbing"
-            class="progress-scrub-tooltip"
-            :style="{ '--scrub-pct': `${scrubPercentNum.toFixed(1)}%` }"
-            role="status"
-          >
-            <span class="progress-scrub-chapter">{{ scrubPreviewChapter }}</span>
-            <span class="progress-scrub-meta tabular">
-              {{ scrubPercentText }} · 第 {{ scrubPreviewSegment }} / {{ totalSegments }} 段
-            </span>
-          </div>
-          <input
-            class="progress-scrubber"
-            type="range"
-            :min="0"
-            :max="maxBookOffset"
-            :value="displayedOffset"
-            :disabled="loading || book.char_count <= 1"
-            :style="{ '--scrub-pct': `${scrubPercentNum.toFixed(1)}%` }"
-            aria-label="拖动跳转全书阅读进度"
-            @input="onScrubInput"
-            @change="onScrubChange"
-          />
-        </div>
-
-        <button
-          class="progress-chap-btn"
-          type="button"
-          :disabled="loading || !canJumpNext"
-          :title="hasChapters ? (nextChapter ? `下一章：${nextChapter.title}` : '已是最后一章') : '下一段'"
-          :aria-label="hasChapters ? '下一章' : '下一段'"
-          @click="jumpNextStep"
-        >
-          <span>{{ hasChapters ? '下一章' : '下一段' }}</span><SkipForward aria-hidden="true" />
-        </button>
-
-        <span
-          class="progress-dock-readout tabular"
-          :title="isPaged
-            ? `本段第 ${pagedPageRangeLabel} / ${totalPagedColumns} 页 · 全书进度 ${scrubPercentText}`
-            : `第 ${currentSegment} / ${totalSegments} 段 · 当前进度 ${scrubPercentText}`"
-        >
-          <template v-if="isPaged">本段 {{ pagedPageRangeLabel }}/{{ totalPagedColumns }} 页 · {{ scrubPercentText }}</template>
-          <template v-else>{{ currentSegment }}/{{ totalSegments }} 段 · {{ scrubPercentText }}</template>
-        </span>
-      </footer>
 
       <!-- 唯一统一选区浮动操作栏（松手后浮现；短选区高频外露查词/百科/AI语境/批注，长选区优先无遮罩带入右侧研究） -->
       <div

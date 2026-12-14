@@ -22,26 +22,27 @@ npm run desktop:dev
 | --- | --- | --- |
 | 前端界面 | `src/` | Vue 3 + TypeScript + Vite，严格使用 `styles.css` 语义变量兼容宣纸/素白/墨韵三套主题 |
 | 桌面壳与加速 | `src-tauri/src/` | Tauri 2 IPC、`rusqlite` 只读快路径、离线词典、SFNT 本机字库扫描与 `ort` 本地向量服务 |
-| 本地研究引擎 | `backend/` | **纯 Python 3.10+ 标准库**（禁止引入第三方运行时依赖），生产时由 `src-tauri/src/*.rs` 通过 `include_str!` 按需拼接执行 |
+| 本地研究引擎 | `backend/` | **纯 Python 3.10+ 标准库**（禁止引入第三方运行时依赖），通过 [统一入口](backend/cli.py) 在隔离子进程运行，发行版携带 Python 模块 |
 
-> 注意：`src-tauri/src/*.rs` 通过 `concat!(include_str!(...))` 拼接多个 Python 模块运行，修改 `backend/` 后务必运行 `backend/tests/test_bundle_hygiene.py` 确保无顶层符号冲突、且每个 `include_str!` 路径真实存在。
+### 修改工作区任务和桌面命令
+
+- Vue 的 `App.vue` 负责组装工作区。`src/composables/` 中的 `useBookSync` 和 `useWikiCompile` 分别维护追更和预编译状态，复用 `useJobPolling`。任务结束时清空任务编号即可停止轮询。工作区退出会丢弃迟到的状态响应。
+- Rust 的 `main.rs` 注册命令和应用状态。书库命令在 `library.rs`，数据库路径和封面、插图共用的只读连接在 `storage.rs`，Markdown 保存对话框在 `exports.rs`。
+- `python.rs` 负责解释器选择和隔离进程，`python/protocol.rs` 处理通用响应与进度。后台任务由 `task_bridge.rs` 选择路由或直连，`task_bridge/worker.rs` 管理请求写入和进程回收。单书研究的追问、轨迹与证据交付仍由专用处理逻辑负责。
+- 新增桌面命令时同步检查 Python CLI 的引擎键和 Rust 调用。隔离进程回归覆盖 UTF-8、协议和任务生命周期。
 
 ## 核心架构红线（不可破坏）
 
-改动前请先阅读 [docs/Subtext_ARCH_v1.0.md](docs/Subtext_ARCH_v1.0.md) 中的 `INV-01`–`INV-18`，重点遵守：
-
-1. **原文不可变与精确坐标（INV-01 / INV-02）**：不得原地修改已导入原文快照；一切引文锚点严格使用从 0 开始的 Unicode 码点偏移 `[start_offset, end_offset)` 与 `quote_hash` 校验。
-2. **证据可溯源与独立复核（INV-06 / INV-10 / INV-18）**：AI 生成的研究结论与主题导图引文必须回落到可校验的原文锚点，禁止编造坐标或跳过复核闸门。
-3. **本地优先与凭据隔离**：不引入账号体系、云同步或静默数据上传；API Key 只能写入系统凭据存储，严禁落入 SQLite、日志、导出或备份文件。
-4. **访问控制边界**：书源/外部抓取遇登录墙、HTTP 401/403 或验证码时必须诚实报错并保留已下内容，不得绕过访问限制。
+改动前请阅读 [ARCH v2.0](docs/Subtext_ARCH_v2.0.md)。正文修订创建新快照，引用通过 Unicode 码点坐标与 SHA-256 校验。业务数据与系统凭据保持本地管理。研究过程披露授权范围、实际精读覆盖和语境。
 
 ## 提交 PR 前的检查清单
 
 ```sh
-# 1. 前端类型检查与生产构建
+# 1. 前端类型检查、生产构建与工作区任务测试
 npm run build
+npm run test:workspace
 
-# 2. 全量 Python 后端单元测试（含拼接卫生与架构不变量检查）
+# 2. 全量 Python 后端单元测试（含隔离 CLI、原文坐标与范围检查）
 npm run test:backend
 
 # 3. Rust 编译与单元测试

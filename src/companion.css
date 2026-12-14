@@ -143,8 +143,7 @@
   .topbar-book-sub,
   .workspace-tabs,
   .topbar-right,
-  .reader-subbar .subbar-focus-btn,
-  .reader-progress-dock
+  .reader-subbar .subbar-focus-btn
 ) {
   display: none;
 }

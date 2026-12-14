@@ -377,7 +377,7 @@ async function runDeleteDocument() {
 
       <!-- LLM-Wiki Precompile Banner (Strictly for Non-Fiction / Philosophy / Biography — NOT Novels!) -->
       <section
-        v-if="bookProfile?.document_id === book.document_id && (book.primary_genre || bookProfile.primary_genre) !== 'fiction_narrative' && (bookProfile.should_suggest_wiki || (bookProfile.wiki_stats?.total_pages ?? 0) > 0 || currentWikiCompile)"
+        v-if="bookProfile?.document_id === book.document_id && (bookProfile.should_suggest_wiki || (bookProfile.wiki_stats?.total_pages ?? 0) > 0 || currentWikiCompile)"
         class="callout callout-info"
         aria-label="本书 LLM-Wiki 复利知识网状态"
       >

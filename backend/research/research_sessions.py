@@ -15,41 +15,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-if "CancelToken" not in globals():
-    from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
+from agent_runtime import CancelToken, ctl, read_agent_request, run_cancellable
 
-if "MarkdownExportError" not in globals():
-    from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
-if "EngineError" not in globals():
-    from engine_settings import (
-        EngineError, MeteredModel, StructuredModel, resolve_task_profile, task_model_error,
-    )
-if "run_harness_research" not in globals():
-    try:
-        from research_harness import (
-            HarnessError, InteractiveChannel, build_single_doc_manifest, run_harness_research,
-        )
-    except ImportError:
-        class HarnessError(Exception):
-            pass
-        InteractiveChannel = None
-        build_single_doc_manifest = None
-        run_harness_research = None
-if "compute_book_profile" not in globals():
-    try:
-        from book_profiler import compute_book_profile
-    except ImportError:
-        compute_book_profile = None
-if "hybrid_retrieve_chunks" not in globals():
-    try:
-        from semantic_index import hybrid_retrieve_chunks
-    except ImportError:
-        hybrid_retrieve_chunks = None
-if "get_llm_wiki_index" not in globals():
-    try:
-        from llm_wiki_engine import get_llm_wiki_index
-    except ImportError:
-        get_llm_wiki_index = None
+from markdown_export import (
+    MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, strip_inline_citations, write_markdown,
+)
+from engine_settings import (
+    EngineError, MeteredModel, StructuredModel, resolve_task_profile, task_model_error,
+)
+from research_harness import (
+    HarnessError, InteractiveChannel, build_single_doc_manifest, run_harness_research,
+)
+from book_profiler import compute_book_profile
+from semantic_index import hybrid_retrieve_chunks
+from llm_wiki_engine import get_llm_wiki_index
 
 
 
@@ -373,6 +352,9 @@ def hydrate_turn(row, source_text, current_hash, feedback=None):
             "end_offset": point["end_offset"],
             "quote_hash": point["quote_hash"],
             "chapter": point.get("chapter"),
+            "coordinate": point.get("coordinate"),
+            "discourse_role": point.get("discourse_role"),
+            "speaker_hint": point.get("speaker_hint"),
             "quote": verify_point_quote(source_text, snapshot_matches, point),
         }
         for point in raw_points
@@ -1097,7 +1079,8 @@ def prepare_harness_context(db, document_id, session_id, question, depth=None,
 
 async def execute_harness_turn(db_path, context, history, primary_model, review_model=None, *,
                                subagent_model=None, attached_range=None, compat_native_spec=None,
-                               report_phase=None, report_event=None, interactive_channel=None):
+                               report_phase=None, report_event=None, interactive_channel=None,
+                               enable_wiki_writeback=True):
     turn_id = uuid4().hex
     with closing(sqlite3.connect(db_path, timeout=15.0)) as read_db:
         read_db.row_factory = sqlite3.Row
@@ -1128,7 +1111,7 @@ async def execute_harness_turn(db_path, context, history, primary_model, review_
             model_name=context.get("model"),
             provider=context.get("provider"),
             subagent_model=subagent_model or primary_model,
-            enable_wiki_writeback=True,
+            enable_wiki_writeback=enable_wiki_writeback,
             turn_id=turn_id,
             interactive_channel=interactive_channel,
         )
@@ -1143,6 +1126,9 @@ async def execute_harness_turn(db_path, context, history, primary_model, review_
             "end_offset": ev["end_offset"],
             "quote_hash": ev["quote_hash"],
             "chapter": ev.get("chapter"),
+            "coordinate": ev.get("coordinate"),
+            "discourse_role": ev.get("discourse_role"),
+            "speaker_hint": ev.get("speaker_hint"),
             "quote": ev["quote"],
         }
         for ev in result["verified_evidences"]
@@ -1168,6 +1154,8 @@ async def execute_harness_turn(db_path, context, history, primary_model, review_
             "sections": result["sections"],
             "follow_up_suggestions": result.get("follow_up_suggestions") or [],
             "clarifications": result.get("clarifications") or [],
+            "agenda": result.get("research_agenda"),
+            "coverage_strata": result.get("coverage_strata"),
         },
         "strategy_mode": stored_strategy,
         "wiki_writeback": result.get("wiki_writeback") or {},
@@ -1205,6 +1193,9 @@ def persist_turn(db, preview, outcome):
             "end_offset": pt["end_offset"],
             "quote_hash": pt["quote_hash"],
             "chapter": pt.get("chapter"),
+            "coordinate": pt.get("coordinate"),
+            "discourse_role": pt.get("discourse_role"),
+            "speaker_hint": pt.get("speaker_hint"),
         }
         for pt in outcome["points"]
     ]
@@ -1217,6 +1208,13 @@ def persist_turn(db, preview, outcome):
     web_sources_data = outcome.get("web_sources") or []
     diagrams_data = outcome.get("diagrams") or []
     with db:
+        snapshot = db.execute("""
+            SELECT d.text_hash, s.snapshot_hash FROM research_sessions s
+            JOIN source_documents d ON d.document_id = s.document_id
+            WHERE s.session_id = ? AND s.document_id = ?
+        """, (preview["session_id"], preview["document_id"])).fetchone()
+        if snapshot is None or tuple(snapshot) != (preview["snapshot_hash"],) * 2:
+            raise ResearchError("本轮绑定的原文快照已变更或不可用。")
         db.execute("""
             INSERT INTO research_turns (
                 turn_id, session_id, document_id, snapshot_hash, question,
@@ -1354,21 +1352,23 @@ def render_session_markdown(db, document_id, session_id):
             f"- 引擎 · {engine_name} / {model_name}",
             f"- 时间（UTC） · {turn['created_at']}",
             "", "### 中断 · 部分结果" if turn["status"] == "partial" else "### 综合结论",
-            "", markdown_text(turn["summary"]),
+            "", markdown_text(strip_inline_citations(turn["summary"])),
         ])
         sections = (turn.get("deliverable") or {}).get("sections") or []
         if sections:
             lines.extend(["", "### 深度分析"])
             for sec in sections:
-                lines.extend(["", f"#### {markdown_text(sec.get('heading') or '分析要点')}", "", markdown_text(sec.get("content") or "")])
+                lines.extend([
+                    "", f"#### {markdown_text(sec.get('heading') or '分析要点')}", "",
+                    markdown_text(strip_inline_citations(sec.get("content") or "")),
+                ])
         if turn["points"]:
             lines.extend(["", "### 通过复核的证据观点"])
             for p_idx, point in enumerate(turn["points"], start=1):
                 label = CLAIM_TYPES.get(point["claim_type"], "文学解读")
-                ev_tag = f"[{point['evidence_id']}] " if point.get("evidence_id") else ""
                 lines.extend([
-                    "", f"#### {ev_tag}观点 {p_idx}（{label}）", "",
-                    markdown_text(point["interpretation"]), "",
+                    "", f"#### 观点 {p_idx}（{label}）", "",
+                    markdown_text(strip_inline_citations(point["interpretation"])), "",
                 ])
                 if point["quote"] is None:
                     lines.append(f"- 原文引文不可用 · 原坐标 [{point['start_offset']}, {point['end_offset']})")
@@ -1380,13 +1380,12 @@ def render_session_markdown(db, document_id, session_id):
         if turn.get("web_sources"):
             lines.extend(["", "### 外部史实/原型考据快照（非原著正文）"])
             for ws in turn["web_sources"]:
-                wid = f"[{ws['evidence_id']}] " if ws.get("evidence_id") else ""
                 src_label = markdown_text(ws.get("source_label") or ws.get("domain") or "外部信源")
                 tier = markdown_text(ws.get("tier_label") or "外部资料")
                 title_txt = markdown_text(ws.get("title") or ws.get("url") or "")
                 lines.extend([
-                    "", f"#### {wid}{src_label}（{tier}）· {title_txt}", "",
-                    markdown_text(ws.get("note") or ""), "",
+                    "", f"#### {src_label}（{tier}）· {title_txt}", "",
+                    markdown_text(strip_inline_citations(ws.get("note") or "")), "",
                     f"- 链接 · {ws.get('url') or ''}",
                     f"- 抓取时间（UTC） · {ws.get('retrieved_at') or ''}", "",
                 ])
@@ -1433,18 +1432,15 @@ def render_session_markdown(db, document_id, session_id):
             lines.extend(["", "### 已复利沉淀至本书 LLM-Wiki", ""])
             for wp in wb_pages:
                 lines.append(f"- 《{markdown_text(wp.get('title') or wp.get('slug') or '')}》（`{wp.get('slug')}` · v{wp.get('version', 1)} · {wp.get('added_anchors', 0)} 处锚点）")
-        lines.extend(["", "### 覆盖与局限", "", markdown_text(turn["limitations"])])
+        lines.extend(["", "### 覆盖与局限", "", markdown_text(strip_inline_citations(turn["limitations"]))])
     return "\n".join(lines) + "\n"
 
 
-async def cancellable_run_harness_turn(context, history, db_path, attached_range, report_phase, report_event):
+async def cancellable_run_harness_turn(context, history, db_path, attached_range, report_phase, report_event, *,
+                                       listen_stdin=True,
+                                       enable_wiki_writeback=True):
     loop = asyncio.get_running_loop()
-    channel = InteractiveChannel(loop=loop) if InteractiveChannel is not None else None
-    token = CancelToken.install(
-        loop, channel.feed_json_line if channel is not None else None,
-        event=channel.cancelled if channel is not None else None,
-        on_cancel=channel.signal_cancel if channel is not None else None,
-    )
+    channel = InteractiveChannel(loop=loop) if listen_stdin and InteractiveChannel is not None else None
     # 每步结构化步进已自带完整状态上下文，禁用 ACP 会话复用以避免服务端历史滚雪球膨胀；
     # 同时设高优先级让前台聊天在共享 WorkBuddy 锁上插队于后台图谱/Wiki 扫描之前。
     primary = ResearchModel(context, reuse_session=False, priority="high")
@@ -1492,23 +1488,20 @@ async def cancellable_run_harness_turn(context, history, db_path, attached_range
         if context["provider"] == "openai_compat"
         else None
     )
+    token = CancelToken.install(
+        loop, channel.feed_json_line if channel is not None else None,
+        event=channel.cancelled if channel is not None else None,
+        on_cancel=channel.signal_cancel if channel is not None else None,
+    ) if listen_stdin else None
+    work = execute_harness_turn(
+        db_path, context, history, metered_primary,
+        review_model=metered_reviewer, subagent_model=metered_subagent,
+        attached_range=attached_range, compat_native_spec=compat_native_spec,
+        report_phase=report_phase, report_event=report_event, interactive_channel=channel,
+        enable_wiki_writeback=enable_wiki_writeback,
+    )
     try:
-        return await run_cancellable(
-            execute_harness_turn(
-                db_path,
-                context,
-                history,
-                metered_primary,
-                review_model=metered_reviewer,
-                subagent_model=metered_subagent,
-                attached_range=attached_range,
-                compat_native_spec=compat_native_spec,
-                report_phase=report_phase,
-                report_event=report_event,
-                interactive_channel=channel,
-            ),
-            token,
-        )
+        return await run_cancellable(work, token) if token is not None else await work
     except asyncio.CancelledError as error:
         raise EngineError("研究任务已取消。") from error
 

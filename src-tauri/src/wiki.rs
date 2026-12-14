@@ -1,35 +1,12 @@
-use super::task_bridge::{spawn_worker, TaskSpec, WorkerStdin};
-use serde::Deserialize;
+use crate::exports::export_markdown;
+use crate::python::bundles::WIKI_ENGINE;
+use crate::python::{call_python, read_progress, BlankLines};
+use crate::task_bridge::{start_interactive, TaskSpec, WorkerStdin};
 use serde_json::{json, Value};
-use std::{
-    io::{BufRead, BufReader, Write},
-    sync::Mutex,
-};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager, State};
 
-const WIKI_ENGINE: &str = concat!(
-    include_str!("../../backend/core/agent_runtime.py"),
-    "\n",
-    include_str!("../../backend/core/markdown_export.py"),
-    "\n",
-    include_str!("../../backend/core/engine_settings.py"),
-    "\n",
-    include_str!("../../backend/library/book_profiler.py"),
-    "\n",
-    include_str!("../../backend/library/semantic_index.py"),
-    "\n",
-    include_str!("../../backend/knowledge/llm_wiki_engine.py"),
-    "\n",
-    include_str!("../../backend/knowledge/wiki_topics.py"),
-);
 const WIKI_JOB_ERROR: &str = "LLM-Wiki 预编译任务状态不可用，请重试。";
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WikiCompileOutput {
-    Progress { progress: Value },
-    Reply(super::EngineReply),
-}
 
 struct CompileJob {
     id: u64,
@@ -56,7 +33,7 @@ pub async fn generate_wiki_card(
     card_kind: String,
     subject_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         WIKI_ENGINE,
         json!({
@@ -71,7 +48,7 @@ pub async fn generate_wiki_card(
 
 #[tauri::command]
 pub async fn list_wiki_cards(app: AppHandle, document_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         WIKI_ENGINE,
         json!({ "command": "list_cards", "document_id": document_id }),
@@ -85,7 +62,7 @@ pub async fn get_wiki_card(
     document_id: String,
     card_id: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         WIKI_ENGINE,
         json!({ "command": "get_card", "document_id": document_id, "card_id": card_id }),
@@ -99,7 +76,7 @@ pub async fn export_wiki_card(
     document_id: String,
     card_id: String,
 ) -> Result<Option<Value>, String> {
-    super::export_markdown(
+    export_markdown(
         app,
         "导出文学知识卡",
         "知识卡",
@@ -112,7 +89,7 @@ pub async fn export_wiki_card(
 
 #[tauri::command]
 pub async fn get_llm_wiki_index(app: AppHandle, document_id: String) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         WIKI_ENGINE,
         json!({ "command": "get_llm_wiki_index", "document_id": document_id }),
@@ -126,7 +103,7 @@ pub async fn get_llm_wiki_page(
     document_id: String,
     slug: String,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         WIKI_ENGINE,
         json!({ "command": "get_llm_wiki_page", "document_id": document_id, "slug": slug }),
@@ -141,7 +118,7 @@ pub async fn search_llm_wiki(
     query: String,
     page_types: Option<Vec<String>>,
 ) -> Result<Value, String> {
-    super::call_python(
+    call_python(
         app,
         WIKI_ENGINE,
         json!({
@@ -159,7 +136,7 @@ pub async fn export_llm_wiki_notebook(
     app: AppHandle,
     document_id: String,
 ) -> Result<Option<Value>, String> {
-    super::export_markdown(
+    export_markdown(
         app,
         "导出本书 LLM-Wiki 复利笔记",
         "LLM-Wiki笔记",
@@ -177,7 +154,7 @@ pub async fn preview_llm_wiki_compile(
     chapter_indices: Option<Vec<u32>>,
     focus_aspect: Option<String>,
 ) -> Result<Value, String> {
-    super::call_python(app, WIKI_ENGINE, json!({
+    call_python(app, WIKI_ENGINE, json!({
         "command":"preview_llm_wiki_compile", "document_id":document_id,
         "chapter_indices":chapter_indices, "focus_aspect":focus_aspect,
     })).await
@@ -238,10 +215,8 @@ pub fn start_llm_wiki_compile(
 }
 
 fn run_compile_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value, String> {
-    let mut bytes = serde_json::to_vec(&payload).map_err(|_| WIKI_JOB_ERROR)?;
-    bytes.push(b'\n');
     let state = app.state::<WikiCompileJobs>();
-    let mut child = {
+    let child = {
         let mut jobs = state.0.lock().map_err(|_| WIKI_JOB_ERROR)?;
         let job = jobs
             .current
@@ -251,54 +226,29 @@ fn run_compile_job(app: &AppHandle, job_id: u64, payload: Value) -> Result<Value
         if job.cancelled {
             return Err("LLM-Wiki 预编译任务已取消。".into());
         }
-        let mut child = spawn_worker(app, WIKI_ENGINE, TaskSpec { kind: "wiki_compile", label: "Wiki 预编译", payload: &payload, legacy_job: Some(job_id) })?;
-        let write = child.stdin.take().ok_or(WIKI_JOB_ERROR).and_then(|mut pipe| {
-            pipe.write_all(&bytes).map_err(|_| WIKI_JOB_ERROR)?;
-            job.pipe = Some(pipe);
-            Ok(())
-        });
-        if let Err(error) = write {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.into());
-        }
+        let (child, pipe) = start_interactive(
+            app,
+            WIKI_ENGINE,
+            TaskSpec {
+                kind: "wiki_compile",
+                label: "Wiki 预编译",
+                payload: &payload,
+                legacy_job: Some(job_id),
+            },
+            WIKI_JOB_ERROR,
+        )?;
+        job.pipe = Some(pipe);
         child
     };
-    let mut reply = None;
-    let read_res: Result<super::EngineReply, String> = child
-        .stdout
-        .take()
-        .ok_or_else(|| super::PROCESS_ERROR.into())
-        .and_then(|stdout| {
-            for line in BufReader::new(stdout).lines() {
-                let line = line.map_err(|_| super::PROCESS_ERROR)?;
-                match serde_json::from_str::<WikiCompileOutput>(&line)
-                    .map_err(|_| super::PROCESS_ERROR)?
-                {
-                    WikiCompileOutput::Progress { progress } => {
-                        if let Ok(mut jobs) = state.0.lock() {
-                            if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
-                                job.progress = Some(progress);
-                            }
-                        }
-                    }
-                    WikiCompileOutput::Reply(r) => {
-                        reply = Some(r);
-                    }
+    child.finish_stream(|reader| {
+        read_progress(reader, BlankLines::Reject, |progress| {
+            if let Ok(mut jobs) = state.0.lock() {
+                if let Some(job) = jobs.current.as_mut().filter(|job| job.id == job_id) {
+                    job.progress = Some(progress);
                 }
             }
-            reply.ok_or_else(|| super::PROCESS_ERROR.into())
-        });
-    if read_res.is_err() {
-        let _ = child.kill();
-    }
-    if !child.wait().map_err(|error| error.to_string())?.success() {
-        return Err(super::PROCESS_ERROR.into());
-    }
-    match read_res? {
-        super::EngineReply::Success { data } => Ok(data),
-        super::EngineReply::Failure { error } => Err(error),
-    }
+        })
+    })
 }
 
 #[tauri::command]

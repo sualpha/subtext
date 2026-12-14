@@ -6,18 +6,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-import agent_runtime
 import book_profiler
 import corpus
 import engine_settings
 import harness_context
-import hybrid_long_rag
 import llm_wiki_engine
-import markdown_export
 import research_harness_spec
 import research_harness
 import research_sessions
-import rlm_runner
 import wiki_topics
 from test_engine_ipc import engine_command, engine_input
 
@@ -115,7 +111,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_slash["resolved_strategy"], "llm_wiki")
             self.assertEqual(r_slash["cleaned_question"], "梳理全书核心概念")
 
-    def test_load_full_book_rulers_and_hybrid_long_rag_fusion(self):
+    def test_short_full_read_and_hybrid_fusion(self):
         with closing(corpus.open_library(self.db_path)) as db:
             db.row_factory = corpus.sqlite3.Row
             manifest = research_harness.build_single_doc_manifest(
@@ -123,13 +119,13 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             )
             rt = research_harness.ResearchHarnessRuntime(db, manifest)
 
-            full_res = rt.dispatch("load_full_book", {"include_offset_rulers": True})
+            full_res = rt.dispatch("read_passages", {"whole_scope": True})
             self.assertTrue(full_res["ok"])
-            self.assertIn("⟪@offset=0｜", full_res["text"])
+            self.assertEqual(full_res["text"], self.short_novel)
             self.assertTrue(rt.used_direct_full)
 
             # pin_evidence 即使模型误带了路标字符，也能剥离并精确锚定到不可变原文
-            pin = rt.dispatch("pin_evidence", {
+            pin = rt.op_pin_evidence({
                 "claim_type": "attribution",
                 "attribution": "林知远",
                 "proposition": "林知远三年后重见旧铜炉生出念旧之叹。",
@@ -139,11 +135,11 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rt.pinned[pin["evidence_id"]]["quote"], "当年未回头，如今倒念旧了。")
 
             # 混合长窗 RAG 融合测试
-            rag_res = rt.dispatch("hybrid_long_rag", {
+            rag_res = rt.dispatch("search_passages", {
+                "mode": "focused",
                 "queries": ["旧铜炉", "林知远"],
-                "semantic_query": "重逢念旧",
-                "window_chars": 2600,
-                "top_windows": 3,
+                "query": "重逢念旧",
+                "limit": 3,
             })
             self.assertTrue(rag_res["ok"])
             self.assertGreaterEqual(rag_res["window_count"], 1)
@@ -233,9 +229,9 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                     "action": "call_tools",
                     "brief_note": "先查 Wiki 再用 Safe-RLM 扫查所有提及自由意志与压抑的章节",
                     "tool_calls": [
-                        {"name": "wiki_search", "arguments_json": json.dumps({"query": "自由意志"})},
+                        {"name": "get_book_map", "arguments_json": json.dumps({"query": "自由意志"})},
                         {
-                            "name": "rlm_map_chapters",
+                            "name": "map_chapters",
                             "arguments_json": json.dumps({
                                 "map_question": "提取本章对自由意志或压抑机制的关键论述",
                                 "prefilter_terms": ["自由意志", "压抑"],
@@ -251,11 +247,11 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                     "brief_note": "汇总至草稿板并锁定两条精准原句",
                     "tool_calls": [
                         {
-                            "name": "scratchpad_op",
+                            "name": "record_note",
                             "arguments_json": json.dumps({"action": "set", "key": "evolution", "value": "导论立论 -> 第一章心理机制"}),
                         },
                         {
-                            "name": "pin_evidence",
+                            "name": "record_note",
                             "arguments_json": json.dumps({
                                 "claim_type": "explicit_fact",
                                 "proposition": "作者明确界定自由意志建立在对自身焦虑的清醒觉察之上。",
@@ -263,7 +259,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                             }),
                         },
                         {
-                            "name": "pin_evidence",
+                            "name": "record_note",
                             "arguments_json": json.dumps({
                                 "claim_type": "explicit_fact",
                                 "proposition": "第一章指出压抑不会消除原始欲望，而是以象征化症状回归。",
@@ -354,7 +350,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["wiki_writeback"]["updated_pages"])
 
             # 验证自动复利回写确实产生了 verified 级别的 Wiki 页面且保留修订历史
-            wb_slug = result["wiki_writeback"]["updated_pages"][0]["slug"]
+            wb_slug = result["wiki_writeback"]["updated_pages"][-1]["slug"]
             wb_page = llm_wiki_engine.read_llm_wiki_page(db, self.philo_id, wb_slug)
             self.assertIsNotNone(wb_page)
             self.assertEqual(wb_page["verification_tier"], "verified")
@@ -372,7 +368,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             messages.append({
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{"id": f"tc_{i}", "function": {"name": "read_window", "arguments": "{}"}}],
+                "tool_calls": [{"id": f"tc_{i}", "function": {"name": "read_passages", "arguments": "{}"}}],
             })
             messages.append({
                 "role": "tool",
@@ -394,18 +390,12 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("E1", first_tool.get("pinned_evidence_ids", []))
         self.assertFalse(last_tool.get("pruned", False))
 
-        # 2) 验证与 src-tauri/src/research.rs 完全一致的 9 文件拼接在隔离 Python 进程中运行无误
-        research_script = "\n".join(
-            Path(mod.__file__).read_text(encoding="utf-8")
-            for mod in (
-                agent_runtime, markdown_export, engine_settings, book_profiler, hybrid_long_rag,
-                harness_context, llm_wiki_engine, rlm_runner, research_harness_spec, research_harness, research_sessions,
-            )
-        )
-        cmd = engine_command(self.db_path)
+        # 2) 在隔离进程中验证桌面端单书研究脚本
+
+        cmd = engine_command("research", self.db_path)
         proc = subprocess.run(
             cmd,
-            input=engine_input(research_script, {"command": "get_book_profile", "document_id": self.philo_id}),
+            input=engine_input({"command": "get_book_profile", "document_id": self.philo_id}),
             capture_output=True, check=True, timeout=10,
         )
         reply = json.loads(proc.stdout)
@@ -413,14 +403,11 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["data"]["primary_genre"], "philosophy_psychology")
         self.assertTrue(reply["data"]["should_suggest_wiki"])
 
-        # 3) 验证与 src-tauri/src/wiki.rs 完全一致的 5 文件拼接可运行 get_llm_wiki_index
-        wiki_script = "\n".join(
-            Path(mod.__file__).read_text(encoding="utf-8")
-            for mod in (agent_runtime, markdown_export, engine_settings, book_profiler, llm_wiki_engine, wiki_topics)
-        )
+        # 3) 验证桌面端 Wiki 脚本可运行 get_llm_wiki_index
+
         proc_w = subprocess.run(
-            cmd,
-            input=engine_input(wiki_script, {"command": "get_llm_wiki_index", "document_id": self.philo_id}),
+            engine_command("wiki", self.db_path),
+            input=engine_input({"command": "get_llm_wiki_index", "document_id": self.philo_id}),
             capture_output=True, check=True, timeout=10,
         )
         reply_w = json.loads(proc_w.stdout)
@@ -576,16 +563,16 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                 },
                 {  # 没有用户补充时仍可读取原文。
                     "action": "call_tools",  # 查证不依赖用户确认的内容。
-                    "tool_calls": [{"name": "load_full_book", "arguments_json": "{}"}],  # 先读包含两个候选的正文。
+                    "tool_calls": [{"name": "read_passages", "arguments_json": '{"whole_scope":true}'}],  # 先读包含两个候选的正文。
                 },
                 {"action": "finish", "final_answer": {"summary": "已查到两处相关段落。"}},  # 首次收尾触发确认提醒。
                 {
                     "action": "call_tools",
                     "brief_note": "收到用户回复并结合实时补充，立刻直读全文并锁定第二回原句。",
                     "tool_calls": [
-                        {"name": "load_full_book", "arguments_json": "{}"},
+                        {"name": "read_passages", "arguments_json": '{"whole_scope":true}'},
                         {
-                            "name": "pin_evidence",
+                            "name": "record_note",
                             "arguments_json": json.dumps({
                                 "claim_type": "attribution",
                                 "attribution": "林知远",
@@ -633,9 +620,9 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["status"], "completed")
             self.assertIn("waiting_user", phases)
             reminder_index = next(i for i, ev in enumerate(events) if ev.get("kind") == "ask_user" and ev.get("reminder"))  # 定位收尾提醒。
-            self.assertTrue(any(ev.get("tool") == "load_full_book" for ev in events[:reminder_index]))  # 确认提醒前已读取原文。
+            self.assertTrue(any(ev.get("tool") == "read_passages" for ev in events[:reminder_index]))  # 确认提醒前已读取原文。
             self.assertEqual(primary.calls[3][1]["user_clarifications"][-1]["answer"], "我想看第二回三年后他在客舍重见铜炉的那段")  # 回复进入下一次真实模型请求。
-            self.assertTrue(any(step["tool"] == "agent_thought" for step in res["trace"]))
+            self.assertFalse(any(step["tool"] == "agent_thought" for step in res["trace"]))
             self.assertTrue(any(step["tool"] == "user_steer" for step in res["trace"]))
             self.assertGreaterEqual(len(res["clarifications"]), 2)
             self.assertEqual(res["follow_up_suggestions"], ["要不要继续对比第一回周明赠炉时的态度？"])
@@ -655,7 +642,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             def on_event(event):
                 if event.get("kind") == "ask_user":  # 记录已经显示的追问 ID。
                     asks.append(event)  # 保留首次卡片和任何收尾提醒。
-                if event.get("tool") == "load_full_book":  # 模拟查证进行中用户点击候选。
+                if event.get("tool") == "read_passages":  # 模拟查证进行中用户点击候选。
                     channel.resolve_answer(asks[0]["request_id"], "第二回")  # 使用首次追问的回复入口。
 
             runtime = research_harness.ResearchHarnessRuntime(  # 运行实际原生工具循环。
@@ -663,7 +650,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             )
             tools = [  # 模型把独立查证安排在追问后的同一工具批次。
                 {"id": "ask", "type": "function", "function": {"name": "ask_user", "arguments": '{"question":"想看哪一回？"}'}},  # 发出追问。
-                {"id": "read", "type": "function", "function": {"name": "load_full_book", "arguments": "{}"}},  # 继续读取原文。
+                {"id": "read", "type": "function", "function": {"name": "read_passages", "arguments": '{"whole_scope":true}'}},  # 继续读取原文。
             ]
 
             def chat(_url, _key, _model, messages, *_args, **_kwargs):
@@ -703,23 +690,23 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                 db, doc["document_id"], 0, len(text), "全书范围", depth="deep",
             )
             rt = research_harness.ResearchHarnessRuntime(db, manifest)
-            rag_res = rt.dispatch("hybrid_long_rag", {
+            rag_res = rt.dispatch("search_passages", {
+                "mode": "focused",
                 "queries": ["沈砚"],
                 "cue_terms": ["眼神微冷", "不对劲", "借口", "试探", "心眼", "沉默"],
-                "semantic_query": "主角对同伴产生怀疑与戒备的心理描写",
-                "window_chars": 2400,
-                "top_windows": 1,
+                "query": "主角对同伴产生怀疑与戒备的心理描写",
+                "limit": 1,
             })
             self.assertTrue(rag_res["ok"])
             self.assertIn("lexical", rag_res["channels_used"])
             self.assertIn("query_expansion", rag_res["channels_used"])
             self.assertEqual(rag_res["window_count"], 1)
             # Top-1 必须精准锁定第二回暗涌场景，而不是第一回「沈砚」出现 24 次的闲聊刷屏场景！
-            self.assertIn("眼神微冷", rag_res["windows"][0]["text"])
-            self.assertIn("留了个心眼", rag_res["windows"][0]["text"])
+            self.assertIn("眼神微冷", rag_res["windows"][0]["preview"])
+            self.assertIn("留了个心眼", rag_res["windows"][0]["preview"])
 
-    async def test_quick_mode_prefetch_pin_and_independent_review(self):
-        """快速档首轮直接锁证，随后仍执行独立语义复核。"""
+    async def test_quick_mode_prefetch_pin_uses_code_verification(self):
+        """快速档可用预检索片段逐字锁证，由代码检查坐标。"""
         filler = "秋风吹过长街，灯笼在檐下摇晃，远处的更鼓声沉闷地敲了三下。" * 45
         target = "第三回 密信\n沈砚拆开火漆密信，冷声道：「这封信里的印章是假的。」说完便将信纸投入炭盆烧成灰烬。"
         text = "第一回 启程\n" + filler + "\n" + target + "\n" + filler
@@ -738,7 +725,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                     "brief_note": "首轮预检索已直接命中第三回密信场景，单轮锁证并作答。",
                     "tool_calls": [
                         {
-                            "name": "pin_evidence",
+                            "name": "record_note",
                             "arguments_json": json.dumps({
                                 "claim_type": "attribution",
                                 "attribution": "沈砚",
@@ -748,7 +735,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                         }
                     ],
                     "final_answer": {
-                        "summary": "沈砚说信里的印章是假的。",
+                        "summary": "沈砚说信里的印章是假的[E1]。",
                         "limitations": "已基于首轮预检索命中的第三回正文逐字核验。",
                         "sections": [],
                         "follow_up_suggestions": ["这封假密信是谁寄来的？"],
@@ -763,11 +750,11 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                 strategy_mode="hybrid_rag",
             )
             self.assertEqual(res["status"], "completed")
-            self.assertEqual(res["attempts"], 2)
-            self.assertEqual(primary.calls[-1][0], research_harness_spec.HARNESS_VERIFY_PROMPT)
+            self.assertEqual(res["attempts"], 1)
+            self.assertNotEqual(primary.calls[-1][0], research_harness_spec.HARNESS_VERIFY_PROMPT)
             self.assertEqual(len(res["verified_evidences"]), 1)
             self.assertEqual(res["verified_evidences"][0]["quote"], "这封信里的印章是假的。")
-            self.assertTrue(any(step["tool"] == "zero_step_prefetch" for step in res["trace"]))
+            self.assertTrue(any(step["tool"] == "search_passages" for step in res["trace"]))
 
 
     async def test_wiki_compile_cannot_send_without_matching_preview(self):
@@ -790,7 +777,8 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             )
 
             async def draft_map(runtime, *args, **kwargs):
-                pin = runtime.dispatch("pin_evidence", {
+                runtime.op_read_passages({"whole_scope": True})
+                pin = runtime.op_pin_evidence({
                     "quote": "当年未回头，如今倒念旧了。", "proposition": "人物说自己念旧。",
                     "claim_type": "attribution", "attribution": "林知远",
                 })
@@ -804,7 +792,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
                     ],
                 })
                 self.assertTrue(drawn["ok"], drawn)
-                return {"summary": "人物说自己念旧。"}, 1, []
+                return {"summary": "人物说自己念旧[E1]。"}, 1, []
 
             def time_out(_payload):
                 raise research_harness.EngineError("复核超时。")

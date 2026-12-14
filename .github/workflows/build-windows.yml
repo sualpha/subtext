@@ -84,6 +84,8 @@ jobs:
           $env:SUBTEXT_PYTHON = (Resolve-Path src-tauri/resources/python/python.exe).Path
           npm run test:backend
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/prepare-backend.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Build Subtext Windows EXE installer # 使用 NSIS 生成单个 EXE 安装包。

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  AlertTriangle, BookMarked, Bookmark as BookmarkIcon, Download,
+  AlertTriangle, BookMarked, Bookmark as BookmarkIcon, ChevronLeft, Download,
   Highlighter, Layers, RefreshCw, RotateCcw, ShieldCheck, Trash2,
 } from '@lucide/vue'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -50,7 +50,6 @@ const emit = defineEmits<{
   stopWikiCompile: []
 }>()
 
-const isNovel = computed(() => (props.book.primary_genre || 'fiction_narrative') === 'fiction_narrative')
 const tab = ref<'llm_wiki' | 'studies' | 'annotations' | 'bookmarks'>(
   (props.book.primary_genre || 'fiction_narrative') === 'fiction_narrative' ? 'studies' : 'llm_wiki',
 )
@@ -58,6 +57,8 @@ const tab = ref<'llm_wiki' | 'studies' | 'annotations' | 'bookmarks'>(
 // --- Compounding LLM-Wiki state (Harness v2.0 / FR-11 / INV-15) ---
 const llmWikiIndex = ref<LlmWikiIndex | null>(null)
 const activeLlmPage = ref<LlmWikiPageDetail | null>(null)
+const wikiDetailOpen = ref(false)
+const studyDetailOpen = ref(false)
 const llmWikiFilterType = ref<'all' | LlmWikiPageType>('all')
 const llmWikiSearch = ref('')
 const llmWikiError = ref('')
@@ -97,18 +98,19 @@ async function loadLlmWiki() {
     const idx = await getLlmWikiIndex(props.book.document_id)
     llmWikiIndex.value = idx
     if (!activeLlmPage.value && idx.pages.length) {
-      await openLlmWikiPage(idx.pages[0]!.slug)
+      await openLlmWikiPage(idx.pages[0]!.slug, false)
     }
   } catch (err) {
     llmWikiError.value = errorMessage(err)
   }
 }
 
-async function openLlmWikiPage(slug: string) {
+async function openLlmWikiPage(slug: string, showDetail = true) {
   llmWikiError.value = ''
   llmWikiNotice.value = ''
   try {
     activeLlmPage.value = await getLlmWikiPage(props.book.document_id, slug)
+    if (showDetail) wikiDetailOpen.value = true
   } catch (err) {
     llmWikiError.value = errorMessage(err)
   }
@@ -118,7 +120,7 @@ async function exportBookLlmWiki() {
   llmWikiError.value = ''
   try {
     const res = await exportLlmWikiNotebook(props.book.document_id)
-    if (res) llmWikiNotice.value = `已导出整书 LLM-Wiki 复利笔记至 ${res.filename}`
+    if (res) llmWikiNotice.value = `已导出整书知识库笔记至 ${res.filename}`
   } catch (err) {
     llmWikiError.value = errorMessage(err)
   }
@@ -153,6 +155,7 @@ async function openWikiCard(cardId: string) {
   activeLlmPage.value = null
   try {
     activeWikiCard.value = await getWikiCard(props.book.document_id, cardId)
+    wikiDetailOpen.value = true
   } catch (err) {
     wikiError.value = errorMessage(err)
   }
@@ -225,6 +228,7 @@ async function openStudy(studyId: string) {
   studyNotice.value = ''
   try {
     studyDetail.value = await getPassageStudy(props.book.document_id, studyId)
+    studyDetailOpen.value = true
   } catch (err) {
     studyActionError.value = errorMessage(err)
   }
@@ -384,19 +388,16 @@ async function changeBookmark(offset: number, present: boolean) {
 watch(() => props.book.document_id, () => {
   selectedStudyId.value = null
   studyDetail.value = null
+  studyDetailOpen.value = false
   evidenceIndex.value = null
   activeWikiCard.value = null
   activeLlmPage.value = null
+  wikiDetailOpen.value = false
   llmWikiIndex.value = null
   bookmarks.value = []
-  if (isNovel.value && tab.value === 'llm_wiki') {
-    tab.value = 'studies'
-  } else if (!isNovel.value && tab.value === 'studies') {
-    tab.value = 'llm_wiki'
-  }
   void loadStudies()
   void loadBookmarks()
-  if (!isNovel.value) void loadLlmWiki()
+  void loadLlmWiki()
   void loadWikiCards()
 })
 
@@ -437,14 +438,13 @@ onMounted(() => {
 
         <div class="segmented" role="tablist" aria-label="研究资产分类">
           <button
-            v-if="!isNovel || wikiCards.length > 0"
             type="button"
             class="segmented-btn"
             role="tab"
             :aria-selected="tab === 'llm_wiki'"
-            @click="tab = 'llm_wiki'; if (!isNovel) void loadLlmWiki(); void loadWikiCards(); if (isNovel && wikiCards[0] && !activeWikiCard) void openWikiCard(wikiCards[0].card_id)"
+            @click="tab = 'llm_wiki'; void loadLlmWiki(); void loadWikiCards()"
           >
-            <Layers aria-hidden="true" />{{ isNovel ? `知识卡（${wikiCards.length}）` : `本书 Wiki（${totalWikiCount}）` }}
+            <Layers aria-hidden="true" />本书 Wiki（{{ totalWikiCount }}）
           </button>
           <button type="button" class="segmented-btn" role="tab" :aria-selected="tab === 'studies'" @click="tab = 'studies'">
             <BookMarked aria-hidden="true" />收藏解读
@@ -459,7 +459,12 @@ onMounted(() => {
       </div>
 
       <!-- TAB 1: Saved Studies -->
-      <section v-if="tab === 'studies'" class="research-hub-grid" aria-label="收藏的片段解读">
+      <section
+        v-if="tab === 'studies'"
+        class="research-hub-grid"
+        :class="studyDetailOpen && studyDetail ? 'hub-drill-detail' : 'hub-drill-list'"
+        aria-label="收藏的片段解读"
+      >
         <div class="hub-list-card">
           <div class="segmented" style="width: 100%;" role="group" aria-label="收藏状态筛选">
             <button
@@ -513,6 +518,14 @@ onMounted(() => {
         </div>
 
         <div class="hub-detail-card">
+          <button
+            v-if="studyDetail"
+            type="button"
+            class="btn btn-sm btn-ghost hub-back-btn"
+            @click="studyDetailOpen = false"
+          >
+            <ChevronLeft aria-hidden="true" />返回收藏列表
+          </button>
           <StudyEvidence
             v-if="studyDetail && evidenceIndex !== null"
             v-model:busy="evidenceBusy"
@@ -613,13 +626,15 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- TAB: Compounding LLM-Wiki (Harness v2.0 / FR-11 / INV-15) -->
-      <section v-else-if="tab === 'llm_wiki'" class="research-hub-grid" aria-label="本书复利 LLM-Wiki">
+      <!-- TAB: Compounding Knowledge Base (Harness v2.0 / FR-11 / INV-15) -->
+      <section
+        v-else-if="tab === 'llm_wiki'"
+        class="research-hub-grid"
+        :class="wikiDetailOpen && (activeLlmPage || activeWikiCard) ? 'hub-drill-detail' : 'hub-drill-list'"
+        aria-label="本书知识库"
+      >
         <div class="hub-list-card">
-          <template v-if="!isNovel">
-            <p class="field-help" style="margin: 0;">
-              按当前快照隔离的双向互链知识网（概念、论证链、人物弧光、章回提要）。每次问答通过独立复核后自动沉淀回写，不替代原著正文（INV-15）。
-            </p>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;">
             <div style="display: flex; gap: 6px; flex-wrap: wrap;">
               <button
                 v-if="currentWikiCompile"
@@ -628,7 +643,7 @@ onMounted(() => {
                 @click="emit('stopWikiCompile')"
                 :disabled="currentWikiCompile.jobId === undefined || currentWikiCompile.cancelling"
               >
-                停止预编译（{{ currentWikiCompile.progress?.completed ?? 0 }}/{{ currentWikiCompile.progress?.total ?? 0 }}）
+                停止（{{ currentWikiCompile.progress?.completed ?? 0 }}/{{ currentWikiCompile.progress?.total ?? 0 }}）
               </button>
               <button
                 v-else
@@ -637,7 +652,7 @@ onMounted(() => {
                 @click="emit('startWikiCompile')"
                 :disabled="!!wikiCompile"
               >
-                <RefreshCw aria-hidden="true" />预编译全书骨架
+                <RefreshCw aria-hidden="true" />预编译骨架
               </button>
               <button
                 v-if="(llmWikiIndex?.total_pages ?? 0) > 0"
@@ -645,24 +660,21 @@ onMounted(() => {
                 type="button"
                 @click="exportBookLlmWiki"
               >
-                <Download aria-hidden="true" />导出整书笔记
+                <Download aria-hidden="true" />导出笔记
               </button>
             </div>
-            <p v-if="llmWikiIndex" class="field-help" style="margin: 0;">
-              共 {{ llmWikiIndex.total_pages }} 页 · 已编章回 {{ llmWikiIndex.compiled_chapters }}/{{ llmWikiIndex.total_chapters }} · 互链 {{ llmWikiIndex.link_count }} 条
-            </p>
-          </template>
-          <p v-else class="field-help" style="margin: 0;">
-            从「人物与关系」手动生成的个人人物知识卡（小说的动态人物关系已统一沉淀在「人物与关系」中）。
-          </p>
+            <span v-if="llmWikiIndex" class="field-help" style="margin: 0; font-size: 11.5px;">
+              {{ llmWikiIndex.total_pages }} 页 · {{ llmWikiIndex.link_count }} 互链
+            </span>
+          </div>
           <input
             v-model="llmWikiSearch"
             class="input"
             type="search"
-            :placeholder="isNovel ? '筛选已保存的人物卡或事件卡…' : '筛选概念、论证、人物或章回…'"
+            placeholder="筛选概念、论证、人物或章回…"
             aria-label="筛选知识卡页面"
           />
-          <div v-if="!isNovel" style="display: flex; flex-wrap: wrap; gap: 4px;">
+          <div style="display: flex; flex-wrap: wrap; gap: 4px;">
             <button
               v-for="opt in [
                 { k: 'all', l: '全部' },
@@ -671,6 +683,7 @@ onMounted(() => {
                 { k: 'person_arc', l: '人物弧光' },
                 { k: 'motif_thread', l: '母题' },
                 { k: 'chapter_digest', l: '章回' },
+                { k: 'volume_digest', l: '卷级档案' },
               ]"
               :key="opt.k"
               type="button"
@@ -682,11 +695,10 @@ onMounted(() => {
               {{ opt.l }}
             </button>
           </div>
-          <p v-if="(!isNovel && !filteredLlmPages.length && !filteredWikiCards.length) || (isNovel && !filteredWikiCards.length)" class="rail-empty" style="margin: 0;">
-            {{ isNovel ? '暂无匹配的快照卡。' : '暂无匹配的 Wiki 词条。点击上方「预编译全书骨架」或在右侧提问（独立复核通过后将自动沉淀）。' }}
+          <p v-if="!filteredLlmPages.length && !filteredWikiCards.length" class="rail-empty" style="margin: 0;">
+            暂无匹配词条。可预编译章节骨架，或通过研究对话积累已核实的条目。
           </p>
-          <div v-else style="display: flex; flex-direction: column; gap: 4px; max-height: 460px; overflow-y: auto;">
-            <template v-if="!isNovel">
+          <div v-else style="display: flex; flex-direction: column; gap: 4px; max-height: 520px; overflow-y: auto;">
               <button
                 v-for="pg in filteredLlmPages"
                 :key="pg.page_id"
@@ -707,7 +719,6 @@ onMounted(() => {
                   <span class="field-help" style="margin: 0;">v{{ pg.version }} · {{ pg.anchor_count }}锚</span>
                 </span>
               </button>
-            </template>
 
             <template v-if="filteredWikiCards.length">
               <div class="field-help" style="margin: 8px 2px 2px; font-weight: 600;">
@@ -733,6 +744,14 @@ onMounted(() => {
         </div>
 
         <div class="hub-detail-card">
+          <button
+            v-if="activeLlmPage || activeWikiCard"
+            type="button"
+            class="btn btn-sm btn-ghost hub-back-btn"
+            @click="wikiDetailOpen = false"
+          >
+            <ChevronLeft aria-hidden="true" />返回词条列表
+          </button>
           <div v-if="llmWikiError || wikiError" class="callout callout-danger">{{ llmWikiError || wikiError }}</div>
           <div v-if="llmWikiNotice || wikiNotice" class="callout callout-success">{{ llmWikiNotice || wikiNotice }}</div>
 
@@ -821,7 +840,6 @@ onMounted(() => {
                   <span class="badge badge-neutral mono">v{{ activeLlmPage.version }}</span>
                 </div>
                 <h2 class="serif" style="font-size: 20px; font-weight: 700;">{{ activeLlmPage.title }}</h2>
-                <p class="field-help mono" style="margin-top: 2px;">{{ activeLlmPage.slug }}</p>
               </div>
             </div>
 
@@ -858,16 +876,21 @@ onMounted(() => {
             </div>
 
             <div v-if="activeLlmPage.anchors.length" class="field">
-              <h3 style="font-size: 14px; font-weight: 650;">绑定原著锚点（实时快照核验 · {{ activeLlmPage.anchors.length }} 条）</h3>
+              <h3 style="font-size: 14px; font-weight: 650;">关联原文出处（{{ activeLlmPage.anchors.length }} 条）</h3>
               <div style="display: flex; flex-direction: column; gap: 8px;">
                 <div v-for="(anc, aIdx) in activeLlmPage.anchors" :key="aIdx" class="point-card">
-                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
-                    <span class="badge badge-neutral">{{ anc.chapter || '正文' }} · [{{ anc.start_offset }}, {{ anc.end_offset }})</span>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;">
+                    <span class="field-help" style="margin: 0; font-size: 12px; font-weight: 500; color: var(--ink-secondary);">
+                      {{ anc.chapter || '正文' }}
+                    </span>
                     <span
-                      class="badge"
-                      :class="anc.verified_against_snapshot ? 'badge-success' : 'badge-danger'"
+                      class="field-help"
+                      style="margin: 0; display: inline-flex; align-items: center; gap: 3px; font-size: 11px;"
+                      :style="anc.verified_against_snapshot ? 'color: var(--success, #2d7a46);' : 'color: var(--danger, #c43b3b);'"
+                      :title="anc.verified_against_snapshot ? `已通过快照原文逐字校验 · 码点 [${anc.start_offset}, ${anc.end_offset})` : '与当前快照不匹配'"
                     >
-                      {{ anc.verified_against_snapshot ? '原文哈希校验通过' : '快照不匹配' }}
+                      <ShieldCheck v-if="anc.verified_against_snapshot" style="width: 12px; height: 12px;" aria-hidden="true" />
+                      {{ anc.verified_against_snapshot ? '原文已核验' : '快照不匹配' }}
                     </span>
                   </div>
                   <p v-if="anc.proposition" class="point-interpretation">{{ anc.proposition }}</p>

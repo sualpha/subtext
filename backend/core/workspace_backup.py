@@ -16,8 +16,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from zlib import error as CompressionError
 
 
-if "ROUTER_SCHEMA" not in globals():
-    from agent_task_schema import ROUTER_SCHEMA
+from agent_task_schema import ROUTER_SCHEMA
 
 BACKUP_FORMAT_VERSION = 2
 APP_VERSION = "0.1.0"

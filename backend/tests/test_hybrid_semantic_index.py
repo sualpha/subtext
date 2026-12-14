@@ -146,11 +146,12 @@ class HybridSemanticIndexTests(unittest.TestCase):
                 );
             """)
             db.execute("""
-                INSERT INTO knowledge_entities VALUES (
+                INSERT INTO knowledge_entities (entity_id,document_id,snapshot_hash,name,aliases_json,alias_reveals_json,
+                                                lifecycle,entity_kind,role_summary) VALUES (
                     'e1', ?, ?, '萧长夜',
                     '["白衣少年"]',
                     '[{"alias":"白衣少年","reveal_chapter_index":1},{"alias":"萧长夜","reveal_chapter_index":3}]',
-                    'active'
+                    'active','person',''
                 )
             """, (self.doc_id, self.snap))
             lwe.prepare_llm_wiki_tables(db)

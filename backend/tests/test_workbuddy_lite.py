@@ -104,16 +104,13 @@ for line in sys.stdin:
 @unittest.skipIf(os.name == "nt", "WorkBuddy Lite 使用 Unix 套接字与子进程存活管道")
 class WorkBuddyLiteTests(unittest.IsolatedAsyncioTestCase):
     def _start_broker(self, root, cli, extra_env):
-        from backend.tests import backend_file
-        source = "\n".join(backend_file(name).read_text(encoding="utf-8")
-                           for name in ("engine_settings.py", "workbuddy_lite.py"))
-        source = (source + "\nasyncio.run(serve_workbuddy_lite())\n").encode()
+
         env = {**os.environ, "SUBTEXT_WORKBUDDY_BIN": str(cli), **extra_env}
         process = subprocess.Popen(
-            engine_command(root / "library.sqlite3"), env=env,
+            engine_command("broker", root / "library.sqlite3"), env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        process.stdin.write(f"{len(source)}\n".encode("ascii") + source)
+
         process.stdin.flush()
         self.assertTrue(select.select([process.stdout], [], [], 5)[0], "broker startup timed out")
         endpoint = json.loads(process.stdout.readline())

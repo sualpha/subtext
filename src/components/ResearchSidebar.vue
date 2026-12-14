@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  AlertCircle, BookMarked, ChevronDown, ChevronRight, Compass, Download, ExternalLink, Flag, Globe, Info, Layers, Loader2,
+  AlertCircle, BookMarked, Check, ChevronDown, ChevronRight, Compass, Copy, Download, ExternalLink, Flag, Globe, Info, Layers, Loader2,
   Plus, RefreshCw, Send, Settings, Sparkles, Square, ThumbsUp, Trash2, X,
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
@@ -28,6 +28,11 @@ import {
   type UserQuestionEvent, type WebSourceEvidence,
 } from '../research'
 import { companionOnline, isCompanionConnectionError, isTauriDesktop } from '../utils/transport'
+import {
+  buildTurnCitationIndex, displayLabelForEvidence, formatCleanTurnText, parseInlineCitationSegments,
+  stripInlineCitations,
+  type InlineAnswerSegment, type InlineCitationItem, type TurnCitationIndex,
+} from '../utils/inlineCitations'
 import { generateWikiCard, wikiCompileSummary, type LlmWikiCompileOutcome, type LlmWikiCompileRun } from '../wiki' // 从工作区读取统一的 Wiki 预编译状态。
 
 const remote = !isTauriDesktop()
@@ -214,10 +219,13 @@ const wikiCompileProgress = computed(() => currentWikiCompile.value?.progress) /
 const showWikiPrecompileBanner = computed(() => {
   const p = bookProfile.value
   if (remote || !p || !props.book || p.document_id !== props.book.document_id) return false
-  if ((props.book.primary_genre || p.primary_genre) === 'fiction_narrative') return false
   if (currentWikiCompile.value) return true // 正在编译时即使先前关闭了建议也显示进度。
   if (wikiPromptDismissed.value[p.document_id]) return false
-  return Boolean(p.should_suggest_wiki && (p.wiki_stats?.compiled_chapters ?? 0) === 0)
+  return Boolean(
+    p.should_suggest_wiki
+    && (p.wiki_stats?.compiled_chapters ?? 0) === 0
+    && (p.wiki_stats?.total_pages ?? 0) === 0,
+  )
 })
 
 async function refreshBookProfile(docId: string) {
@@ -355,6 +363,8 @@ const streamRef = ref<HTMLElement | null>(null)
 const expandedEvidenceKey = ref<string | null>(null)
 const expandedTraceIds = ref<Record<string, boolean>>({})
 const expandedLedgerIds = ref<Record<string, boolean>>({})
+const expandedQuotesIds = ref<Record<string, boolean>>({})
+const expandedWritebackIds = ref<Record<string, boolean>>({})
 const feedbackTurnId = ref<string | null>(null)
 const feedbackVerdict = ref<TurnFeedbackVerdict>('doubtful')
 const feedbackCategory = ref('归属或推断存疑')
@@ -377,6 +387,188 @@ function toggleLedger(id: string) {
   expandedLedgerIds.value = { ...expandedLedgerIds.value, [id]: !expandedLedgerIds.value[id] }
 }
 
+function toggleQuotes(id: string) {
+  expandedQuotesIds.value = { ...expandedQuotesIds.value, [id]: !expandedQuotesIds.value[id] }
+}
+
+function toggleWriteback(id: string) {
+  expandedWritebackIds.value = { ...expandedWritebackIds.value, [id]: !expandedWritebackIds.value[id] }
+}
+
+function writebackGroups(turn: ResearchTurn) {
+  const all = turn.wiki_writeback?.updated_pages ?? []
+  const primary = all.filter(wp => wp.page_type !== 'chapter_digest' && wp.page_type !== 'volume_digest')
+  const digests = all.filter(wp => wp.page_type === 'chapter_digest' || wp.page_type === 'volume_digest')
+  return {
+    visible: expandedWritebackIds.value[turn.turn_id] ? all : (primary.length ? primary : all.slice(0, 2)),
+    hiddenCount: expandedWritebackIds.value[turn.turn_id] ? 0 : (primary.length ? digests.length : Math.max(0, all.length - 2)),
+  }
+}
+
+function visibleQuotesForTurn(turn: ResearchTurn): ResearchPoint[] {
+  const all = compactQuotesForTurn(turn)
+  if (all.length <= 5 || expandedQuotesIds.value[turn.turn_id]) return all
+  return all.slice(0, 4)
+}
+
+interface ActiveCitePopover {
+  key: string
+  turnId: string
+  documentId: string
+  items: InlineCitationItem[]
+  top: number
+  left: number
+  width: number
+  placement: 'bottom' | 'top'
+}
+
+const activeCitePopover = ref<ActiveCitePopover | null>(null)
+const copiedTurnId = ref<string | null>(null)
+let copiedTurnTimer: number | undefined
+const citeIndexCache = new WeakMap<ResearchTurn, TurnCitationIndex>()
+
+function handleAnswerCopy(event: ClipboardEvent) {
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed) return
+  const raw = sel.toString()
+  if (!raw || !/\[[EW]\d+\]/.test(raw)) return
+  const cleaned = stripInlineCitations(raw)
+  if (event.clipboardData) {
+    event.clipboardData.setData('text/plain', cleaned)
+    event.preventDefault()
+  }
+}
+
+async function copyCleanTurn(turn: ResearchTurn) {
+  const clean = formatCleanTurnText(turn)
+  if (!clean) return
+  try {
+    await navigator.clipboard.writeText(clean)
+  } catch {
+    const area = document.createElement('textarea')
+    area.value = clean
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    document.execCommand('copy')
+    document.body.removeChild(area)
+  }
+  copiedTurnId.value = turn.turn_id
+  if (copiedTurnTimer !== undefined) window.clearTimeout(copiedTurnTimer)
+  copiedTurnTimer = window.setTimeout(() => {
+    copiedTurnTimer = undefined
+    if (copiedTurnId.value === turn.turn_id) copiedTurnId.value = null
+  }, 1800)
+}
+
+function citationIndexForTurn(turn: ResearchTurn): TurnCitationIndex {
+  let cached = citeIndexCache.get(turn)
+  if (!cached) {
+    cached = buildTurnCitationIndex(turn)
+    citeIndexCache.set(turn, cached)
+  }
+  return cached
+}
+
+function citationLabel(turn: ResearchTurn, evidenceId?: string | null): string | null {
+  return displayLabelForEvidence(citationIndexForTurn(turn), evidenceId) ?? evidenceId ?? null
+}
+
+function answerSegments(turn: ResearchTurn, text: string): InlineAnswerSegment[] {
+  return parseInlineCitationSegments(turn, text, citationIndexForTurn(turn))
+}
+
+function closeCitePopover() {
+  if (!activeCitePopover.value) return
+  activeCitePopover.value = null
+  detachCitePopoverListeners()
+}
+
+function onCitePopoverPointerDown(event: PointerEvent) {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('.inline-cite-popover') || target?.closest('.inline-cite-ref')) return
+  closeCitePopover()
+}
+
+function onCitePopoverKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeCitePopover()
+}
+
+function onCitePopoverScroll(event: Event) {
+  const target = event.target as HTMLElement | null
+  if (target?.closest?.('.inline-cite-popover')) return
+  closeCitePopover()
+}
+
+function attachCitePopoverListeners() {
+  window.addEventListener('pointerdown', onCitePopoverPointerDown, true)
+  window.addEventListener('keydown', onCitePopoverKeyDown)
+  window.addEventListener('resize', closeCitePopover)
+  window.addEventListener('scroll', onCitePopoverScroll, true)
+}
+
+function detachCitePopoverListeners() {
+  window.removeEventListener('pointerdown', onCitePopoverPointerDown, true)
+  window.removeEventListener('keydown', onCitePopoverKeyDown)
+  window.removeEventListener('resize', closeCitePopover)
+  window.removeEventListener('scroll', onCitePopoverScroll, true)
+}
+
+function activateInlineCitationItem(item: InlineCitationItem, turnId: string, documentId: string) {
+  closeCitePopover()
+  if (item.kind === 'point') {
+    jumpToPoint(item.point, documentId)
+  } else {
+    toggleWebSource(`${turnId}:${item.index}`)
+  }
+}
+
+function handleCiteGroupClick(
+  event: MouseEvent,
+  turn: ResearchTurn,
+  groupKey: string,
+  items: InlineCitationItem[],
+) {
+  if (!items.length) return
+  if (items.length === 1) {
+    activateInlineCitationItem(items[0]!, turn.turn_id, turn.document_id)
+    return
+  }
+  if (activeCitePopover.value?.key === groupKey) {
+    closeCitePopover()
+    return
+  }
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const width = Math.min(340, Math.max(240, window.innerWidth - 24))
+  const left = Math.max(12, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 12))
+  const spaceBelow = window.innerHeight - rect.bottom
+  const placement: 'bottom' | 'top' = spaceBelow >= 240 || spaceBelow >= rect.top ? 'bottom' : 'top'
+  const top = placement === 'bottom' ? rect.bottom + 6 : rect.top - 6
+  activeCitePopover.value = {
+    key: groupKey,
+    turnId: turn.turn_id,
+    documentId: turn.document_id,
+    items,
+    top,
+    left,
+    width,
+    placement,
+  }
+  attachCitePopoverListeners()
+}
+
+function turnActionStepCount(turn: ResearchTurn): number {
+  const trace = turn.trace ?? []
+  if (!trace.length) return 0
+  const meaningful = trace.filter(
+    step => step.tool !== 'pin_evidence' && step.tool !== 'strategy_resolved' && step.tool !== 'get_corpus_map',
+  ).length
+  return meaningful || trace.length
+}
+
 function compactQuotesForTurn(turn: ResearchTurn): ResearchPoint[] {
   const seen = new Set<string>()
   const out: ResearchPoint[] = []
@@ -387,6 +579,12 @@ function compactQuotesForTurn(turn: ResearchTurn): ResearchPoint[] {
     seen.add(key)
     out.push(pt)
   }
+  const index = citationIndexForTurn(turn)
+  out.sort((a, b) => {
+    const na = a.evidence_id ? (index.pointNumbers.get(a.evidence_id) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER
+    const nb = b.evidence_id ? (index.pointNumbers.get(b.evidence_id) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER
+    return na - nb
+  })
   return out
 }
 
@@ -399,11 +597,12 @@ function providerLabel(provider: string | null | undefined) {
 
 function retrievalModeLabel(mode: ResearchTurn['retrieval_mode']) {
   if (mode === 'agent_direct_full') return '全文直读'
-  if (mode === 'agent_llm_wiki') return 'LLM-Wiki 概念深挖'
-  if (mode === 'agent_hybrid_rag') return '混合长窗 RAG'
-  if (mode === 'agent_rlm') return 'Safe-RLM 全书扫描'
-  if (mode === 'agent_harness') return 'Agent 自主探索'
-  if (mode === 'agent_hybrid') return 'Agent 混合探索'
+  if (mode === 'agent_llm_wiki') return '知识库深挖'
+  if (mode === 'agent_hybrid_rag') return '全书混合检索'
+  if (mode === 'agent_rlm') return '逐章全书扫描'
+  if (mode === 'agent_longitudinal_arc') return '全书脉络追踪'
+  if (mode === 'agent_harness') return '自主翻书研究'
+  if (mode === 'agent_hybrid') return '全书混合检索'
   if (mode === 'agent_semantic') return '混合语义检索'
   if (mode === 'hybrid') return '混合检索'
   if (mode === 'semantic_hits') return '混合语义检索'
@@ -581,8 +780,8 @@ const phaseLabel: Record<string, string> = {
   waiting_user: '已查完可独立核对的线索，等待你补充…', // 只在收尾等待时显示。
   retrieving: '正在校验检索范围和原文线索…',
   generating: '正在基于已锁定证据撰写深度文学分析…',
-  reviewing: '正在执行独立证据守门复核（如有缺口将自动补查纠偏）…',
-  reviewing_remaining: '正在复核剩余观点和综合结论…',
+  reviewing: '正在核对引文、语境与覆盖范围…',
+  reviewing_remaining: '正在核对剩余引文与专题导图…',
   saving: '正在持久化已核验结论与原文锚点…',
 }
 let disposed = false
@@ -692,6 +891,9 @@ async function openSession(sessionId: string) {
     if (seq !== sessionOpen || props.book?.document_id !== docId) return
     activeSession.value = loaded
     scrollStreamToBottom()
+    if (loaded.depth === 'quick' || loaded.depth === 'deep' || loaded.depth === 'exhaustive') {
+      depth.value = loaded.depth
+    }
     scopeKind.value = loaded.scope_kind === 'chapter' ? 'chapter' : 'full_book'
     if (loaded.scope_kind === 'chapter') selectedChapterOffset.value = loaded.scope_start
   } catch (err) {
@@ -960,7 +1162,7 @@ async function pollJob(state: ResearchExecution, jobId: number) {
           state.statusNotice = '研究已中断，已保存中断前锁定的原文证据与轨迹。'
         } else if (latestTurn?.wiki_writeback?.updated_pages?.length) {
           const names = latestTurn.wiki_writeback.updated_pages.map(page => `《${page.title}》`).join('、')
-          state.statusNotice = `已将核实结论保存至本书 LLM-Wiki：${names}`
+          state.statusNotice = `已将核实结论同步至本书知识库：${names}`
         }
       } else if ('report' in update) {
         if (isMultiBook.value) activeMultiReport.value = update.report
@@ -1049,7 +1251,7 @@ watch(() => props.resumeDraft, async draft => {
   selectedBookIds.value = original.document_ids ?? [props.book.document_id]
   question.value = original.question ?? ''
   depth.value = original.depth ?? 'deep'
-  strategyMode.value = (original.strategy_mode ?? 'auto') as ResearchStrategyMode
+  strategyMode.value = (original.strategy_mode?.split(':')[0] || 'auto') as ResearchStrategyMode
   scopeKind.value = original.scope_kind ?? 'full_book'
   selectedChapterOffset.value = original.scope_start ?? ''
   includeExternalRefs.value = original.include_external_refs === true
@@ -1101,6 +1303,8 @@ defineExpose({
 
 onBeforeUnmount(() => {
   disposed = true
+  detachCitePopoverListeners()
+  if (copiedTurnTimer !== undefined) window.clearTimeout(copiedTurnTimer)
   for (const state of [...bookExecutions.values(), multiExecution]) {
     if (state.timer !== undefined) clearTimeout(state.timer)
     if (!remote && state.jobId !== undefined) void cancelActiveJob(state)
@@ -1317,52 +1521,63 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
-      <!-- Decision #2(B): Background LLM-Wiki Precompile Suggestion Banner -->
+      <!-- Compact Background Knowledge Base Precompile Suggestion Banner -->
       <div
         v-if="showWikiPrecompileBanner && !isMultiBook && bookProfile"
-        class="callout callout-info"
-        style="margin: 8px 12px 0; padding: 8px 10px; font-size: 12px;"
+        class="wiki-precompile-bar"
       >
-        <div class="callout-body" style="gap: 6px;">
-          <template v-if="currentWikiCompile">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
-              <span>
-                <Loader2 class="spin" style="width: 12px; height: 12px; vertical-align: -2px; margin-right: 4px;" />
-                正在后台预编译 LLM-Wiki 骨架
-                <template v-if="wikiCompileProgress?.total">
-                  （{{ wikiCompileProgress.completed }}/{{ wikiCompileProgress.total }} 章<template v-if="wikiCompileProgress.current_chapter"> · {{ wikiCompileProgress.current_chapter }}</template>）
-                </template>
-              </span>
-              <button class="btn btn-sm btn-ghost" style="height: 22px; padding: 0 6px; font-size: 11px;" type="button" :disabled="currentWikiCompile.jobId === undefined || currentWikiCompile.cancelling" @click="$emit('stopWikiCompile')">
-                停止
-              </button>
-            </div>
-          </template>
-          <template v-else>
+        <template v-if="currentWikiCompile">
+          <span class="wiki-precompile-text">
+            <Loader2 class="spin" style="width: 12px; height: 12px; flex-shrink: 0;" aria-hidden="true" />
             <span>
-              已识别为<strong>{{ bookProfile.primary_genre_label }}</strong>（{{ bookProfile.length_tier_label }}），建议后台预编译全书 LLM-Wiki 概念与章回骨架。
+              正在后台预编译全书知识库
+              <template v-if="wikiCompileProgress?.total">
+                （{{ wikiCompileProgress.completed }}/{{ wikiCompileProgress.total }} 章<template v-if="wikiCompileProgress.current_chapter"> · {{ wikiCompileProgress.current_chapter }}</template>）
+              </template>
             </span>
-            <div style="display: flex; gap: 6px; margin-top: 4px;">
-              <button class="btn btn-sm btn-primary" style="height: 24px; font-size: 11px;" type="button" :disabled="!!wikiCompile" @click="sessionError = ''; statusNotice = ''; $emit('startWikiCompile')">
-                后台预编译骨架
-              </button>
-              <button
-                class="btn btn-sm btn-ghost"
-                style="height: 24px; font-size: 11px;"
-                type="button"
-                @click="wikiPromptDismissed[bookProfile.document_id] = true"
-              >
-                暂不，按需编译
-              </button>
-            </div>
-          </template>
-        </div>
+          </span>
+          <button class="btn btn-sm btn-ghost wiki-precompile-btn" type="button" :disabled="currentWikiCompile.jobId === undefined || currentWikiCompile.cancelling" @click="$emit('stopWikiCompile')">
+            停止
+          </button>
+        </template>
+        <template v-else>
+          <span class="wiki-precompile-text" :title="`已识别为${bookProfile.primary_genre_label}（${bookProfile.length_tier_label}），可后台预编译全书知识库骨架以加快跨章检索`">
+            <strong>{{ bookProfile.length_tier_label }}</strong> · 可后台预编译全书知识库
+          </span>
+          <div class="wiki-precompile-actions">
+            <button class="btn btn-sm btn-primary wiki-precompile-btn" type="button" :disabled="!!wikiCompile" @click="sessionError = ''; statusNotice = ''; $emit('startWikiCompile')">
+              预编译
+            </button>
+            <button
+              class="btn btn-icon-sm btn-ghost"
+              style="width: 22px; height: 22px;"
+              type="button"
+              title="暂不预编译"
+              aria-label="关闭预编译提示"
+              @click="wikiPromptDismissed[bookProfile.document_id] = true"
+            >
+              <X style="width: 12px; height: 12px;" aria-hidden="true" />
+            </button>
+          </div>
+        </template>
+      </div>
+
+      <!-- Fixed Non-Scrolling Notice Bars (never clipped by stream auto-scroll) -->
+      <div v-if="sessionError" class="rs-notice-bar is-danger" role="alert">
+        <span class="rs-notice-text">{{ sessionError }}</span>
+        <button type="button" class="btn btn-icon-sm btn-ghost rs-notice-close" aria-label="关闭错误提示" @click="sessionError = ''">
+          <X aria-hidden="true" />
+        </button>
+      </div>
+      <div v-if="statusNotice" class="rs-notice-bar is-success" role="status">
+        <span class="rs-notice-text">{{ statusNotice }}</span>
+        <button type="button" class="btn btn-icon-sm btn-ghost rs-notice-close" aria-label="关闭状态提示" @click="statusNotice = ''">
+          <X aria-hidden="true" />
+        </button>
       </div>
 
       <!-- Main Stream -->
       <div ref="streamRef" class="research-stream chat-flow-stream">
-        <div v-if="sessionError" class="callout callout-danger" role="alert">{{ sessionError }}</div>
-        <div v-if="statusNotice" class="callout callout-success" role="status">{{ statusNotice }}</div>
 
         <!-- MULTI-BOOK STREAM -->
         <template v-if="isMultiBook">
@@ -1513,8 +1728,8 @@ onBeforeUnmount(() => {
                 >
                   <span class="turn-process-label">
                     <template v-if="turn.status === 'partial'">已中断（部分结果）</template>
-                    <template v-else>已思考</template>
-                    <template v-if="turn.trace?.length"> · {{ turn.trace.length }} 步</template>
+                    <template v-else>研究过程</template>
+                    <template v-if="turnActionStepCount(turn)"> · {{ turnActionStepCount(turn) }} 步</template>
                     <template v-if="turn.points.length"> · 核实 {{ turn.points.length }} 处原文</template>
                     <template v-if="turn.web_sources?.length"> · 考据 {{ turn.web_sources.length }} 条史料</template>
                     <span class="turn-process-sub">（{{ retrievalModeLabel(turn.retrieval_mode) }}）</span>
@@ -1525,6 +1740,16 @@ onBeforeUnmount(() => {
 
                 <!-- Folded Details Panel: Thinking Steps + Evidence Ledger + Limitations + Wiki -->
                 <div v-if="expandedTraceIds[turn.turn_id]" class="turn-process-panel">
+                  <div v-if="turn.deliverable?.agenda" class="research-agenda">
+                    <strong>查证计划</strong>
+                    <span>{{ turn.deliverable.agenda.methods.join(' · ') }}</span>
+                    <ol>
+                      <li v-for="item in turn.deliverable.agenda.questions" :key="item.id">
+                        {{ item.question }}
+                        <div v-if="item.evidence_needed" class="field-help">{{ item.evidence_needed }}</div>
+                      </li>
+                    </ol>
+                  </div>
                   <div v-if="turn.trace?.length" class="turn-process-steps">
                     <div v-for="step in turn.trace" :key="step.step_index" class="harness-trace-item">
                       <span class="harness-trace-step-num">#{{ step.step_index }}</span>
@@ -1545,7 +1770,13 @@ onBeforeUnmount(() => {
                       <div v-for="(pt, idx) in turn.points" :key="idx" class="point-card">
                         <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
                           <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
-                            <span v-if="pt.evidence_id" class="badge badge-neutral mono">{{ pt.evidence_id }}</span>
+                            <span
+                              v-if="pt.evidence_id"
+                              class="badge badge-neutral mono"
+                              :title="`内部证据编号：${pt.evidence_id}`"
+                            >
+                              #{{ citationLabel(turn, pt.evidence_id) }}
+                            </span>
                             <span class="badge" :class="`badge-claim-${pt.claim_type}`">
                               {{ CLAIM_TYPE_LABELS[pt.claim_type] }}
                             </span>
@@ -1578,12 +1809,12 @@ onBeforeUnmount(() => {
                   </p>
 
                   <div
-                    v-if="(book?.primary_genre || bookProfile?.primary_genre) !== 'fiction_narrative' && turn.wiki_writeback?.updated_pages?.length"
+                    v-if="turn.wiki_writeback?.updated_pages?.length"
                     style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11px;"
                   >
-                    <span class="muted">✨ 已沉淀至复利 Wiki：</span>
+                    <span class="muted">✨ 已沉淀至本书知识库：</span>
                     <button
-                      v-for="wp in turn.wiki_writeback.updated_pages"
+                      v-for="wp in writebackGroups(turn).visible"
                       :key="wp.slug"
                       type="button"
                       class="btn btn-sm btn-soft"
@@ -1592,6 +1823,24 @@ onBeforeUnmount(() => {
                     >
                       《{{ wp.title }}》
                     </button>
+                    <button
+                      v-if="writebackGroups(turn).hiddenCount > 0"
+                      type="button"
+                      class="btn btn-sm btn-ghost"
+                      style="height: 20px; padding: 0 6px; font-size: 10.5px; color: var(--accent);"
+                      @click="toggleWriteback(turn.turn_id)"
+                    >
+                      +{{ writebackGroups(turn).hiddenCount }} 篇关联章回
+                    </button>
+                    <button
+                      v-else-if="expandedWritebackIds[turn.turn_id] && (turn.wiki_writeback?.updated_pages?.length ?? 0) > 2"
+                      type="button"
+                      class="btn btn-sm btn-ghost"
+                      style="height: 20px; padding: 0 6px; font-size: 10.5px;"
+                      @click="toggleWriteback(turn.turn_id)"
+                    >
+                      收起
+                    </button>
                   </div>
 
                   <div class="field-help" style="margin: 0; font-size: 10.5px;">
@@ -1599,14 +1848,52 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <!-- Primary AI Conversation Reply (Front and Center) -->
-                <div class="chat-assistant-body">
-                  <p class="chat-answer-text">{{ turn.summary }}</p>
+                <!-- Primary AI Conversation Reply (Front and Center, with Clickable Inline Citations) -->
+                <div class="chat-assistant-body" @copy="handleAnswerCopy">
+                  <p class="chat-answer-text">
+                    <template v-for="(seg, segIdx) in answerSegments(turn, turn.summary)" :key="segIdx">
+                      <button
+                        v-if="seg.kind === 'cite_group'"
+                        type="button"
+                        class="inline-cite-ref"
+                        :class="{
+                          'is-cluster': seg.items.length > 1,
+                          'is-web': seg.isWebOnly,
+                          'is-open': activeCitePopover?.key === `${turn.turn_id}:sum:${segIdx}`,
+                        }"
+                        :data-cite-label="seg.label"
+                        :aria-label="seg.tooltip"
+                        :aria-expanded="seg.items.length > 1 ? activeCitePopover?.key === `${turn.turn_id}:sum:${segIdx}` : undefined"
+                        :title="seg.tooltip"
+                        @click="handleCiteGroupClick($event, turn, `${turn.turn_id}:sum:${segIdx}`, seg.items)"
+                      ></button>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
+                  </p>
 
                   <div v-if="turn.deliverable?.sections?.length" class="chat-sections">
                     <div v-for="(sec, sIdx) in turn.deliverable.sections" :key="sIdx" class="chat-section">
                       <h4 class="chat-section-heading">{{ sec.heading }}</h4>
-                      <p class="chat-answer-text">{{ sec.content }}</p>
+                      <p class="chat-answer-text">
+                        <template v-for="(seg, segIdx) in answerSegments(turn, sec.content)" :key="segIdx">
+                          <button
+                            v-if="seg.kind === 'cite_group'"
+                            type="button"
+                            class="inline-cite-ref"
+                            :class="{
+                              'is-cluster': seg.items.length > 1,
+                              'is-web': seg.isWebOnly,
+                              'is-open': activeCitePopover?.key === `${turn.turn_id}:sec:${sIdx}:${segIdx}`,
+                            }"
+                            :data-cite-label="seg.label"
+                            :aria-label="seg.tooltip"
+                            :aria-expanded="seg.items.length > 1 ? activeCitePopover?.key === `${turn.turn_id}:sec:${sIdx}:${segIdx}` : undefined"
+                            :title="seg.tooltip"
+                            @click="handleCiteGroupClick($event, turn, `${turn.turn_id}:sec:${sIdx}:${segIdx}`, seg.items)"
+                          ></button>
+                          <template v-else>{{ seg.text }}</template>
+                        </template>
+                      </p>
                     </div>
                   </div>
 
@@ -1629,17 +1916,36 @@ onBeforeUnmount(() => {
                   <!-- Compact Inline Clickable Original-Text Citations -->
                   <div v-if="compactQuotesForTurn(turn).length" class="chat-cite-strip">
                     <button
-                      v-for="(pt, pIdx) in compactQuotesForTurn(turn)"
-                      :key="pIdx"
+                      v-for="(pt, pIdx) in visibleQuotesForTurn(turn)"
+                      :key="pt.evidence_id || pIdx"
                       type="button"
                       class="chat-cite-chip"
                       :title="`点击跳回原文：${pt.chapter || '正文'}`"
                       @click="jumpToPoint(pt, turn.document_id)"
                     >
-                      <BookMarked aria-hidden="true" />
+                      <span
+                        v-if="pt.evidence_id"
+                        class="chat-cite-id"
+                        :title="`原证据编号：${pt.evidence_id}`"
+                      >
+                        {{ citationLabel(turn, pt.evidence_id) }}
+                      </span>
+                      <BookMarked v-else aria-hidden="true" />
                       <span class="chat-cite-text">
                         <strong v-if="pt.chapter">{{ pt.chapter }} · </strong>「{{ pt.quote }}」
                       </span>
+                    </button>
+                    <button
+                      v-if="compactQuotesForTurn(turn).length > 5"
+                      type="button"
+                      class="chat-cite-more-btn"
+                      @click="toggleQuotes(turn.turn_id)"
+                    >
+                      {{
+                        expandedQuotesIds[turn.turn_id]
+                          ? '收起部分原文出处'
+                          : `展开全部 ${compactQuotesForTurn(turn).length} 处原文出处`
+                      }}
                     </button>
                   </div>
 
@@ -1659,6 +1965,7 @@ onBeforeUnmount(() => {
                       >
                         <Globe aria-hidden="true" />
                         <span class="chat-web-chip-main">
+                          <span v-if="ws.evidence_id" class="chat-cite-id is-web">{{ citationLabel(turn, ws.evidence_id) }}</span>
                           <span class="chat-web-tier">{{ ws.tier_label || '外部考据' }}</span>
                           <strong>{{ ws.source_label || ws.domain }}</strong>
                           <span class="chat-web-title">· {{ ws.title }}</span>
@@ -1709,6 +2016,17 @@ onBeforeUnmount(() => {
 
                 <!-- DeepSeek-Harness TurnTail: Lightweight Icon Actions -->
                 <div class="chat-tail-actions">
+                  <button
+                    type="button"
+                    class="btn btn-icon-sm btn-ghost"
+                    :style="copiedTurnId === turn.turn_id ? 'color: var(--accent);' : ''"
+                    :title="copiedTurnId === turn.turn_id ? '已复制纯净文本（不含引文编码）' : '复制纯净文本（不含引文编码）'"
+                    aria-label="复制纯净文本"
+                    @click="copyCleanTurn(turn)"
+                  >
+                    <Check v-if="copiedTurnId === turn.turn_id" aria-hidden="true" />
+                    <Copy v-else aria-hidden="true" />
+                  </button>
                   <button
                     type="button"
                     class="btn btn-icon-sm btn-ghost"
@@ -1887,6 +2205,7 @@ onBeforeUnmount(() => {
                 已校验引文 {{ liveRlmProgress.verified_quotes }} 条 · 丢弃 {{ liveRlmProgress.discarded_quotes ?? 0 }} 条
                 <template v-if="liveRlmProgress.current_chapter">（{{ liveRlmProgress.current_chapter }}）</template>
               </div>
+              <div v-if="liveStrategy" class="field-help">起步方法 · {{ liveStrategy.strategy_label }}</div>
               <div v-if="liveTrace.length" class="turn-process-steps">
                 <div v-for="step in liveTrace" :key="step.step_index" class="harness-trace-item">
                   <span class="harness-trace-step-num">#{{ step.step_index }}</span>
@@ -1991,29 +2310,20 @@ onBeforeUnmount(() => {
 
       <!-- Composer -->
       <form class="research-composer" @submit.prevent="submitResearch()">
-        <!-- Inline Multi-Book Selector -->
-        <div style="display: flex; flex-direction: column; gap: 6px;">
+        <!-- Conditional Multi-Book / External Refs Bar (only shown when active or picker open) -->
+        <div
+          v-if="showBookPicker || isMultiBook || (!isMultiBook && linkedRefCount > 0)"
+          style="display: flex; flex-direction: column; gap: 6px;"
+        >
           <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;">
-            <button
-              type="button"
-              class="btn btn-sm"
-              v-if="!remote"
-              :class="isMultiBook || showBookPicker ? 'btn-soft' : 'btn-secondary'"
-              style="height: 26px; padding: 0 9px; font-size: 11.5px;"
-              @click="showBookPicker = !showBookPicker"
-            >
-              <Layers style="width: 12px; height: 12px;" aria-hidden="true" />
-              {{
-                isMultiBook
-                  ? `已选 ${validSelectedBookIds.length} 本书联合提问`
-                  : (otherBooks.length ? `选择多本书一起问（书库共 ${books.length} 本）` : '选择多本书（当前 1 本）')
-              }}
-            </button>
+            <span v-if="isMultiBook" class="badge badge-accent" style="font-size: 11px;">
+              已选 {{ validSelectedBookIds.length }} 本书联合提问
+            </span>
             <button
               v-if="isMultiBook"
               type="button"
               class="btn btn-sm btn-ghost"
-              style="height: 24px; padding: 0 6px; font-size: 11px;"
+              style="height: 22px; padding: 0 6px; font-size: 11px;"
               @click="resetToSingleBook"
             >
               仅问当前书
@@ -2109,7 +2419,7 @@ onBeforeUnmount(() => {
           @keydown.ctrl.enter.prevent="submitResearch()"
         />
 
-        <div class="composer-footer">
+        <div class="composer-footer-stack">
           <div data-tour="composer-modes" class="composer-engine-bar">
             <div class="segmented" style="height: 24px; flex-shrink: 0;" role="group" aria-label="研究响应模式">
               <button
@@ -2118,7 +2428,7 @@ onBeforeUnmount(() => {
                 style="height: 20px; padding: 0 7px; font-size: 11px;"
                 :aria-pressed="depth === 'quick'"
                 :disabled="running"
-                title="快速模式：首轮预检索直喂 + 原文坐标硬校验，1–2 步极速作答"
+                title="较小的查证预算。简单问题直接查找，复杂问题可自动规划。"
                 @click="depth = 'quick'"
               >
                 快速
@@ -2127,12 +2437,23 @@ onBeforeUnmount(() => {
                 type="button"
                 class="segmented-btn"
                 style="height: 20px; padding: 0 7px; font-size: 11px;"
-                :aria-pressed="depth !== 'quick'"
+                :aria-pressed="depth === 'deep'"
                 :disabled="running"
-                title="深度模式：多轮跨章深挖 + 独立大模型复核与自动纠偏"
+                title="深度模式：多轮跨章深挖与语境核验"
                 @click="depth = 'deep'"
               >
                 深度
+              </button>
+              <button
+                type="button"
+                class="segmented-btn"
+                style="height: 20px; padding: 0 7px; font-size: 11px;"
+                :aria-pressed="depth === 'exhaustive'"
+                :disabled="running"
+                title="扩大查证和补查预算，按实际查阅范围说明缺口。可能增加耗时和模型用量。"
+                @click="depth = 'exhaustive'"
+              >
+                穷尽
               </button>
             </div>
             <button
@@ -2143,7 +2464,7 @@ onBeforeUnmount(() => {
               :class="{ 'is-active': requestTopicMap }"
               :aria-pressed="requestTopicMap"
               :disabled="running"
-              title="开启后 Agent 将优先反问确认意图、核查原文并从 10 种视觉形态中择优生成可交互主题导图"
+              title="开启后将核查原文并从 10 种视觉形态中择优生成可交互主题导图"
               @click="requestTopicMap = !requestTopicMap"
             >
               <Compass aria-hidden="true" />
@@ -2155,55 +2476,122 @@ onBeforeUnmount(() => {
               :class="{ 'is-active': enableWebFactCheck }"
               :aria-pressed="enableWebFactCheck"
               :disabled="running"
-              title="开启后将联动免费人文专库（CBDB/百度百科/维基/OpenAlex）与已配搜索源，核查历史典故、真实时代背景与现实原型"
+              title="开启后将联动人文专库与已配搜索源，核查历史典故、时代背景与现实原型"
               @click="enableWebFactCheck = !enableWebFactCheck"
             >
               <Globe aria-hidden="true" />
-              <span>史实/原型</span>
+              <span>史实</span>
+            </button>
+            <button
+              v-if="!remote"
+              type="button"
+              class="fact-check-toggle"
+              :class="{ 'is-active': isMultiBook || showBookPicker }"
+              :aria-pressed="isMultiBook || showBookPicker"
+              :title="otherBooks.length ? `选择多本书一起问（书库共 ${books.length} 本）` : '导入更多书后可选择多本书联合提问'"
+              @click="showBookPicker = !showBookPicker"
+            >
+              <Layers aria-hidden="true" />
+              <span>{{ isMultiBook ? `多书(${validSelectedBookIds.length})` : '多书' }}</span>
             </button>
           </div>
-          <button
-            class="btn btn-sm btn-primary composer-submit-btn"
-            type="submit"
-            :disabled="!question.trim() || (!isMultiBook && loadingSessions) || (running && isMultiBook) || replyingQuestion"
-          >
-            <Loader2 v-if="running && isMultiBook" class="spin" aria-hidden="true" />
-            <Send v-else aria-hidden="true" />
-            {{
-              running && pendingQuestion
-                  ? '回复并继续'
-                  : running && !isMultiBook
-                    ? '补充线索'
-                    : running
-                      ? '研究中…'
-                      : (isMultiBook ? '开始多书研究' : '开始研究')
-            }}
-          </button>
-        </div>
-        <div class="composer-model-row">
-          <button
-            v-if="activeEngineSummary"
-            type="button"
-            class="composer-model-caption"
-            :title="`当前模型：${activeEngineSummary}（点击切换 AI 引擎）`"
-            @click="emit('openEngines')"
-          >
-            <span class="composer-model-dot" aria-hidden="true" />
-            <span class="composer-engine-name">当前模型：{{ activeEngineSummary }}</span>
-          </button>
-          <button
-            v-else
-            type="button"
-            class="composer-model-caption is-warn"
-            @click="emit('openEngines')"
-          >
-            <AlertCircle aria-hidden="true" />
-            <span>尚未配置 AI 引擎，点击配置</span>
-          </button>
+          <div class="composer-bottom-bar">
+            <button
+              v-if="activeEngineSummary"
+              type="button"
+              class="composer-model-caption"
+              :title="`当前模型：${activeEngineSummary}（点击切换 AI 引擎）`"
+              @click="emit('openEngines')"
+            >
+              <span class="composer-model-dot" aria-hidden="true" />
+              <span class="composer-engine-name">{{ activeEngineSummary }}</span>
+            </button>
+            <button
+              v-else
+              type="button"
+              class="composer-model-caption is-warn"
+              @click="emit('openEngines')"
+            >
+              <AlertCircle aria-hidden="true" />
+              <span>未配置 AI 引擎</span>
+            </button>
+            <button
+              class="btn btn-sm btn-primary composer-submit-btn"
+              type="submit"
+              :disabled="!question.trim() || (!isMultiBook && loadingSessions) || (running && isMultiBook) || replyingQuestion"
+            >
+              <Loader2 v-if="running && isMultiBook" class="spin" aria-hidden="true" />
+              <Send v-else aria-hidden="true" />
+              {{
+                running && pendingQuestion
+                    ? '回复并继续'
+                    : running && !isMultiBook
+                      ? '补充线索'
+                      : running
+                        ? '研究中…'
+                        : (isMultiBook ? '多书研究' : '开始研究')
+              }}
+            </button>
+          </div>
         </div>
       </form>
       </template>
     </template>
+
+    <Teleport to="body">
+      <div
+        v-if="activeCitePopover"
+        class="inline-cite-popover"
+        :class="`is-${activeCitePopover.placement}`"
+        role="dialog"
+        aria-label="此处引用原文出处"
+        :style="{
+          top: `${activeCitePopover.top}px`,
+          left: `${activeCitePopover.left}px`,
+          width: `${activeCitePopover.width}px`,
+        }"
+      >
+        <div class="inline-cite-popover-head">
+          <span>此处引用（{{ activeCitePopover.items.length }} 处）</span>
+          <button
+            type="button"
+            class="inline-cite-popover-close"
+            aria-label="关闭引文列表"
+            @click="closeCitePopover"
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
+        <div class="inline-cite-popover-list">
+          <button
+            v-for="item in activeCitePopover.items"
+            :key="item.id"
+            type="button"
+            class="inline-cite-popover-item"
+            @click="activateInlineCitationItem(item, activeCitePopover.turnId, activeCitePopover.documentId)"
+          >
+            <span class="inline-cite-popover-num" :class="{ 'is-web': item.kind === 'web' }">
+              {{ item.displayLabel }}
+            </span>
+            <span class="inline-cite-popover-body">
+              <span class="inline-cite-popover-meta">
+                <template v-if="item.kind === 'point'">
+                  <strong>{{ item.point.chapter || '正文' }}</strong>
+                  <span class="inline-cite-popover-tag">{{ CLAIM_TYPE_LABELS[item.point.claim_type] }}</span>
+                </template>
+                <template v-else>
+                  <strong>{{ item.source.source_label || item.source.domain }}</strong>
+                  <span class="inline-cite-popover-tag is-web">{{ item.source.tier_label || '外部考据' }}</span>
+                </template>
+              </span>
+              <span class="inline-cite-popover-quote">
+                {{ item.kind === 'point' ? `「${item.point.quote}」` : item.source.title }}
+              </span>
+            </span>
+          </button>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -2398,6 +2786,212 @@ onBeforeUnmount(() => {
 .turn-process-panel.is-live {
   border-left-color: var(--accent);
 }
+
+.wiki-precompile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin: 6px 10px 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, var(--border));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.wiki-precompile-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wiki-precompile-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wiki-precompile-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.rs-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  margin: 6px 10px 0;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.rs-notice-bar.is-success {
+  background: color-mix(in srgb, var(--success, #2d7a46) 10%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--success, #2d7a46) 28%, var(--border));
+  color: var(--success, #236538);
+}
+
+.rs-notice-bar.is-danger {
+  background: color-mix(in srgb, var(--danger, #c43b3b) 10%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--danger, #c43b3b) 28%, var(--border));
+  color: var(--danger, #b42c2c);
+}
+
+.rs-notice-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-notice-close {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  color: inherit;
+  opacity: 0.72;
+}
+
+.rs-notice-close:hover {
+  opacity: 1;
+}
+
+.rs-notice-close svg {
+  width: 12px;
+  height: 12px;
+}
+
+.composer-footer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.composer-engine-bar {
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.composer-bottom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.inline-cite-ref {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: 0.36em;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3.5px;
+  margin: 0 1px 0 2px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: color-mix(in srgb, var(--accent) 88%, var(--ink));
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.inline-cite-ref::after {
+  content: attr(data-cite-label);
+}
+
+.inline-cite-ref.is-cluster {
+  padding: 0 5px;
+  border-radius: 4px;
+  border-color: color-mix(in srgb, var(--accent) 18%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+  letter-spacing: 0.01em;
+}
+
+.inline-cite-ref:hover,
+.inline-cite-ref.is-open {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.inline-cite-ref.is-web {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.chat-cite-id {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.chat-cite-id.is-web {
+  margin-top: 0;
+  margin-right: 4px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.chat-cite-more-btn {
+  align-self: flex-start;
+  padding: 2px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.chat-cite-more-btn:hover {
+  background: var(--accent-soft);
+}
+
+.research-agenda {
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.research-agenda strong { margin-right: 6px; color: var(--accent); }
+.research-agenda ol { margin: 5px 0 0; padding-left: 1.5em; }
+.research-agenda li + li { margin-top: 4px; }
 
 .turn-process-steps {
   display: flex;
@@ -2751,5 +3345,150 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+</style>
+
+<style>
+.inline-cite-popover {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  max-height: min(320px, calc(100vh - 28px));
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+}
+
+.inline-cite-popover.is-top {
+  transform: translateY(-100%);
+}
+
+.inline-cite-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-rail);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.inline-cite-popover-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.inline-cite-popover-close:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.inline-cite-popover-close svg {
+  width: 13px;
+  height: 13px;
+}
+
+.inline-cite-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.inline-cite-popover-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 8px);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.inline-cite-popover-item:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-border);
+}
+
+.inline-cite-popover-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.inline-cite-popover-num.is-web {
+  border: 1px dashed color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.inline-cite-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.inline-cite-popover-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.inline-cite-popover-meta strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.inline-cite-popover-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.inline-cite-popover-quote {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--ink-secondary);
 }
 </style>

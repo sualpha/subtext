@@ -17,7 +17,6 @@ import historical_search
 import quick_lookup
 import reference_links
 import workspace_backup
-from backend.tests import backend_file
 from test_engine_ipc import engine_command, engine_input
 
 
@@ -367,15 +366,10 @@ class QuickLookupAndReferencesTests(unittest.TestCase):
                 "# 第一章\n\n文中见脚注[^a]。\n\n[^a]: 这是一条测试脚注。\n",
             )
 
-        ref_script = "\n".join([
-            backend_file("book_profiler.py").read_text(encoding="utf-8"),
-            "_SUBTEXT_CORPUS_LIBRARY_ONLY = True",
-            backend_file("corpus.py").read_text(encoding="utf-8"),
-            backend_file("reference_links.py").read_text(encoding="utf-8"),
-        ])
+
         proc = subprocess.run(
-            engine_command(self.library),
-            input=engine_input(ref_script, {
+            engine_command("reference_links", self.library),
+            input=engine_input({
                 "command": "list_page_references",
                 "document_id": doc_id,
                 "start_offset": 0,
@@ -388,15 +382,10 @@ class QuickLookupAndReferencesTests(unittest.TestCase):
         self.assertEqual(reply["status"], "success")
         self.assertEqual(len(reply["data"]["links"]), 1)
 
-        ql_script = "\n".join([
-            backend_file("agent_runtime.py").read_text(encoding="utf-8"),
-            backend_file("engine_settings.py").read_text(encoding="utf-8"),
-            backend_file("historical_search.py").read_text(encoding="utf-8"),
-            backend_file("quick_lookup.py").read_text(encoding="utf-8"),
-        ])
+
         proc2 = subprocess.run(
-            engine_command(self.library),
-            input=engine_input(ql_script, {
+            engine_command("quick_lookup", self.library),
+            input=engine_input({
                 "command": "get_lookup_state",
                 "document_id": doc_id,
             }),
