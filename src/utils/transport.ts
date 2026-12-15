@@ -78,7 +78,7 @@ async function request<T>(path: string, body: unknown, options: RequestOptions =
     || ([401, 403].includes(response.status) && payload?.status !== 'failure')) {
     companionOnline.value = false
     companionAccessRequired.value = true
-    throw new Offline('Cloudflare Access 需要重新登录。可以继续阅读已缓存的正文。')
+    throw new Offline('伴读访问验证已过期，请重新登录。可以继续阅读已缓存的正文。')
   }
   if (response.status === 503 || (response.status >= 500 && !payload) || (response.ok && !payload)) {
     companionOnline.value = false

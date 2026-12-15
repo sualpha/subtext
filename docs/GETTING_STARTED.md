@@ -91,9 +91,9 @@
 
 ## 在 iPhone 上继续读
 
-在书库左下方打开「个人伴读网关」。通过个人 Cloudflare Tunnel 和 Access 将 iPhone Safari 连到电脑后，可以继续读同一版本的原文，并同步阅读进度与批注。Safari 支持将伴读添加到主屏幕。[配对与使用](IOS_COMPANION_PAIRING.md) · [Cloudflare 配置](IOS_COMPANION.md)
+在书库左下方打开「个人伴读网关」。支持 **局域网直连（同 Wi-Fi 扫码即连）**、**云端一键伴读（自动托管隧道与固定 HTTPS 域名）** 以及 **自定义域名（自配 Cloudflare Tunnel / Tailscale / Caddy / frp）** 三种模式；连接后可在手机 Safari 或电脑浏览器同步阅读进度、批注与本机 AI，HTTPS 模式下支持添加到主屏幕并离线缓存。[配对与使用](IOS_COMPANION_PAIRING.md) · [连接与云端配置](IOS_COMPANION.md)
 
-在「个人伴读网关」可以设置设备下次配对成功后的有效期。邮箱登录有效期在 Cloudflare Access 中管理。[设备配对时长](IOS_COMPANION.md#设置设备配对有效期) · [Access 会话时长](IOS_COMPANION.md#修改-cloudflare-access-会话时长)
+在「个人伴读网关」可以设置设备下次配对成功后的有效期；使用自定义域名配合 Cloudflare Access 时，邮箱登录有效期在 Cloudflare Access 中管理。[设备配对时长](IOS_COMPANION.md#设置设备配对有效期) · [Access 会话时长](IOS_COMPANION.md#修改-cloudflare-access-会话时长)
 
 从手机底部短横条上拉可唤出「书库」「精读」「AI 研究」。在精读页点「目录」即可跳到本书章节，双击精读工具栏空白处或正文两侧留白可切换全屏阅读。
 

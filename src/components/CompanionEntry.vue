@@ -57,7 +57,7 @@ function enableOfflineShell() {
       <h1>Subtext 伴读</h1>
       <p v-if="checking" role="status">正在连接桌面端…</p>
       <template v-else-if="companionAccessRequired">
-        <p role="status">请先完成 Cloudflare Access 登录。</p>
+        <p role="status">请先完成伴读访问验证登录。</p>
         <a class="btn btn-primary" href="/">重新登录</a>
       </template>
       <template v-else-if="!companionAuthRequired">

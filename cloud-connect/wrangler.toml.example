@@ -1,0 +1,38 @@
+name = "subtext-cloud-connect"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+account_id = "REPLACE_WITH_YOUR_CF_ACCOUNT_ID"
+workers_dev = false
+preview_urls = false
+
+# 复制本文件为 wrangler.toml，填入你的域名、Cloudflare Account ID、Zone ID 与 D1 数据库 ID。
+# API Token 请通过 `npx wrangler secret put CF_API_TOKEN` 安全写入，不要写进本文件。
+
+# 控制面使用 Worker 自定义域，Cloudflare 自动创建 DNS 记录和证书。
+[[routes]]
+pattern = "connect.example.com"
+custom_domain = true
+
+[vars]
+# 使用 Cloudflare 区域根域，分配一级子域 r-xxxxxxxx.example.com，适用 Universal SSL。
+TUNNEL_ROOT_DOMAIN = "example.com"
+# Cloudflare Account ID（Zero Trust / Dashboard 右侧可查）
+CF_ACCOUNT_ID = "REPLACE_WITH_YOUR_CF_ACCOUNT_ID"
+# Cloudflare Zone ID（对应域名概览页右侧可查）
+CF_ZONE_ID = "REPLACE_WITH_YOUR_CF_ZONE_ID"
+# 活跃隧道软上限（单免费域名 DNS 上限 200 条，默认设为 180 预留 20 条缓冲）
+MAX_ACTIVE_TUNNELS = "180"
+# 超过多少天未收到桌面端心跳则自动回收隧道和 DNS 记录（在 D1 保留原地址）
+IDLE_RECLAIM_DAYS = "3"
+# 建议桌面端发送心跳的间隔（秒）
+HEARTBEAT_INTERVAL_SEC = "900"
+# 可选：若想限制仅持口令用户开通，可通过 `npx wrangler secret put INVITE_CODE` 设置
+
+[[d1_databases]]
+binding = "DB"
+database_name = "subtext-connect"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[triggers]
+# 每小时巡检一次，自动回收闲置隧道和 DNS 记录
+crons = ["0 * * * *"]

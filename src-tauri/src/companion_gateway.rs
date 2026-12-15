@@ -1,9 +1,10 @@
+mod cloud_connect;
 mod rpc;
 
 use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -27,6 +28,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::{imports::ImportDrafts, python::PROCESS_ERROR};
+use cloud_connect::{CloudConnectParams, CloudRuntimeStatus};
 
 const DEFAULT_PORT: u16 = 17890;
 const MAX_UPLOAD: usize = 256 * 1024 * 1024;
@@ -36,20 +38,50 @@ const AUTH_COOKIE: &str = "__Host-subtext-companion";
 const LOCAL_AUTH_COOKIE: &str = "subtext-companion-local";
 const DEVICE_COOKIE: &str = "__Host-subtext-companion-device";
 const LOCAL_DEVICE_COOKIE: &str = "subtext-companion-local-device";
-const KEYCHAIN_SERVICE: &str = "app.subtext.desktop.companion";
 const SESSION_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GatewayMode {
+    Lan,
+    Cloud,
+    Custom,
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct Config {
     enabled: bool,
+    mode: Option<GatewayMode>,
     port: u16,
     origin: String,
+    cloud_control_url: String,
+    cloud_invite_code: String,
+    cloud_host_id: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, port: DEFAULT_PORT, origin: String::new() }
+        Self {
+            enabled: false,
+            mode: None,
+            port: DEFAULT_PORT,
+            origin: String::new(),
+            cloud_control_url: cloud_connect::default_control_url(),
+            cloud_invite_code: String::new(),
+            cloud_host_id: String::new(),
+        }
+    }
+}
+
+impl Config {
+    fn effective_mode(&self) -> GatewayMode {
+        match self.mode {
+            Some(mode) => mode,
+            // 保留旧版配置兼容：旧版没有 mode 字段但填了自定义 HTTPS origin 时默认进入自定义域名模式
+            None if !self.origin.trim().is_empty() => GatewayMode::Custom,
+            None => GatewayMode::Lan,
+        }
     }
 }
 
@@ -112,8 +144,13 @@ impl Drop for Running {
 
 struct Server {
     app: AppHandle,
-    config: Config,
+    config: Mutex<Config>,
+    mode: GatewayMode,
+    port: u16,
     local_origin: String,
+    active_origin: Mutex<String>,
+    cloud_status: Arc<Mutex<CloudRuntimeStatus>>,
+    cloud_params: Option<CloudConnectParams>,
     session_key: [u8; 32],
     auth: Mutex<Auth>,
     events: broadcast::Sender<(&'static str, Value)>,
@@ -158,9 +195,14 @@ struct Session {
 #[derive(Serialize)]
 pub(crate) struct GatewayStatus {
     enabled: bool,
+    mode: GatewayMode,
     port: u16,
     origin: String,
     local_url: String,
+    lan_url: Option<String>,
+    cloud_control_url: String,
+    cloud_invite_code: String,
+    cloud_status: Option<CloudRuntimeStatus>,
     pairing_days: PairingDays,
     paired_devices: usize,
     startup_error: Option<String>,
@@ -175,23 +217,65 @@ fn random() -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
-fn keychain_secret() -> Result<[u8; 32], String> {
-    let unavailable = || "无法访问系统凭据存储，伴读网关需要系统钥匙串或凭据管理器。".to_owned();
-    #[cfg(not(any(target_os = "macos", windows)))]
-    return Err(unavailable());
-    #[cfg(any(target_os = "macos", windows))]
+#[derive(Default, Deserialize, Serialize)]
+struct LocalSecrets {
+    #[serde(default)]
+    pairing_secret: String,
+    #[serde(default)]
+    cloud_connect_secret: String,
+}
+
+fn secrets_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join("companion-secrets.json"))
+        .map_err(|_| "无法定位伴读密钥文件。".into())
+}
+
+fn save_local_secrets(path: &PathBuf, secrets: &LocalSecrets) -> Result<(), String> {
+    let directory = path.parent().ok_or(PROCESS_ERROR)?;
+    let fail = |_| "无法保存伴读本地凭据。".to_owned();
+    std::fs::create_dir_all(directory).map_err(fail)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(fail)?;
+    #[cfg(unix)]
     {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, "pairing-secret").map_err(|_| unavailable())?;
-        match entry.get_secret() {
-            Ok(bytes) => bytes.try_into().map_err(|_| unavailable()),
-            Err(keyring::Error::NoEntry) => {
-                let secret = random()?;
-                entry.set_secret(&secret).map_err(|_| unavailable())?;
-                Ok(secret)
-            }
-            Err(_) => Err(unavailable()),
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.as_file().set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    serde_json::to_writer(file.as_file_mut(), secrets).map_err(|_| "无法保存伴读本地凭据。")?;
+    file.as_file().sync_all().map_err(fail)?;
+    file.persist(path).map_err(|_| "无法保存伴读本地凭据。")?;
+    Ok(())
+}
+
+fn load_or_init_secret(app: &AppHandle, is_cloud: bool) -> Result<[u8; 32], String> {
+    let path = secrets_path(app)?;
+    let mut secrets: LocalSecrets = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let encoded = if is_cloud {
+        &mut secrets.cloud_connect_secret
+    } else {
+        &mut secrets.pairing_secret
+    };
+    if let Ok(raw) = URL_SAFE_NO_PAD.decode(encoded.trim()) {
+        if let Ok(bytes) = <[u8; 32]>::try_from(raw) {
+            return Ok(bytes);
         }
     }
+    let fresh = random()?;
+    *encoded = URL_SAFE_NO_PAD.encode(fresh);
+    save_local_secrets(&path, &secrets)?;
+    Ok(fresh)
+}
+
+fn pairing_secret(app: &AppHandle) -> Result<[u8; 32], String> {
+    load_or_init_secret(app, false)
+}
+
+fn cloud_host_secret(app: &AppHandle) -> Result<String, String> {
+    Ok(URL_SAFE_NO_PAD.encode(load_or_init_secret(app, true)?))
 }
 
 fn hash(token: &str) -> TokenHash {
@@ -202,9 +286,72 @@ fn session_token(device_token: &str, session_key: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(hmac_sha256::HMAC::mac(device_token.as_bytes(), session_key))
 }
 
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    // 1. 优先探测私网网段与公网路由（即使开启了 Clash/Surge 等 TUN 代理，私网网段通常直连真实 Wi-Fi/以太网）
+    for target in [
+        ("192.168.1.1", 80),
+        ("192.168.0.1", 80),
+        ("10.0.0.1", 80),
+        ("172.16.0.1", 80),
+        ("223.5.5.5", 80),
+        ("1.1.1.1", 80),
+        ("192.0.2.1", 80),
+    ] {
+        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            if socket.connect(target).is_ok() {
+                if let Ok(std::net::SocketAddr::V4(addr)) = socket.local_addr() {
+                    let ip = *addr.ip();
+                    if is_private_lan_ipv4(ip) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    // 2. macOS 兜底：直接读取常见物理网卡（Wi-Fi / 有线）地址，规避全局 TUN 路由接管
+    #[cfg(target_os = "macos")]
+    for iface in ["en0", "en1", "en2"] {
+        if let Ok(output) = std::process::Command::new("/usr/sbin/ipconfig")
+            .args(["getifaddr", iface])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(text) = std::str::from_utf8(&output.stdout) {
+                    if let Ok(ip) = text.trim().parse::<Ipv4Addr>() {
+                        if is_private_lan_ipv4(ip) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lan_origin_from_host(host: &str, expected_port: u16) -> Option<String> {
+    let authority = host.parse::<Authority>().ok()?;
+    if authority.port_u16() != Some(expected_port) {
+        return None;
+    }
+    let ip: Ipv4Addr = authority.host().parse().ok()?;
+    if !is_private_lan_ipv4(ip) {
+        return None;
+    }
+    Some(format!("http://{ip}:{expected_port}"))
+}
+
 impl Pairing {
-    fn fresh() -> Result<Self, String> {
-        let secret = keychain_secret()?;
+    fn fresh(app: &AppHandle) -> Result<Self, String> {
+        let secret = pairing_secret(app)?;
         let token = hmac_sha256::HMAC::mac(random()?, secret);
         let digits = u32::from_be_bytes(random()?[..4].try_into().unwrap()) % 1_000_000;
         Ok(Self {
@@ -267,13 +414,16 @@ fn normalize_origin(raw: &str) -> Result<String, String> {
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
-
     app.path().app_config_dir().map(|dir| dir.join("companion.json")).map_err(|_| "无法定位伴读设置。".into())
 }
 
 fn load_settings(app: &AppHandle) -> Settings {
-    config_path(app).ok().and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    let mut settings: Settings = config_path(app).ok().and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    // 云端伴读固定使用内置官方控制面地址，忽略历史自建地址
+    settings.config.cloud_control_url = cloud_connect::default_control_url();
+    settings.config.cloud_invite_code.clear();
+    settings
 }
 
 fn save_settings(app: &AppHandle, config: &Config, devices: &[PairedDevice], pairing_days: PairingDays) -> Result<(), String> {
@@ -292,18 +442,33 @@ fn save_settings(app: &AppHandle, config: &Config, devices: &[PairedDevice], pai
 fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
     let gateway = app.state::<CompanionGateway>();
     let gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
-    let (config, pairing_days) = if let Some(running) = &gateway.running {
-        (running.state.config.clone(), PairingDays::default())
+    let (config, pairing_days, active_origin, cloud_status) = if let Some(running) = &gateway.running {
+        let cfg = running.state.config.lock().map_err(|_| PROCESS_ERROR)?.clone();
+        let origin = running.state.active_origin.lock().map_err(|_| PROCESS_ERROR)?.clone();
+        let cloud = if running.state.mode == GatewayMode::Cloud {
+            running.state.cloud_status.lock().ok().map(|s| s.clone())
+        } else {
+            None
+        };
+        (cfg, PairingDays::default(), origin, cloud)
     } else {
         let Settings { config, pairing_days, .. } = load_settings(app);
-        (config, pairing_days)
+        let origin = config.origin.clone();
+        (config, pairing_days, origin, None)
     };
+    let mode = config.effective_mode();
     let local_url = format!("http://127.0.0.1:{}", config.port);
+    let lan_url = detect_lan_ipv4().map(|ip| format!("http://{ip}:{}", config.port));
     let mut status = GatewayStatus {
         enabled: gateway.running.is_some(),
+        mode,
         port: config.port,
-        origin: config.origin,
+        origin: active_origin,
         local_url,
+        lan_url,
+        cloud_control_url: config.cloud_control_url,
+        cloud_invite_code: config.cloud_invite_code,
+        cloud_status,
         pairing_days,
         paired_devices: 0,
         startup_error: gateway.startup_error.clone(),
@@ -317,13 +482,23 @@ fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
         status.pairing_days = auth.pairing_days;
         status.paired_devices = auth.devices.len();
         if let Some(pairing) = auth.pairing.as_ref().filter(|p| p.expires > Instant::now() && p.remaining_attempts > 0) {
-            let base = if status.origin.is_empty() { &status.local_url } else { &status.origin };
-            let url = format!("{base}/#pair={}", pairing.token);
-            status.pairing_qr = qrcode::QrCode::new(url.as_bytes()).ok().map(|qr| {
-                let svg = qr.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).build();
-                format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg))
-            });
-            status.pairing_url = Some(url);
+            let base = match status.mode {
+                GatewayMode::Lan => status.lan_url.as_deref().unwrap_or(&status.local_url),
+                GatewayMode::Cloud => {
+                    if status.origin.is_empty() { "" } else { status.origin.as_str() }
+                }
+                GatewayMode::Custom => {
+                    if status.origin.is_empty() { &status.local_url } else { &status.origin }
+                }
+            };
+            if !base.is_empty() {
+                let url = format!("{base}/#pair={}", pairing.token);
+                status.pairing_qr = qrcode::QrCode::new(url.as_bytes()).ok().map(|qr| {
+                    let svg = qr.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).build();
+                    format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg))
+                });
+                status.pairing_url = Some(url);
+            }
             status.pairing_code = Some(pairing.code.clone());
         }
     }
@@ -336,17 +511,58 @@ pub(crate) fn companion_gateway_status(app: AppHandle) -> Result<GatewayStatus, 
 }
 
 fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Result<Running, String> {
-    let Settings { config, devices, pairing_days } = settings;
-    if config.port < 1024 || normalize_origin(&config.origin)? != config.origin {
-        return Err("已保存的伴读网关地址或端口无效。".into());
+    let Settings { mut config, devices, pairing_days } = settings;
+    let mode = config.effective_mode();
+    config.mode = Some(mode);
+    if config.port < 1024 {
+        return Err("已保存的伴读网关端口无效。".into());
+    }
+    if mode == GatewayMode::Custom && normalize_origin(&config.origin)? != config.origin {
+        return Err("已保存的伴读网关自定义域名无效。".into());
+    }
+    if mode == GatewayMode::Cloud {
+        let normalized_control = cloud_connect::normalize_control_url(&cloud_connect::default_control_url())?;
+        if normalized_control.is_empty() {
+            return Err("未配置云端伴读服务地址。".into());
+        }
+        config.cloud_control_url = normalized_control;
+        config.cloud_invite_code.clear();
+        if config.cloud_host_id.trim().is_empty() {
+            config.cloud_host_id = uuid::Uuid::new_v4().to_string();
+        }
+        if !config.origin.is_empty() && normalize_origin(&config.origin).is_err() {
+            config.origin.clear();
+        }
     }
     if app.asset_resolver().get("index.html".into()).is_none() {
         return Err("伴读页面缺失，请构建前端或重新安装 Subtext。".into());
     }
-    // Restoring existing devices does not require a new pairing code or interactive Keychain access.
-    let pairing = manual_enable.then(Pairing::fresh).transpose()?;
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))
-        .map_err(|_| "无法监听此回环端口，请检查端口是否被占用。")?;
+    // Restoring existing devices does not require a new pairing code.
+    let pairing = manual_enable.then(|| Pairing::fresh(app)).transpose()?;
+    let cloud_params = if mode == GatewayMode::Cloud {
+        let host_secret = cloud_host_secret(app)?;
+        Some(CloudConnectParams {
+            control_url: config.cloud_control_url.clone(),
+            host_id: config.cloud_host_id.clone(),
+            host_secret,
+            local_port: config.port,
+            invite_code: config.cloud_invite_code.clone(),
+        })
+    } else {
+        None
+    };
+
+    let bind_addr = match mode {
+        GatewayMode::Lan => (Ipv4Addr::UNSPECIFIED, config.port),
+        GatewayMode::Cloud | GatewayMode::Custom => (Ipv4Addr::LOCALHOST, config.port),
+    };
+    let listener = std::net::TcpListener::bind(bind_addr).map_err(|_| {
+        if mode == GatewayMode::Lan {
+            "无法监听此局域网端口，请检查端口是否被占用或防火墙设置。"
+        } else {
+            "无法监听此回环端口，请检查端口是否被占用。"
+        }
+    })?;
     listener.set_nonblocking(true).map_err(|_| PROCESS_ERROR)?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| PROCESS_ERROR)?;
     let session_key = random()?;
@@ -355,11 +571,27 @@ fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Re
     if manual_enable {
         save_settings(app, &config, &auth.devices, auth.pairing_days)?;
     }
+    let initial_origin = match mode {
+        GatewayMode::Lan => String::new(),
+        GatewayMode::Cloud | GatewayMode::Custom => config.origin.clone(),
+    };
+    let cloud_status = Arc::new(Mutex::new(CloudRuntimeStatus {
+        state: if mode == GatewayMode::Cloud { "connecting".to_owned() } else { "idle".to_owned() },
+        message: if mode == GatewayMode::Cloud { "正在启动云端伴读隧道…".to_owned() } else { String::new() },
+        origin: initial_origin.clone(),
+        ..CloudRuntimeStatus::default()
+    }));
     let (shutdown, signal) = watch::channel(false);
+    let port = config.port;
     let state = Arc::new(Server {
         app: app.clone(),
-        local_origin: format!("http://127.0.0.1:{}", config.port),
-        config,
+        config: Mutex::new(config),
+        mode,
+        port,
+        local_origin: format!("http://127.0.0.1:{port}"),
+        active_origin: Mutex::new(initial_origin),
+        cloud_status: cloud_status.clone(),
+        cloud_params: cloud_params.clone(),
         session_key,
         auth: Mutex::new(auth),
         events: broadcast::channel(128).0,
@@ -368,6 +600,50 @@ fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Re
         requests: Semaphore::new(24),
         uploads: Semaphore::new(2),
     });
+
+    if let Some(params) = cloud_params {
+        let server_for_cb = state.clone();
+        cloud_connect::spawn_supervisor(
+            app.clone(),
+            params,
+            cloud_status,
+            signal.clone(),
+            move |assigned_origin| {
+                let Ok(normalized) = normalize_origin(&assigned_origin) else { return; };
+                let changed = if let Ok(mut active) = server_for_cb.active_origin.lock() {
+                    let diff = *active != normalized;
+                    *active = normalized.clone();
+                    diff
+                } else {
+                    false
+                };
+                if changed {
+                    if let Ok(mut auth) = server_for_cb.auth.lock() {
+                        // 云端下载/首次建连耗时后，顺延一次性配对码的 5 分钟有效期，避免刚出二维码就快过期
+                        if let Some(pairing) = auth.pairing.as_mut() {
+                            pairing.expires = Instant::now() + PAIR_AGE;
+                        }
+                    }
+                }
+                let updated_cfg = if let Ok(mut cfg) = server_for_cb.config.lock() {
+                    if cfg.origin != normalized {
+                        cfg.origin = normalized;
+                        Some(cfg.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cfg) = updated_cfg {
+                    if let Ok(auth) = server_for_cb.auth.lock() {
+                        let _ = save_settings(&server_for_cb.app, &cfg, &auth.devices, auth.pairing_days);
+                    }
+                }
+            },
+        );
+    }
+
     let http = routes(state.clone());
     // Dropping the serve future closes the listener. Open streams also observe shutdown.
     tauri::async_runtime::spawn(async move {
@@ -393,41 +669,91 @@ pub(crate) fn restore_on_startup(app: AppHandle) {
 
 #[tauri::command]
 pub(crate) async fn configure_companion_gateway(
-    app: AppHandle, enabled: bool, port: u16, origin: String, pairing_days: Option<u16>,
+    app: AppHandle,
+    enabled: bool,
+    mode: Option<GatewayMode>,
+    port: u16,
+    origin: String,
+    cloud_control_url: Option<String>,
+    cloud_invite_code: Option<String>,
+    pairing_days: Option<u16>,
 ) -> Result<GatewayStatus, String> {
     if port < 1024 {
         return Err("端口须在 1024–65535 之间。".into());
     }
-    let config = Config { enabled, port, origin: normalize_origin(&origin)? };
+    let saved = load_settings(&app);
+    let mode = mode.unwrap_or_else(|| saved.config.effective_mode());
+    let _ = (cloud_control_url, cloud_invite_code);
+    let normalized_control = cloud_connect::normalize_control_url(&cloud_connect::default_control_url())?;
+    let normalized_origin = match mode {
+        GatewayMode::Lan => String::new(),
+        GatewayMode::Custom => normalize_origin(&origin)?,
+        GatewayMode::Cloud => {
+            if saved.config.effective_mode() == GatewayMode::Cloud
+                && saved.config.cloud_control_url == normalized_control
+            {
+                normalize_origin(&saved.config.origin).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        }
+    };
+    let invite_code = String::new();
+
+    let mut config = Config {
+        enabled,
+        mode: Some(mode),
+        port,
+        origin: normalized_origin,
+        cloud_control_url: normalized_control,
+        cloud_invite_code: invite_code,
+        cloud_host_id: saved.config.cloud_host_id.clone(),
+    };
+    if mode == GatewayMode::Cloud && config.cloud_host_id.trim().is_empty() {
+        config.cloud_host_id = uuid::Uuid::new_v4().to_string();
+    }
+
     let pairing_days = pairing_days.map(PairingDays::try_from).transpose()?;
     let gateway = app.state::<CompanionGateway>();
+    let mut release_cloud_params: Option<CloudConnectParams> = None;
     {
         let mut gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
         if let Some(running) = &gateway.running {
             let server = &running.state;
+            let current_cfg = server.config.lock().map_err(|_| PROCESS_ERROR)?.clone();
             let mut auth = server.auth.lock().map_err(|_| PROCESS_ERROR)?;
             let pairing_days = pairing_days.unwrap_or(auth.pairing_days);
             if enabled {
-                if server.config.port != config.port || server.config.origin != config.origin {
-                    return Err("请先关闭伴读网关，再应用新的端口或来源。".into());
+                let same_target = server.mode == mode
+                    && server.port == config.port
+                    && (mode != GatewayMode::Custom || current_cfg.origin == config.origin)
+                    && (mode != GatewayMode::Cloud || current_cfg.cloud_control_url == config.cloud_control_url);
+                if !same_target {
+                    return Err("请先关闭伴读网关，再切换连接模式或修改端口/地址。".into());
                 }
                 if pairing_days != auth.pairing_days {
-                    save_settings(&app, &config, &auth.devices, pairing_days)?;
+                    let mut next_cfg = current_cfg;
+                    next_cfg.enabled = true;
+                    save_settings(&app, &next_cfg, &auth.devices, pairing_days)?;
                     auth.pairing_days = pairing_days;
                 }
             } else {
-                save_settings(&app, &config, &[], pairing_days)?;
+                release_cloud_params = server.cloud_params.clone();
+                let mut stopped_cfg = config.clone();
+                if mode == GatewayMode::Cloud {
+                    stopped_cfg.origin = current_cfg.origin;
+                }
+                save_settings(&app, &stopped_cfg, &[], pairing_days)?;
                 running.shutdown.send_replace(true);
             }
         } else {
-            let saved = load_settings(&app);
             let pairing_days = pairing_days.unwrap_or(saved.pairing_days);
             if enabled {
-                let devices = if saved.config.enabled && saved.config.port == config.port && saved.config.origin == config.origin {
-                    saved.devices
-                } else {
-                    Vec::new()
-                };
+                let same_saved = saved.config.enabled
+                    && saved.config.effective_mode() == mode
+                    && saved.config.port == config.port
+                    && saved.config.origin == config.origin;
+                let devices = if same_saved { saved.devices } else { Vec::new() };
                 gateway.running = Some(start_gateway(&app, Settings { config, devices, pairing_days }, true)?);
             } else {
                 save_settings(&app, &config, &[], pairing_days)?;
@@ -438,6 +764,9 @@ pub(crate) async fn configure_companion_gateway(
         }
         gateway.startup_error = None;
     }
+    if let Some(params) = release_cloud_params {
+        cloud_connect::deactivate_remote_best_effort(params);
+    }
     read_status(&app)
 }
 
@@ -447,10 +776,11 @@ pub(crate) fn renew_companion_pairing(app: AppHandle, revoke: bool) -> Result<Ga
         let gateway = app.state::<CompanionGateway>();
         let gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
         let server = &gateway.running.as_ref().ok_or("请先启用伴读网关。")?.state;
+        let current_cfg = server.config.lock().map_err(|_| PROCESS_ERROR)?.clone();
         let mut auth = server.auth.lock().map_err(|_| PROCESS_ERROR)?;
-        let pairing = Pairing::fresh()?;
+        let pairing = Pairing::fresh(&app)?;
         if revoke {
-            save_settings(&app, &server.config, &[], auth.pairing_days)?;
+            save_settings(&app, &current_cfg, &[], auth.pairing_days)?;
             auth.devices.clear();
             auth.sessions.clear();
             auth.tickets.clear();
@@ -501,11 +831,21 @@ fn request_origin(server: &Server, headers: &HeaderMap) -> Option<String> {
     // Only trust the configured HTTP Host. Forwarding headers cannot grant access.
     let host = headers.get(header::HOST)?.to_str().ok()?;
     if server.local_origin.strip_prefix("http://")?.eq_ignore_ascii_case(host) {
-        Some(server.local_origin.clone())
-    } else {
-        server.config.origin.strip_prefix("https://")
-            .filter(|allowed| allowed.eq_ignore_ascii_case(host)).map(|_| server.config.origin.clone())
+        return Some(server.local_origin.clone());
     }
+    if host.eq_ignore_ascii_case(&format!("localhost:{}", server.port)) {
+        return Some(format!("http://localhost:{}", server.port));
+    }
+    if server.mode == GatewayMode::Lan {
+        if let Some(lan_origin) = lan_origin_from_host(host, server.port) {
+            return Some(lan_origin);
+        }
+    }
+    let active_origin = server.active_origin.lock().ok()?.clone();
+    let matches = active_origin
+        .strip_prefix("https://")
+        .is_some_and(|allowed| allowed.eq_ignore_ascii_case(host));
+    matches.then_some(active_origin)
 }
 
 async fn request_guard(HttpState(server): HttpState<Arc<Server>>, request: Request, next: Next) -> Response {
@@ -590,6 +930,10 @@ async fn restore_session(HttpState(server): HttpState<Arc<Server>>, headers: Hea
 
 async fn pair(HttpState(server): HttpState<Arc<Server>>, headers: HeaderMap, Json(input): Json<PairRequest>) -> Response {
     let Some(origin) = request_origin(&server, &headers) else { return unauthorized(); };
+    let current_cfg = match server.config.lock() {
+        Ok(cfg) => cfg.clone(),
+        Err(_) => return failure(StatusCode::INTERNAL_SERVER_ERROR, PROCESS_ERROR),
+    };
     let Ok(mut auth) = server.auth.lock() else { return failure(StatusCode::INTERNAL_SERVER_ERROR, PROCESS_ERROR); };
     if *server.shutdown.borrow() {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "伴读网关已关闭。");
@@ -626,7 +970,7 @@ async fn pair(HttpState(server): HttpState<Arc<Server>>, headers: HeaderMap, Jso
         origin: origin.clone(),
         expires: SystemTime::now() + validity,
     });
-    if let Err(error) = save_settings(&server.app, &server.config, &devices, auth.pairing_days) {
+    if let Err(error) = save_settings(&server.app, &current_cfg, &devices, auth.pairing_days) {
         return failure(StatusCode::INTERNAL_SERVER_ERROR, error);
     }
     auth.devices = devices;
@@ -832,13 +1176,30 @@ mod tests {
     }
 
     #[test]
+    fn companion_lan_host_guard_rejects_public_ips_and_dns_rebinding() {
+        assert_eq!(lan_origin_from_host("192.168.1.25:17890", 17890).as_deref(), Some("http://192.168.1.25:17890"));
+        assert_eq!(lan_origin_from_host("10.0.0.8:17890", 17890).as_deref(), Some("http://10.0.0.8:17890"));
+        assert_eq!(lan_origin_from_host("172.16.4.9:17890", 17890).as_deref(), Some("http://172.16.4.9:17890"));
+        assert_eq!(lan_origin_from_host("100.88.12.5:17890", 17890).as_deref(), Some("http://100.88.12.5:17890"));
+        // 错误端口、公网 IP 或任意域名均被拒绝
+        assert!(lan_origin_from_host("192.168.1.25:17891", 17890).is_none());
+        assert!(lan_origin_from_host("8.8.8.8:17890", 17890).is_none());
+        assert!(lan_origin_from_host("evil.example.com:17890", 17890).is_none());
+        assert!(lan_origin_from_host("127.0.0.1:17890", 17890).is_none());
+    }
+
+    #[test]
     fn companion_legacy_settings_do_not_enable_gateway() {
         let settings: Settings = serde_json::from_value(json!({"port": 17999, "origin": "https://read.example.com"})).unwrap();
         assert!(!settings.config.enabled);
+        assert_eq!(settings.config.effective_mode(), GatewayMode::Custom);
         assert_eq!(settings.config.port, 17999);
         assert_eq!(settings.config.origin, "https://read.example.com");
         assert!(settings.devices.is_empty());
         assert_eq!(settings.pairing_days.0, 30);
+
+        let empty_legacy: Settings = serde_json::from_value(json!({"port": 17890})).unwrap();
+        assert_eq!(empty_legacy.config.effective_mode(), GatewayMode::Lan);
     }
 
     #[test]
@@ -865,7 +1226,13 @@ mod tests {
         let mut auth = Auth { devices: vec![device], ..Auth::default() };
         let before = auth.open_session(&device_token, origin, &[1; 32]).unwrap();
         let saved = Settings {
-            config: Config { enabled: true, port: DEFAULT_PORT, origin: origin.to_owned() },
+            config: Config {
+                enabled: true,
+                mode: Some(GatewayMode::Custom),
+                port: DEFAULT_PORT,
+                origin: origin.to_owned(),
+                ..Config::default()
+            },
             devices: auth.devices,
             pairing_days: PairingDays(7),
         };

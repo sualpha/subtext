@@ -2748,7 +2748,7 @@ onBeforeUnmount(() => {
       </header>
 
       <div v-if="companionAccessRequired" class="companion-sync-banner" role="status">
-        <span>Cloudflare Access 需要重新登录。已缓存的正文仍可阅读。</span>
+        <span>伴读访问验证已过期，请重新登录。已缓存的正文仍可阅读。</span>
         <a class="btn btn-sm btn-soft" href="/">重新登录</a>
       </div>
 
