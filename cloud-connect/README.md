@@ -1,6 +1,6 @@
 # Subtext Cloud Connect（类 T3 Connect 免注册云端控制面）
 
-这是一个跑在 **Cloudflare Workers + D1 + Cron Triggers** 上的轻量控制面，用来管理单个 Cloudflare 账号自带的 **1,000 个免费 Named Tunnel** 槽位，让 Subtext 用户无需注册账号、无需买域名，在桌面端一键开启 HTTPS 手机远程伴读。
+这是一个跑在 **Cloudflare Workers + D1 + Cron Triggers** 上的轻量控制面，用来管理 Cloudflare Named Tunnel 槽位（默认按单个新免费域名 200 条 DNS 上限设为 **180 活跃槽位 + 3 天闲置自动回收**，账号本身最多支持 1,000 条免费隧道），让 Subtext 用户无需注册账号、无需买域名，在桌面端一键开启 HTTPS 手机远程伴读。
 
 ## 工作原理
 

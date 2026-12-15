@@ -91,7 +91,7 @@
 
 ## 在 iPhone 上继续读
 
-在书库左下方打开「个人伴读网关」。支持 **局域网直连（同 Wi-Fi 扫码即连）**、**云端一键伴读（自动托管隧道与固定 HTTPS 域名）** 以及 **自定义域名（自配 Cloudflare Tunnel / Tailscale / Caddy / frp）** 三种模式；连接后可在手机 Safari 或电脑浏览器同步阅读进度、批注与本机 AI，HTTPS 模式下支持添加到主屏幕并离线缓存。[配对与使用](IOS_COMPANION_PAIRING.md) · [连接与云端配置](IOS_COMPANION.md)
+在书库左下方打开「个人伴读网关」。支持 **局域网直连（同 Wi-Fi 扫码即连）**、**云端一键伴读（免注册免域名，自动托管隧道并实时显示云端剩余槽位）** 以及 **自定义域名（自配 Cloudflare Tunnel / Tailscale / Caddy / frp）** 三种模式；连接后可在手机 Safari 或电脑浏览器同步阅读进度、批注与本机 AI，HTTPS 模式下支持添加到主屏幕并离线缓存。macOS 端还内置零权限的「伴读在线时防止 Mac 空闲休眠（允许熄屏）」开关。[配对与使用](IOS_COMPANION_PAIRING.md) · [连接与云端配置](IOS_COMPANION.md)
 
 在「个人伴读网关」可以设置设备下次配对成功后的有效期；使用自定义域名配合 Cloudflare Access 时，邮箱登录有效期在 Cloudflare Access 中管理。[设备配对时长](IOS_COMPANION.md#设置设备配对有效期) · [Access 会话时长](IOS_COMPANION.md#修改-cloudflare-access-会话时长)
 
