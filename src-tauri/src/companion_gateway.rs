@@ -1,4 +1,5 @@
 mod cloud_connect;
+mod keep_awake;
 mod rpc;
 
 use std::{
@@ -29,6 +30,7 @@ use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::{imports::ImportDrafts, python::PROCESS_ERROR};
 use cloud_connect::{CloudCapacity, CloudConnectParams, CloudRuntimeStatus};
+use keep_awake::KeepAwakeGuard;
 
 const DEFAULT_PORT: u16 = 17890;
 const MAX_UPLOAD: usize = 256 * 1024 * 1024;
@@ -48,6 +50,10 @@ pub(crate) enum GatewayMode {
     Custom,
 }
 
+fn default_keep_awake() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct Config {
@@ -58,6 +64,8 @@ struct Config {
     cloud_control_url: String,
     cloud_invite_code: String,
     cloud_host_id: String,
+    #[serde(default = "default_keep_awake")]
+    keep_awake: bool,
 }
 
 impl Default for Config {
@@ -70,6 +78,7 @@ impl Default for Config {
             cloud_control_url: cloud_connect::default_control_url(),
             cloud_invite_code: String::new(),
             cloud_host_id: String::new(),
+            keep_awake: true,
         }
     }
 }
@@ -139,6 +148,9 @@ struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.shutdown.send_replace(true);
+        if let Ok(mut guard) = self.state.keep_awake.lock() {
+            guard.take();
+        }
     }
 }
 
@@ -151,6 +163,7 @@ struct Server {
     active_origin: Mutex<String>,
     cloud_status: Arc<Mutex<CloudRuntimeStatus>>,
     cloud_params: Option<CloudConnectParams>,
+    keep_awake: Mutex<Option<KeepAwakeGuard>>,
     session_key: [u8; 32],
     auth: Mutex<Auth>,
     events: broadcast::Sender<(&'static str, Value)>,
@@ -203,6 +216,9 @@ pub(crate) struct GatewayStatus {
     cloud_control_url: String,
     cloud_invite_code: String,
     cloud_status: Option<CloudRuntimeStatus>,
+    keep_awake_supported: bool,
+    keep_awake: bool,
+    keep_awake_active: bool,
     pairing_days: PairingDays,
     paired_devices: usize,
     startup_error: Option<String>,
@@ -442,7 +458,7 @@ fn save_settings(app: &AppHandle, config: &Config, devices: &[PairedDevice], pai
 fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
     let gateway = app.state::<CompanionGateway>();
     let gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
-    let (config, pairing_days, active_origin, cloud_status) = if let Some(running) = &gateway.running {
+    let (config, pairing_days, active_origin, cloud_status, keep_awake_active) = if let Some(running) = &gateway.running {
         let cfg = running.state.config.lock().map_err(|_| PROCESS_ERROR)?.clone();
         let origin = running.state.active_origin.lock().map_err(|_| PROCESS_ERROR)?.clone();
         let cloud = if running.state.mode == GatewayMode::Cloud {
@@ -450,11 +466,12 @@ fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
         } else {
             None
         };
-        (cfg, PairingDays::default(), origin, cloud)
+        let awake_on = running.state.keep_awake.lock().ok().is_some_and(|g| g.is_some());
+        (cfg, PairingDays::default(), origin, cloud, awake_on)
     } else {
         let Settings { config, pairing_days, .. } = load_settings(app);
         let origin = config.origin.clone();
-        (config, pairing_days, origin, None)
+        (config, pairing_days, origin, None, false)
     };
     let mode = config.effective_mode();
     let local_url = format!("http://127.0.0.1:{}", config.port);
@@ -469,6 +486,9 @@ fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
         cloud_control_url: config.cloud_control_url,
         cloud_invite_code: config.cloud_invite_code,
         cloud_status,
+        keep_awake_supported: keep_awake::SUPPORTED,
+        keep_awake: config.keep_awake,
+        keep_awake_active,
         pairing_days,
         paired_devices: 0,
         startup_error: gateway.startup_error.clone(),
@@ -591,6 +611,11 @@ fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Re
     }));
     let (shutdown, signal) = watch::channel(false);
     let port = config.port;
+    let keep_awake_guard = if keep_awake::SUPPORTED && config.keep_awake {
+        KeepAwakeGuard::acquire()
+    } else {
+        None
+    };
     let state = Arc::new(Server {
         app: app.clone(),
         config: Mutex::new(config),
@@ -600,6 +625,7 @@ fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Re
         active_origin: Mutex::new(initial_origin),
         cloud_status: cloud_status.clone(),
         cloud_params: cloud_params.clone(),
+        keep_awake: Mutex::new(keep_awake_guard),
         session_key,
         auth: Mutex::new(auth),
         events: broadcast::channel(128).0,
@@ -685,6 +711,7 @@ pub(crate) async fn configure_companion_gateway(
     cloud_control_url: Option<String>,
     cloud_invite_code: Option<String>,
     pairing_days: Option<u16>,
+    keep_awake: Option<bool>,
 ) -> Result<GatewayStatus, String> {
     if port < 1024 {
         return Err("端口须在 1024–65535 之间。".into());
@@ -708,6 +735,7 @@ pub(crate) async fn configure_companion_gateway(
     };
     let invite_code = String::new();
 
+    let keep_awake = keep_awake.unwrap_or(saved.config.keep_awake);
     let mut config = Config {
         enabled,
         mode: Some(mode),
@@ -716,6 +744,7 @@ pub(crate) async fn configure_companion_gateway(
         cloud_control_url: normalized_control,
         cloud_invite_code: invite_code,
         cloud_host_id: saved.config.cloud_host_id.clone(),
+        keep_awake,
     };
     if mode == GatewayMode::Cloud && config.cloud_host_id.trim().is_empty() {
         config.cloud_host_id = uuid::Uuid::new_v4().to_string();
@@ -760,11 +789,27 @@ pub(crate) async fn configure_companion_gateway(
                 if !same_target {
                     return Err("请先关闭伴读网关，再切换连接模式或修改端口/地址。".into());
                 }
-                if pairing_days != auth.pairing_days {
+                let keep_awake_changed = current_cfg.keep_awake != config.keep_awake;
+                if pairing_days != auth.pairing_days || keep_awake_changed {
                     let mut next_cfg = current_cfg;
                     next_cfg.enabled = true;
+                    next_cfg.keep_awake = config.keep_awake;
                     save_settings(&app, &next_cfg, &auth.devices, pairing_days)?;
                     auth.pairing_days = pairing_days;
+                    if let Ok(mut live_cfg) = server.config.lock() {
+                        live_cfg.keep_awake = config.keep_awake;
+                    }
+                    if keep_awake_changed && keep_awake::SUPPORTED {
+                        if let Ok(mut guard) = server.keep_awake.lock() {
+                            if config.keep_awake {
+                                if guard.is_none() {
+                                    *guard = KeepAwakeGuard::acquire();
+                                }
+                            } else {
+                                guard.take();
+                            }
+                        }
+                    }
                 }
             } else {
                 release_cloud_params = server.cloud_params.clone();

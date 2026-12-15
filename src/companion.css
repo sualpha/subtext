@@ -136,6 +136,55 @@
   flex-shrink: 0;
 }
 
+.companion-keep-awake {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+}
+
+.companion-keep-awake-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.companion-keep-awake-label input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.companion-awake-badge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+
+.companion-keep-awake-help {
+  margin: 6px 0 0 23px;
+}
+
+.companion-keep-awake-help .link-inline {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 @media (max-width: 520px) {
   .companion-mode-tabs {
     grid-template-columns: 1fr;

@@ -33,6 +33,9 @@ interface GatewayStatus {
   lan_url?: string | null
   cloud_control_url: string
   cloud_status?: CloudRuntimeStatus | null
+  keep_awake_supported: boolean
+  keep_awake: boolean
+  keep_awake_active: boolean
   pairing_days: number
   paired_devices: number
   startup_error?: string
@@ -47,6 +50,7 @@ const status = ref<GatewayStatus>()
 const mode = ref<GatewayMode>('lan')
 const port = ref(17890)
 const origin = ref('')
+const keepAwake = ref(true)
 const pairingDays = ref<number | ''>(30)
 const busy = ref(false)
 const error = ref('')
@@ -152,6 +156,7 @@ async function refresh(initialize = false) {
       mode.value = next.mode
       port.value = next.port
       origin.value = next.mode === 'custom' ? next.origin : ''
+      keepAwake.value = next.keep_awake
       pairingDays.value = next.pairing_days
       if (next.mode === 'cloud') void refreshCloudCapacity()
     }
@@ -184,10 +189,12 @@ async function update(enabled: boolean) {
       port: port.value,
       origin: mode.value === 'custom' ? origin.value : '',
       pairingDays: enabled ? pairingDays.value : null,
+      keepAwake: keepAwake.value,
     })
     status.value = next
     mode.value = next.mode
     if (next.mode === 'custom') origin.value = next.origin
+    keepAwake.value = next.keep_awake
     pairingDays.value = next.pairing_days
     if (next.mode === 'cloud') void refreshCloudCapacity()
   } catch (cause) {
@@ -210,6 +217,20 @@ async function renew(revoke = false) {
     error.value = errorMessage(cause)
   } finally {
     busy.value = false
+  }
+}
+
+async function toggleKeepAwake() {
+  if (status.value?.enabled) {
+    await update(true)
+  }
+}
+
+async function openMacMiniMode() {
+  try {
+    await invoke('open_external_url', { url: 'https://github.com/Pama-Lee/MacMiniMode' })
+  } catch {
+    // 忽略外部链接打开失败
   }
 }
 
@@ -292,6 +313,24 @@ onBeforeUnmount(() => window.clearInterval(timer))
           </div>
           <span id="companion-pairing-days-help" class="field-help">从下次配对成功起算，1–365 天。</span>
         </div>
+      </div>
+
+      <div v-if="status?.keep_awake_supported" class="companion-keep-awake">
+        <label class="companion-keep-awake-label">
+          <input
+            v-model="keepAwake"
+            type="checkbox"
+            :disabled="busy || !status"
+            @change="toggleKeepAwake"
+          />
+          <span>伴读在线时防止 Mac 空闲休眠（允许熄屏）</span>
+          <span v-if="status?.enabled && status.keep_awake_active" class="companion-awake-badge">防休眠中</span>
+        </label>
+        <p class="field-help companion-keep-awake-help">
+          零管理员权限，屏幕可正常熄屏省电；MacBook 合盖仍受 macOS 系统限制会休眠，外出建议开盖熄屏，或插电搭配
+          <button type="button" class="link-inline" @click="openMacMiniMode">MacMiniMode</button>
+          使用。
+        </p>
       </div>
 
       <template v-if="mode === 'lan'">
