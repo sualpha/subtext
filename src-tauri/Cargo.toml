@@ -1,6 +1,6 @@
 [package]
 name = "subtext"
-version = "0.2.2"
+version = "0.2.3"
 description = "Subtext local literary workspace"
 license = "Apache-2.0"
 repository = "https://github.com/sualpha/subtext"
