@@ -90,7 +90,7 @@ pub(crate) async fn save_reading_position(
 ) -> Result<Value, String> {
     let writes = app.state::<PositionWrites>();
     let _write = writes.0.lock().await;
-    store_position(app.clone(), document_id, page_start, offset).await
+    store_position(app.clone(), document_id, page_start, offset, "desktop").await
 }
 
 pub(crate) async fn sync_reading_position(
@@ -104,12 +104,18 @@ pub(crate) async fn sync_reading_position(
         return Ok(json!({ "conflict": true, "position": current }));
     }
     if current != position {
-        store_position(app.clone(), document_id, page_start, offset).await?;
+        store_position(app.clone(), document_id, page_start, offset, "companion").await?;
     }
     Ok(json!({ "conflict": false, "position": position }))
 }
 
-async fn store_position(app: AppHandle, document_id: String, page_start: u32, offset: u32) -> Result<Value, String> {
+async fn store_position(
+    app: AppHandle,
+    document_id: String,
+    page_start: u32,
+    offset: u32,
+    source: &'static str,
+) -> Result<Value, String> {
     let result = call_python(
         app.clone(),
         READING,
@@ -120,7 +126,9 @@ async fn store_position(app: AppHandle, document_id: String, page_start: u32, of
     )
     .await?;
     crate::companion_gateway::emit_all(&app, "companion-reading-position", json!({
-        "document_id": document_id, "position": { "page_start": page_start, "offset": offset }
+        "document_id": document_id,
+        "position": { "page_start": page_start, "offset": offset },
+        "source": source,
     }));
     Ok(result)
 }

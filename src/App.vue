@@ -4,8 +4,9 @@ import {
   Library, Maximize2, Minimize2, PanelLeft, PanelRight, Search, ShieldCheck, Sparkles, X,
 } from '@lucide/vue'
 import {
-  acceptCompanionPosition, companionAccessRequired, companionConflicts, companionOnline, companionSyncError, fetchCompanionPosition, isCompanionConnectionError, isTauriDesktop,
-  listen, prefetchReadingPages, refreshCompanionConnection, resolveCompanionPosition,
+  acceptCompanionPosition, companionAccessRequired, companionConflicts, companionOnline, companionSyncError,
+  fetchCompanionPosition, hasPendingPositionWrite, isCompanionConnectionError, isKnownCompanionPosition,
+  isTauriDesktop, listen, prefetchReadingPages, refreshCompanionConnection, resolveCompanionPosition,
   syncCompanionWrites, type UnlistenFn,
 } from './utils/transport'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -161,11 +162,60 @@ const canFocusMobileReader = computed(() =>
   compactCompanion.value && activeTab.value === 'reader' && !shelfOpen.value && Boolean(page.value) && !mobileDrawer.value,
 )
 const mobileReaderFocused = computed(() => mobileFocus.value && canFocusMobileReader.value)
+const mobileChromeAuto = computed(() =>
+  compactCompanion.value && activeTab.value === 'reader' && !shelfOpen.value && Boolean(page.value),
+)
+const mobileChromeOpen = computed(() =>
+  !mobileChromeAuto.value || mobileNavRevealed.value || mobileDrawer.value !== null,
+)
 const mobileNavVisible = computed(() => compactCompanion.value && !mobileReaderFocused.value
   && (mobileNavRevealed.value || mobileDrawer.value !== null))
-watch([compactCompanion, activeTab, shelfOpen, () => book.value?.document_id], () => { mobileFocus.value = false })
+
+const MOBILE_CHROME_IDLE_MS = 4500
+let mobileChromeHideTimer: number | undefined
+
+function clearMobileChromeTimer() {
+  if (mobileChromeHideTimer !== undefined) {
+    window.clearTimeout(mobileChromeHideTimer)
+    mobileChromeHideTimer = undefined
+  }
+}
+
+function scheduleMobileChromeAutoHide() {
+  clearMobileChromeTimer()
+  if (!mobileChromeAuto.value || !mobileNavRevealed.value || mobileDrawer.value !== null || dialog.value !== null || mobileGuideOpen.value) {
+    return
+  }
+  mobileChromeHideTimer = window.setTimeout(() => {
+    mobileChromeHideTimer = undefined
+    if (mobileChromeAuto.value && mobileNavRevealed.value && mobileDrawer.value === null && dialog.value === null && !mobileGuideOpen.value) {
+      // 若目录抽屉正打开则顺延一次，避免打断用户选章
+      if (document.querySelector('#reader-chapter-toc')) {
+        scheduleMobileChromeAutoHide()
+        return
+      }
+      mobileNavRevealed.value = false
+    }
+  }, MOBILE_CHROME_IDLE_MS)
+}
+
+function bumpMobileChromeTimer() {
+  if (mobileNavRevealed.value && mobileChromeAuto.value) {
+    scheduleMobileChromeAutoHide()
+  }
+}
+
+watch([compactCompanion, activeTab, shelfOpen, () => book.value?.document_id], () => {
+  mobileFocus.value = false
+  clearMobileChromeTimer()
+})
 watch([compactCompanion, mobileReaderFocused, mobileDrawer], ([compact, focused, drawer]) => {
-  if (!compact || focused || !drawer) mobileNavRevealed.value = false
+  if (!compact || focused || !drawer) {
+    mobileNavRevealed.value = false
+    clearMobileChromeTimer()
+  } else {
+    clearMobileChromeTimer()
+  }
 })
 
 let navDrag: PointerEvent | undefined
@@ -205,7 +255,12 @@ function endMobileNavDrag(event: PointerEvent) {
 function setMobileNav(open: boolean) {
   if (open && mobileFocus.value) mobileFocus.value = false
   mobileNavRevealed.value = open
-  if (!open) mobileDrawer.value = null
+  if (!open) {
+    mobileDrawer.value = null
+    clearMobileChromeTimer()
+  } else {
+    scheduleMobileChromeAutoHide()
+  }
 }
 
 function toggleMobileNav(event: MouseEvent) {
@@ -302,6 +357,10 @@ function handleWorkspaceDblClick(event: MouseEvent) {
 
 function toggleMobileReaderFocus() {
   if (!canFocusMobileReader.value) return
+  if (mobileChromeAuto.value) {
+    setMobileNav(!mobileNavRevealed.value)
+    return
+  }
   mobileFocus.value = !mobileFocus.value
 }
 
@@ -318,47 +377,83 @@ function isMobileFocusTarget(target: EventTarget | null) {
 let mobilePress: PointerEvent | undefined
 let lastMobileTap: PointerEvent | undefined
 let lastTouchToggle = -Infinity
-let mobileBottomTapPress: PointerEvent | undefined
+let mobileScreenTapPress: { event: PointerEvent; wasOpen: boolean } | undefined
+let mobileScrollTouchStartY: number | null = null
+let lastTextSelectionAt = -Infinity
 
-function isMobileBottomRevealTarget(target: EventTarget | null): boolean {
-  if (!compactCompanion.value || mobileDrawer.value || dialog.value || commandPaletteOpen.value || mediaLightbox.value.open || mobileGuideOpen.value) {
+function trackTextSelectionForMobileTap() {
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+    lastTextSelectionAt = performance.now()
+  }
+}
+
+function isMobileScreenTapTarget(target: EventTarget | null): boolean {
+  if (!mobileChromeAuto.value || mobileDrawer.value || dialog.value || commandPaletteOpen.value || mediaLightbox.value.open || mobileGuideOpen.value) {
     return false
   }
   if (!(target instanceof Element) || !target.closest('.reader-pane')) return false
   if (target.closest(
     'button, a, input, select, textarea, label, mark, [contenteditable], [role="button"], [role="dialog"], '
-    + '.corpus-ref-link, .reader-media-figure, .chapter-guide-card, .selection-toolbar, '
-    + '.ann-inline-popover, .lookup-popover, .toc-drawer, .return-banner, .reader-pager, '
+    + '.corpus-ref-link, .reader-media-figure, .chapter-guide-card, .selection-toolbar, .mobile-sel-handle, '
+    + '.ann-inline-popover, .lookup-popover, .toc-drawer, .mobile-toc-shade, .return-banner, .reader-pager, '
     + '.reader-paged-nav-zone, .reader-paged-footer',
   )) {
     return false
   }
+  // 刚点击正文取消文字选中（含手机端自定义划词）时，不误触发上下工具栏显隐
+  if (performance.now() - lastTextSelectionAt < 420) return false
+  if (reader.value?.recentlyHadSelection?.()) return false
   return window.getSelection()?.isCollapsed ?? true
 }
 
 function clearMobileTaps() {
-  mobilePress = lastMobileTap = mobileBottomTapPress = undefined
+  mobilePress = lastMobileTap = undefined
+  mobileScreenTapPress = undefined
+  mobileScrollTouchStartY = null
 }
 
 function handleMobilePointerDown(event: PointerEvent) {
-  const dismissedNav = mobileNavVisible.value && !mobileDrawer.value
-  if (dismissedNav) mobileNavRevealed.value = false
-  if (event.pointerType !== 'touch') return
+  const target = event.target instanceof Element ? event.target : null
+  // 点击上下工具栏内部时顺延自动隐藏倒计时，不立即关闭
+  if (target?.closest('.workspace-topbar, .reader-subbar, .mobile-companion-nav')) {
+    bumpMobileChromeTimer()
+    clearMobileTaps()
+    return
+  }
+  if (target?.closest('.mobile-sel-handle, .selection-toolbar')) {
+    clearMobileTaps()
+    return
+  }
+  if (event.pointerType !== 'touch') {
+    if (mobileNavVisible.value && !mobileDrawer.value) setMobileNav(false)
+    return
+  }
   if (!event.isPrimary) {
     clearMobileTaps()
     return
   }
-  // 导航未展开时，轻点阅读屏底部区域（底部 22%）可一键唤出下方三个导航按钮
-  if (!dismissedNav && event.clientY >= window.innerHeight * 0.78 && isMobileBottomRevealTarget(event.target)) {
-    mobileBottomTapPress = event
+  mobileScrollTouchStartY = event.clientY
+  if (isMobileScreenTapTarget(event.target)) {
+    mobileScreenTapPress = { event, wasOpen: mobileChromeOpen.value }
   } else {
-    mobileBottomTapPress = undefined
+    mobileScreenTapPress = undefined
   }
-  if (!isMobileFocusTarget(event.target)) {
+  if (!mobileChromeAuto.value && isMobileFocusTarget(event.target)) {
+    mobilePress = event
+  } else {
     mobilePress = lastMobileTap = undefined
-    return
   }
-  mobilePress = event
+}
+
+function handleMobilePointerMove(event: PointerEvent) {
+  if (event.pointerType !== 'touch' || !event.isPrimary) return
+  if (mobileScrollTouchStartY !== null && Math.abs(event.clientY - mobileScrollTouchStartY) >= 12) {
+    mobileScreenTapPress = undefined
+    if (mobileChromeAuto.value && mobileNavRevealed.value && !mobileDrawer.value) {
+      setMobileNav(false)
+    }
+  }
 }
 
 function nearbyTaps(a: PointerEvent, b: PointerEvent, distance: number) {
@@ -367,8 +462,9 @@ function nearbyTaps(a: PointerEvent, b: PointerEvent, distance: number) {
 
 function handleMobilePointerUp(event: PointerEvent) {
   if (event.pointerType !== 'touch') return
-  const bottomPress = mobileBottomTapPress
-  mobileBottomTapPress = undefined
+  const tap = mobileScreenTapPress
+  mobileScreenTapPress = undefined
+  mobileScrollTouchStartY = null
   const press = mobilePress
   mobilePress = undefined
 
@@ -385,15 +481,15 @@ function handleMobilePointerUp(event: PointerEvent) {
     lastMobileTap = undefined
   }
 
-  // 单击阅读区底部区域直接弹出「书库 · 精读 · AI 研究」三项导航
+  // 手机阅读态：轻点屏幕一下同步显隐顶部书名/工具栏与底部三项导航栏
   if (
-    bottomPress
-    && bottomPress.pointerId === event.pointerId
-    && event.timeStamp - bottomPress.timeStamp <= 280
-    && nearbyTaps(bottomPress, event, 12)
-    && isMobileBottomRevealTarget(event.target)
+    tap
+    && tap.event.pointerId === event.pointerId
+    && event.timeStamp - tap.event.timeStamp <= 280
+    && nearbyTaps(tap.event, event, 12)
+    && isMobileScreenTapTarget(event.target)
   ) {
-    setMobileNav(true)
+    setMobileNav(!tap.wasOpen)
   }
 }
 
@@ -421,6 +517,14 @@ const ONBOARDING_SEEN_KEY = 'subtext.onboarding.v1.seen'
 const MOBILE_GUIDE_SEEN_KEY = 'subtext.mobile.guide.v1.seen'
 let onboardingAutoChecked = false
 const mobileGuideOpen = ref(false)
+
+watch([mobileNavRevealed, mobileChromeAuto, dialog, mobileGuideOpen], ([revealed, auto, dlg, guideOpen]) => {
+  if (!revealed || !auto || dlg !== null || guideOpen || mobileDrawer.value !== null) {
+    clearMobileChromeTimer()
+    return
+  }
+  scheduleMobileChromeAutoHide()
+})
 
 function openMobileGuide() {
   dialog.value = null
@@ -890,6 +994,13 @@ function storeReadingPosition() {
   })
 }
 
+function handleReaderScroll() {
+  if (mobileChromeAuto.value && mobileNavRevealed.value && !mobileDrawer.value) {
+    setMobileNav(false)
+  }
+  scheduleReadingPosition()
+}
+
 function scheduleReadingPosition() {
   if (reading.value || returnPosition.value) return
   positionDirty = true
@@ -927,7 +1038,19 @@ async function refreshCompanionReading() {
   void refreshAnnotations()
   void refreshBookmarks()
   void refreshChapterGuideState(id, false)
-  try { offerReadingPosition(id, await fetchCompanionPosition(id)) } catch { /* 缓存正文仍可使用。 */ }
+  // 先把手机本地尚未落盘或队列中的阅读位置推完，再检查桌面端是否真的有新进度，
+  // 避免刚切页/亮屏重连时把本机未同步前的旧服务端位置误报成「桌面端已读至新位置」
+  if (positionDirty) storeReadingPosition()
+  await positionWrites
+  await syncCompanionWrites()
+  if (book.value?.document_id !== id || positionDirty || id in companionConflicts.value) return
+  if (await hasPendingPositionWrite(id)) return
+  try {
+    const remote = await fetchCompanionPosition(id)
+    if (book.value?.document_id !== id || positionDirty || id in companionConflicts.value) return
+    if (isKnownCompanionPosition(id, remote)) return
+    offerReadingPosition(id, remote)
+  } catch { /* 缓存正文仍可使用。 */ }
 }
 
 async function followIncomingPosition(position: ReadingPosition | null = incomingPosition.value) {
@@ -963,7 +1086,10 @@ function handleAnnotationSync(event: Event) {
   if ((event as CustomEvent<string>).detail === book.value?.document_id) void refreshAnnotations()
 }
 
-function handleWorkspaceReadingEvent({ payload }: { payload: { document_id: string; position: ReadingPosition } }) {
+function handleWorkspaceReadingEvent({ payload }: { payload: { document_id: string; position: ReadingPosition; source?: 'desktop' | 'companion' } }) {
+  // 忽略本端自己刚刚写回后经事件总线回显的旧进度，避免误报「桌面端/伴读端已读至新位置」
+  if (companionWeb && payload.source === 'companion') return
+  if (!companionWeb && payload.source === 'desktop') return
   offerReadingPosition(payload.document_id, payload.position)
 }
 
@@ -1137,14 +1263,17 @@ async function openBook(document: Book, force = false) {
   await openPage(knownPosition.page_start, knownPosition.offset)
 }
 
+let lastHydratedPageKey = ''
+
 async function openPage(offset: number, resumeAt?: number, endBefore?: number): Promise<boolean> {
   if (!book.value) return false
+  const docId = book.value.document_id
   const request = ++readRequest
   reading.value = true
   readerError.value = ''
   try {
-    let nextPage = await readDocument(book.value.document_id, offset, catalog.value === null)
-    if (request !== readRequest) return false
+    let nextPage = await readDocument(docId, offset, catalog.value === null)
+    if (request !== readRequest || book.value?.document_id !== docId) return false
     // After a chapter jump near the start of a book, the previous read can overlap the current section.
     if (endBefore !== undefined && nextPage.start_offset < endBefore && endBefore < nextPage.end_offset) {
       nextPage = {
@@ -1153,6 +1282,31 @@ async function openPage(offset: number, resumeAt?: number, endBefore?: number): 
         end_offset: endBefore,
         next_offset: endBefore,
       }
+    }
+
+    // 与正文原子并行拉取排版样式、插图占位元数据与文内注码（命中缓存 0ms），
+    // 保证首帧即渲染完整图片 loading 占位框与样式，正文绝不会在加载后被挤下去。
+    if (mediaOwnerDocId !== docId) {
+      revokeAllMediaUrls()
+      allBookMedia.value = []
+      totalMediaCount.value = 0
+      mediaLightbox.value = { open: false, mediaId: null, gallery: false }
+      mediaOwnerDocId = docId
+    }
+    const [stylesRes, mediaRes, refsRes] = await Promise.all([
+      ensureAndListPageStyles(docId, nextPage.start_offset, nextPage.end_offset, false).catch(() => null),
+      ensureAndListEpubMedia(docId, nextPage.start_offset, nextPage.end_offset, false, false).catch(() => null),
+      ensureAndListPageReferences(docId, nextPage.start_offset, nextPage.end_offset, false).catch(() => null),
+    ])
+    if (request !== readRequest || book.value?.document_id !== docId) return false
+
+    lastHydratedPageKey = `${docId}:${nextPage.start_offset}:${nextPage.end_offset}`
+    pageStyles.value = stylesRes
+    pageReferences.value = refsRes?.links || []
+    pageMedia.value = mediaRes?.page_media || []
+    if (mediaRes) {
+      totalMediaCount.value = mediaRes.total_media || 0
+      if (mediaRes.all_media) allBookMedia.value = mediaRes.all_media
     }
     page.value = nextPage
     if (nextPage.catalog) catalog.value = nextPage.catalog
@@ -1168,7 +1322,7 @@ async function openPage(offset: number, resumeAt?: number, endBefore?: number): 
         if (idx > 0) extraOffsets.push(chaps[idx - 1]!.start_offset)
         if (idx + 1 < chaps.length) extraOffsets.push(chaps[idx + 1]!.start_offset)
       }
-      void prefetchReadingPages(book.value.document_id, nextPage, extraOffsets)
+      void prefetchReadingPages(docId, nextPage, extraOffsets)
     }
     await nextTick()
     if (request !== readRequest) return false
@@ -1184,12 +1338,14 @@ async function openPage(offset: number, resumeAt?: number, endBefore?: number): 
 }
 
 async function turnPage(offset: number, resumeAt?: number, endBefore?: number) {
-  storeReadingPosition()
+  if (mobileChromeAuto.value && mobileNavRevealed.value && !mobileDrawer.value) {
+    setMobileNav(false)
+  }
   if (await openPage(offset, resumeAt, endBefore)) {
     selectedMatch.value = null
     await nextTick()
     positionDirty = true
-    storeReadingPosition()
+    scheduleReadingPosition()
   }
 }
 
@@ -1729,11 +1885,14 @@ watch(
   () => [book.value?.document_id ?? '', page.value?.start_offset ?? -1, page.value?.end_offset ?? -1] as const,
   ([docId, start, end]) => {
     if (!docId || start < 0 || end <= start) {
+      lastHydratedPageKey = ''
       pageReferences.value = []
       pageStyles.value = null
       pageMedia.value = []
       return
     }
+    const key = `${docId}:${start}:${end}`
+    if (key === lastHydratedPageKey) return
     void refreshPageReferences(docId, start, end, false)
     void refreshPageStyles(docId, start, end, false)
     void refreshPageMedia(docId, start, end, false)
@@ -2234,6 +2393,7 @@ onMounted(() => {
     window.visualViewport?.addEventListener('resize', sizeCompanionViewport)
     window.visualViewport?.addEventListener('scroll', sizeCompanionViewport)
     document.addEventListener('focusout', resetCompanionKeyboard)
+    document.addEventListener('selectionchange', trackTextSelectionForMobileTap)
     sizeCompanionViewport()
   }
   if (companionWeb) {
@@ -2317,6 +2477,7 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', sizeCompanionViewport)
   window.visualViewport?.removeEventListener('scroll', sizeCompanionViewport)
   document.removeEventListener('focusout', resetCompanionKeyboard)
+  document.removeEventListener('selectionchange', trackTextSelectionForMobileTap)
   window.removeEventListener('offline', markCompanionOffline)
   window.removeEventListener('online', refreshCompanionConnection)
   window.removeEventListener('pageshow', refreshCompanionConnection)
@@ -2334,6 +2495,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', storeReadingPosition)
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.clearTimeout(positionTimer)
+  clearMobileChromeTimer()
   revokeAllMediaUrls()
   revokeAllCoverUrls()
 })
@@ -2345,6 +2507,8 @@ onBeforeUnmount(() => {
     :class="{
       'companion-web': companionWeb,
       'companion-mobile': compactCompanion,
+      'mobile-chrome-auto': mobileChromeAuto,
+      'mobile-chrome-open': mobileChromeOpen,
       'mobile-nav-open': compactCompanion && mobileNavVisible,
       'mobile-reader-focused': mobileReaderFocused,
       'companion-landscape': landscapeCompanion,
@@ -2418,6 +2582,7 @@ onBeforeUnmount(() => {
       :inert="compactCompanion && mobileDrawer !== null"
       @dblclick="handleReaderDoubleClick"
       @pointerdown="handleMobilePointerDown"
+      @pointermove="handleMobilePointerMove"
       @pointerup="handleMobilePointerUp"
       @pointercancel="clearMobileTaps"
     >
@@ -2763,7 +2928,7 @@ onBeforeUnmount(() => {
             @open-annotations="openAnnotationsModal($event, '')"
             @annotations-changed="annotations = $event"
             @open-reading-settings="toggleReadingSettingsDrawer"
-            @reading-scroll="scheduleReadingPosition"
+            @reading-scroll="handleReaderScroll"
             @analyze-selection="openPassage($event, true)"
             @attach-to-research="attachToResearch"
             @toggle-guide-enabled="handleToggleGuideEnabled"
@@ -2919,7 +3084,7 @@ onBeforeUnmount(() => {
       <span aria-hidden="true" />
     </button>
     <Transition name="mobile-nav">
-      <nav v-if="mobileNavVisible" class="mobile-companion-nav" aria-label="伴读导航" @pointerdown.stop>
+      <nav v-if="mobileNavVisible" class="mobile-companion-nav" aria-label="伴读导航" @pointerdown.stop="bumpMobileChromeTimer">
         <button type="button" :aria-pressed="mobileDrawer === 'library'" @click="toggleMobileDrawer('library')">
           <span class="mobile-nav-pill"><Library aria-hidden="true" /></span>
           <span class="mobile-nav-label">书库</span>
@@ -3144,7 +3309,6 @@ onBeforeUnmount(() => {
       :preferences="readingPreferences"
       :pinned-ids="pinnedBookIds"
       :recent-map="recentBookMap"
-      :media-count="totalMediaCount"
       @close="commandPaletteOpen = false"
       @switch-book="openBookFromNavigation"
       @jump-chapter="handleCommandPaletteJumpChapter"
@@ -3156,7 +3320,6 @@ onBeforeUnmount(() => {
       @reader-selection-action="act => reader?.runSelectionAction(act)"
       @update-preference="updateReadingPreferencePatch"
       @open-dialog="dlg => { if (dlg === 'bookmarks') openBookmarks(); else if (dlg === 'annotations') openAnnotationsModal(null, ''); else dialog = dlg }"
-      @open-media-gallery="openMediaLightbox({ gallery: true })"
       @exact-search="handleCommandPaletteExactSearch"
       @prefill-research="handleCommandPalettePrefillResearch"
     />

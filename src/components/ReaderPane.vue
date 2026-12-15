@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  Bookmark as BookmarkIcon, BookOpen, ChevronDown, ChevronLeft, ChevronRight, CornerUpLeft,
+  Bookmark as BookmarkIcon, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, CornerUpLeft,
   Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, Maximize2, MessageSquarePlus, Minimize2,
   MoreHorizontal, Sparkles, Type, X,
 } from '@lucide/vue'
@@ -109,8 +109,24 @@ const annotationPopoverTarget = shallowRef<{
   initialColor?: AnnotationColor
 } | null>(null)
 const quickHighlightBusy = ref(false)
+const copiedSelection = ref(false)
+let copyFeedbackTimer: number | undefined
 const showMoreActions = ref(false)
 const isPointerSelecting = ref(false)
+const isTouchSelecting = ref(false)
+let touchSelectionIdleTimer: number | undefined
+let touchSelectionReadTimerA: number | undefined
+let touchSelectionReadTimerB: number | undefined
+let mobileLongPressTimer: number | undefined
+let mobileLongPressActive = false
+let mobileLongPressAnchor: { start: number; end: number } | null = null
+let pendingTapClearSelection = false
+let lastMobileSelectionClearedAt = -Infinity
+const draggingHandle = ref<'start' | 'end' | null>(null)
+const mobileSelectionHandles = ref<{
+  start: { x: number; y: number; h: number }
+  end: { x: number; y: number; h: number }
+} | null>(null)
 const subbarDimmed = ref(false)
 let lastScrollTop = 0
 let popoverScrollOrigin = 0
@@ -139,12 +155,13 @@ let toolbarInteractTimer: number | undefined
 
 let touchStartX = 0
 let touchStartY = 0
+let touchStartTime = 0
 let touchLastDx = 0
 let touchSwipeMode: 'idle' | 'pending' | 'horizontal' | 'vertical' = 'idle'
 const touchDragX = ref(0)
 const touchDragging = ref(false)
-let pendingScrollEnterDir: 'prev' | 'next' | null = null
-let scrollSlideTimer: number | undefined
+const scrollPageFading = ref(false)
+let scrollFadeTimer: number | undefined
 
 const readerTypographyStyle = computed(() => ({
   '--reader-font-size': `${props.preferences.font_size_px}px`,
@@ -237,13 +254,10 @@ const pagedTrackStyle = computed(() => {
 
 const scrollTrackStyle = computed(() => {
   if (isPaged.value) return undefined
-  const x = touchDragX.value
-  if (x === 0 && !touchDragging.value) return undefined
-  const fade = Math.max(0.84, 1 - Math.abs(x) / 360)
+  if (!scrollPageFading.value) return undefined
   return {
-    transform: `translate3d(${Math.round(x)}px, 0, 0)`,
-    opacity: String(fade),
-    transition: touchDragging.value ? 'none' : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease',
+    opacity: '0.68',
+    transition: 'opacity 140ms ease-out',
   }
 })
 
@@ -406,7 +420,7 @@ function markToolbarInteraction() {
   toolbarInteractTimer = window.setTimeout(() => {
     toolbarInteractTimer = undefined
     toolbarInteracting = false
-  }, 420)
+  }, 220)
 }
 
 function fallbackAnchorBox(): PopoverAnchorBox | null {
@@ -451,21 +465,13 @@ watch(() => props.page, () => { // 换书和换页时重算目录高亮位置。
   pendingPagedRestoreOffset = null
   currentSpread.value = 0
   pagedAnimate.value = false
-  if (!isPaged.value && pendingScrollEnterDir) {
-    const dir = pendingScrollEnterDir
-    pendingScrollEnterDir = null
-    if (scrollSlideTimer !== undefined) window.clearTimeout(scrollSlideTimer)
-    touchDragging.value = true
-    touchDragX.value = dir === 'next' ? 32 : -32
+  touchDragging.value = false
+  touchDragX.value = 0
+  if (!isPaged.value && scrollPageFading.value) {
+    if (scrollFadeTimer !== undefined) window.clearTimeout(scrollFadeTimer)
     window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        touchDragging.value = false
-        touchDragX.value = 0
-      })
+      scrollPageFading.value = false
     })
-  } else {
-    touchDragging.value = false
-    touchDragX.value = 0
   }
 })
 
@@ -577,6 +583,13 @@ const renderUnits = computed<RenderUnit[]>(() => {
   const match = props.selectedMatch
   const active = match && match.start_offset >= pageStart && match.end_offset <= pageEnd
     ? { start: match.start_offset, end: match.end_offset } : null
+  const customSel = props.mobile && selectionRange.value
+    ? {
+      start: Math.max(selectionRange.value.start_offset, pageStart),
+      end: Math.min(selectionRange.value.end_offset, pageEnd),
+    }
+    : null
+  const mobileCustomSel = customSel && customSel.start < customSel.end ? customSel : null
   const visibleAnnotations = props.annotations.flatMap(note => {
     const start = Math.max(note.start_offset, pageStart)
     const end = Math.min(note.end_offset, pageEnd)
@@ -631,6 +644,10 @@ const renderUnits = computed<RenderUnit[]>(() => {
       cutSet.add(Math.max(active.start, segStart))
       cutSet.add(Math.min(active.end, segEnd))
     }
+    if (mobileCustomSel && mobileCustomSel.end > segStart && mobileCustomSel.start < segEnd) {
+      cutSet.add(Math.max(mobileCustomSel.start, segStart))
+      cutSet.add(Math.min(mobileCustomSel.end, segEnd))
+    }
     for (const r of visibleAnnotations) {
       if (r.end > segStart && r.start < segEnd) {
         cutSet.add(Math.max(r.start, segStart))
@@ -667,6 +684,7 @@ const renderUnits = computed<RenderUnit[]>(() => {
       const e = cuts[i + 1]!
       if (e <= s) continue
       const isAct = Boolean(active && s >= active.start && e <= active.end)
+      const isCustomSel = Boolean(mobileCustomSel && s >= mobileCustomSel.start && e <= mobileCustomSel.end)
       const matchingAnns = visibleAnnotations.filter(a => s >= a.start && e <= a.end)
       let chosenAnn: ReadingAnnotation | null = null
       if (matchingAnns.length === 1) {
@@ -698,6 +716,7 @@ const renderUnits = computed<RenderUnit[]>(() => {
         end: e,
         text: points.slice(s - pageStart, e - pageStart).join(''),
         active: isAct,
+        customSelected: isCustomSel,
         annotation: chosenAnn,
         refLink: refHit,
         mediaBefore,
@@ -951,6 +970,7 @@ function readSelectionAnchor(): PopoverAnchorBox | null {
 }
 
 function readSelection() {
+  if (props.mobile) return
   if (props.loading) {
     selectionRange.value = null
     selectionAnchor.value = null
@@ -958,8 +978,6 @@ function readSelection() {
     return
   }
   const next = getSelectionRange()
-  // 手机端（尤其是 iOS Safari）点击底部操作条时会先触发 selectionchange 清空原生选区，
-  // 若正在交互工具栏则保留当前选区与锚点，确保「查词 / 百科 / 高亮 / 批注」一按即中。
   if (!next && toolbarInteracting && selectionRange.value) {
     return
   }
@@ -974,16 +992,340 @@ function readSelection() {
   selectionAnchor.value = next ? (readSelectionAnchor() ?? fallbackAnchorBox()) : null
 }
 
+function caretOffsetAtPoint(clientX: number, clientY: number, strict = false): number | null {
+  const page = props.page
+  const root = prose.value
+  if (!page || !root) return null
+
+  const corpusNodes = collectCorpusTextNodes(root)
+  if (!corpusNodes.length) return null
+
+  const doc = document as Document & {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
+  }
+  let targetNode: Node | null = null
+  let localOffset = 0
+  if (typeof doc.caretRangeFromPoint === 'function') {
+    const r = doc.caretRangeFromPoint(clientX, clientY)
+    if (r) {
+      targetNode = r.startContainer
+      localOffset = r.startOffset
+    }
+  } else if (typeof doc.caretPositionFromPoint === 'function') {
+    const pos = doc.caretPositionFromPoint(clientX, clientY)
+    if (pos) {
+      targetNode = pos.offsetNode
+      localOffset = pos.offset
+    }
+  }
+  if (targetNode && root.contains(targetNode) && !isInsideNonCorpus(targetNode)) {
+    if (targetNode.nodeType !== Node.TEXT_NODE) {
+      const child = targetNode.childNodes[Math.min(localOffset, Math.max(0, targetNode.childNodes.length - 1))]
+      if (child && child.nodeType === Node.TEXT_NODE) {
+        targetNode = child
+        localOffset = 0
+      } else {
+        targetNode = null
+      }
+    }
+    if (targetNode && targetNode.nodeType === Node.TEXT_NODE) {
+      let cpBefore = 0
+      for (const item of corpusNodes) {
+        if (item.node === targetNode) {
+          const clampedLocal = Math.max(0, Math.min(item.node.data.length, localOffset))
+          const insideCp = Array.from(item.node.data.slice(0, clampedLocal)).length
+          return Math.max(page.start_offset, Math.min(page.end_offset, page.start_offset + cpBefore + insideCp))
+        }
+        cpBefore += Array.from(item.node.data).length
+      }
+    }
+  }
+
+  // 几何兜底：iOS Safari 在 -webkit-user-select: none 下 caretRangeFromPoint 可能返回 null，
+  // 直接基于 Range.getBoundingClientRect() 精确命中离手指最近的语料字符，不受系统选区限制。
+  const range = document.createRange()
+  const measurePass = (padY: number): number | null => {
+    let bestOffset: number | null = null
+    let bestScore = Infinity
+    let bestDy = Infinity
+    let bestDx = Infinity
+    let cpBefore = 0
+
+    for (const item of corpusNodes) {
+      const data = item.node.data
+      const nodeCpLen = Array.from(data).length
+      if (!data.length) continue
+      range.selectNodeContents(item.node)
+      const nodeRect = range.getBoundingClientRect()
+      if (nodeRect.height <= 0 || clientY < nodeRect.top - padY || clientY > nodeRect.bottom + padY) {
+        cpBefore += nodeCpLen
+        continue
+      }
+
+      let utf16 = 0
+      let cpIdx = 0
+      for (const ch of data) {
+        const chUtf16Len = ch.length
+        if (ch !== '\n' && ch !== '\r') {
+          range.setStart(item.node, utf16)
+          range.setEnd(item.node, utf16 + chUtf16Len)
+          const r = range.getBoundingClientRect()
+          if (r.width > 0 || r.height > 0) {
+            const dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0
+            const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0
+            const score = dy * 8 + dx
+            const absChar = page.start_offset + cpBefore + cpIdx
+            const resolved = !strict && clientX >= r.left + r.width * 0.5 ? absChar + 1 : absChar
+            if (dy === 0 && dx === 0) {
+              return Math.max(page.start_offset, Math.min(page.end_offset, resolved))
+            }
+            if (score < bestScore) {
+              bestScore = score
+              bestDy = dy
+              bestDx = dx
+              bestOffset = resolved
+            }
+          }
+        }
+        utf16 += chUtf16Len
+        cpIdx += 1
+      }
+      cpBefore += nodeCpLen
+    }
+
+    if (bestOffset === null) return null
+    if (strict && (bestDy > 14 || bestDx > 24)) return null
+    return Math.max(page.start_offset, Math.min(page.end_offset, bestOffset))
+  }
+
+  return measurePass(strict ? 16 : 36) ?? (strict ? null : measurePass(120))
+}
+
+function updateMobileSelectionHandles() {
+  if (!props.mobile || !props.page || !selectionRange.value || !readerMainWrap.value || popoverTarget.value || annotationPopoverTarget.value) {
+    mobileSelectionHandles.value = null
+    return
+  }
+  const page = props.page
+  const sel = selectionRange.value
+  const points = Array.from(page.text)
+  let relStart = Math.max(0, sel.start_offset - page.start_offset)
+  let relEnd = Math.min(points.length, sel.end_offset - page.start_offset)
+  while (relStart < relEnd && (points[relStart] === '\n' || points[relStart] === '\r')) relStart += 1
+  while (relEnd > relStart && (points[relEnd - 1] === '\n' || points[relEnd - 1] === '\r')) relEnd -= 1
+  if (relEnd <= relStart) {
+    mobileSelectionHandles.value = null
+    return
+  }
+  const measure = measureCharacters()
+  if (!measure) {
+    mobileSelectionHandles.value = null
+    return
+  }
+  const startRect = measure(relStart)
+  const endRect = measure(relEnd - 1)
+  if (!startRect || !endRect) {
+    mobileSelectionHandles.value = null
+    return
+  }
+  const wrapRect = readerMainWrap.value.getBoundingClientRect()
+  const sx = startRect.left - wrapRect.left
+  const sy = startRect.top - wrapRect.top
+  const sh = Math.max(18, startRect.height)
+  const ex = endRect.right - wrapRect.left
+  const ey = endRect.top - wrapRect.top
+  const eh = Math.max(18, endRect.height)
+  if (ey + eh < 0 || sy > wrapRect.height) {
+    mobileSelectionHandles.value = null
+    return
+  }
+  mobileSelectionHandles.value = {
+    start: { x: Math.max(6, Math.min(wrapRect.width - 6, sx)), y: sy, h: sh },
+    end: { x: Math.max(6, Math.min(wrapRect.width - 6, ex)), y: ey, h: eh },
+  }
+}
+
+function setMobileSelection(rawStart: number, rawEnd: number) {
+  const page = props.page
+  if (!page) return
+  const points = Array.from(page.text)
+  let relStart = Math.max(0, Math.min(points.length, Math.min(rawStart, rawEnd) - page.start_offset))
+  let relEnd = Math.max(0, Math.min(points.length, Math.max(rawStart, rawEnd) - page.start_offset))
+  while (relStart < relEnd && (points[relStart] === '\n' || points[relStart] === '\r')) relStart += 1
+  while (relEnd > relStart && (points[relEnd - 1] === '\n' || points[relEnd - 1] === '\r')) relEnd -= 1
+  if (relEnd <= relStart) return
+  const quote = points.slice(relStart, relEnd).join('')
+  if (!quote.trim()) return
+  const startOffset = page.start_offset + relStart
+  const endOffset = page.start_offset + relEnd
+  if (selectionRange.value?.start_offset === startOffset && selectionRange.value?.end_offset === endOffset) return
+  showMoreActions.value = false
+  copiedSelection.value = false
+  selectionRange.value = { start_offset: startOffset, end_offset: endOffset, quote }
+  selectionAnchor.value = fallbackAnchorBox()
+  void nextTick(updateMobileSelectionHandles)
+}
+
+function selectWordAtOffset(absOffset: number): { start: number; end: number } | null {
+  const page = props.page
+  if (!page) return null
+  const points = Array.from(page.text)
+  if (!points.length) return null
+  let rel = Math.max(0, Math.min(points.length - 1, absOffset - page.start_offset))
+  if (points[rel] === '\n' && rel > 0) rel -= 1
+  if (points[rel] === '\n' && rel + 1 < points.length) rel += 1
+  if (points[rel] === '\n') return null
+
+  let paraStart = rel
+  while (paraStart > 0 && points[paraStart - 1] !== '\n') paraStart -= 1
+  let paraEnd = rel + 1
+  while (paraEnd < points.length && points[paraEnd] !== '\n') paraEnd += 1
+
+  const paraText = points.slice(paraStart, paraEnd).join('')
+  const targetCpInPara = rel - paraStart
+  let pickStart = rel
+  let pickEnd = Math.min(paraEnd, rel + 1)
+
+  const SegmenterCtor = (Intl as unknown as {
+    Segmenter?: new (loc: string, opt: { granularity: string }) => {
+      segment: (s: string) => Iterable<{ segment: string; index: number; isWordLike?: boolean }>
+    }
+  }).Segmenter
+  if (SegmenterCtor) {
+    try {
+      const seg = new SegmenterCtor('zh-CN', { granularity: 'word' })
+      let cpCursor = 0
+      for (const part of seg.segment(paraText)) {
+        const partLen = Array.from(part.segment).length
+        const partEnd = cpCursor + partLen
+        if (targetCpInPara >= cpCursor && targetCpInPara < partEnd) {
+          if (part.isWordLike || part.segment.trim()) {
+            pickStart = paraStart + cpCursor
+            pickEnd = paraStart + partEnd
+          }
+          break
+        }
+        cpCursor = partEnd
+      }
+    } catch {
+      // 忽略分词器异常，退回单字
+    }
+  }
+
+  const startAbs = page.start_offset + pickStart
+  const endAbs = page.start_offset + pickEnd
+  setMobileSelection(startAbs, endAbs)
+  return { start: startAbs, end: endAbs }
+}
+
+function startHandleDrag(which: 'start' | 'end', event: TouchEvent) {
+  if (!props.mobile || !selectionRange.value) return
+  if (event.touches.length !== 1) return
+  draggingHandle.value = which
+  isTouchSelecting.value = true
+  showMoreActions.value = false
+  clearTouchSwipe()
+}
+
+function moveHandleDrag(event: TouchEvent) {
+  const which = draggingHandle.value
+  const sel = selectionRange.value
+  if (!which || !sel || event.touches.length !== 1) return
+  const touch = event.touches[0]!
+  const sampleY = which === 'end' ? touch.clientY - 16 : touch.clientY + 6
+  const off = caretOffsetAtPoint(touch.clientX, sampleY)
+  if (off === null) return
+
+  if (which === 'start') {
+    if (off < sel.end_offset) {
+      setMobileSelection(off, sel.end_offset)
+    } else if (off > sel.end_offset) {
+      draggingHandle.value = 'end'
+      setMobileSelection(sel.end_offset, off)
+    }
+  } else {
+    if (off > sel.start_offset) {
+      setMobileSelection(sel.start_offset, off)
+    } else if (off < sel.start_offset) {
+      draggingHandle.value = 'start'
+      setMobileSelection(off, sel.start_offset)
+    }
+  }
+}
+
+function endHandleDrag() {
+  if (!draggingHandle.value) return
+  draggingHandle.value = null
+  isTouchSelecting.value = false
+  void nextTick(updateMobileSelectionHandles)
+}
+
+async function copySelection() {
+  const selection = getSelectionRange() ?? selectionRange.value
+  if (!selection?.quote) return
+  let ok = false
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(selection.quote)
+      ok = true
+    }
+  } catch {
+    // 非 HTTPS 局域网环境自动走 execCommand 兜底
+  }
+  if (!ok) {
+    try {
+      const area = document.createElement('textarea')
+      area.value = selection.quote
+      area.setAttribute('readonly', 'true')
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      area.style.left = '-9999px'
+      document.body.appendChild(area)
+      area.select()
+      area.setSelectionRange(0, area.value.length)
+      ok = document.execCommand('copy')
+      document.body.removeChild(area)
+    } catch {
+      ok = false
+    }
+  }
+  if (ok) {
+    copiedSelection.value = true
+    if (copyFeedbackTimer !== undefined) window.clearTimeout(copyFeedbackTimer)
+    copyFeedbackTimer = window.setTimeout(() => {
+      copyFeedbackTimer = undefined
+      copiedSelection.value = false
+    }, 1200)
+  }
+}
+
 function handleProsePointerDown(event: PointerEvent) {
   if (event.button !== 0) return
-  isPointerSelecting.value = true
   showMoreActions.value = false
+  if (event.pointerType === 'touch' || props.mobile) return
+  isPointerSelecting.value = true
+}
+
+function handleGlobalTouchStart(event: TouchEvent) {
+  if (!props.mobile) return
+  const target = event.target instanceof Element ? event.target : null
+  if (!target?.closest('.selection-toolbar')) {
+    toolbarInteracting = false
+    if (toolbarInteractTimer !== undefined) {
+      window.clearTimeout(toolbarInteractTimer)
+      toolbarInteractTimer = undefined
+    }
+  }
+}
+
+function handleGlobalTouchEnd() {
+  // 手机端选词统一由自定义长按与拖拽手柄驱动
 }
 
 function handleGlobalPointerUp() {
   if (!isPointerSelecting.value) return
   isPointerSelecting.value = false
-  // 等浏览器完成选区更新后再稳定计算坐标，杜绝边拖边弹打断阅读聚焦
   window.requestAnimationFrame(() => readSelection())
 }
 
@@ -1077,12 +1419,19 @@ function openReferencePopover(link: ReferenceLink, event: Event) {
 }
 
 function clearSelectionAndPopover() {
+  if (selectionRange.value) lastMobileSelectionClearedAt = performance.now()
   window.getSelection()?.removeAllRanges()
   selectionRange.value = null
   selectionAnchor.value = null
+  mobileSelectionHandles.value = null
+  draggingHandle.value = null
+  mobileLongPressActive = false
+  mobileLongPressAnchor = null
+  isTouchSelecting.value = false
   popoverTarget.value = null
   annotationPopoverTarget.value = null
   showMoreActions.value = false
+  copiedSelection.value = false
 }
 
 function openAnnotationPopoverFromMark(note: ReadingAnnotation, event: Event) {
@@ -1264,6 +1613,9 @@ onMounted(() => {
   document.addEventListener('selectionchange', readSelection)
   window.addEventListener('pointerup', handleGlobalPointerUp)
   window.addEventListener('pointercancel', handleGlobalPointerUp)
+  window.addEventListener('touchstart', handleGlobalTouchStart, { passive: true })
+  window.addEventListener('touchend', handleGlobalTouchEnd, { passive: true })
+  window.addEventListener('touchcancel', handleGlobalTouchEnd, { passive: true })
   window.addEventListener('keydown', handleReaderKeydown)
   if (isPaged.value) {
     void nextTick(() => {
@@ -1277,6 +1629,9 @@ onBeforeUnmount(() => {
   document.removeEventListener('selectionchange', readSelection)
   window.removeEventListener('pointerup', handleGlobalPointerUp)
   window.removeEventListener('pointercancel', handleGlobalPointerUp)
+  window.removeEventListener('touchstart', handleGlobalTouchStart)
+  window.removeEventListener('touchend', handleGlobalTouchEnd)
+  window.removeEventListener('touchcancel', handleGlobalTouchEnd)
   window.removeEventListener('keydown', handleReaderKeydown)
   pagedResizeObserver?.disconnect()
   pagedResizeObserver = null
@@ -1286,19 +1641,36 @@ onBeforeUnmount(() => {
   if (swipeUnlockTimer !== undefined) window.clearTimeout(swipeUnlockTimer)
   if (swipeHintClearTimer !== undefined) window.clearTimeout(swipeHintClearTimer)
   if (toolbarInteractTimer !== undefined) window.clearTimeout(toolbarInteractTimer)
-  if (scrollSlideTimer !== undefined) window.clearTimeout(scrollSlideTimer)
+  if (scrollFadeTimer !== undefined) window.clearTimeout(scrollFadeTimer)
+  if (touchSelectionIdleTimer !== undefined) window.clearTimeout(touchSelectionIdleTimer)
+  if (touchSelectionReadTimerA !== undefined) window.clearTimeout(touchSelectionReadTimerA)
+  if (touchSelectionReadTimerB !== undefined) window.clearTimeout(touchSelectionReadTimerB)
+  if (mobileLongPressTimer !== undefined) window.clearTimeout(mobileLongPressTimer)
+  if (copyFeedbackTimer !== undefined) window.clearTimeout(copyFeedbackTimer)
 })
 watch([() => props.page, () => props.loading, () => props.book?.document_id], () => {
   selectionRange.value = null
   selectionAnchor.value = null
+  mobileSelectionHandles.value = null
+  draggingHandle.value = null
+  mobileLongPressActive = false
+  mobileLongPressAnchor = null
+  if (mobileLongPressTimer !== undefined) {
+    window.clearTimeout(mobileLongPressTimer)
+    mobileLongPressTimer = undefined
+  }
   popoverTarget.value = null
   annotationPopoverTarget.value = null
   showMoreActions.value = false
   isPointerSelecting.value = false
+  isTouchSelecting.value = false
   subbarDimmed.value = false
   lastScrollTop = 0
   swipeAccumX = 0
   pagedWheel.clearAccumulation()
+})
+watch([popoverTarget, annotationPopoverTarget, currentSpread], () => {
+  void nextTick(updateMobileSelectionHandles)
 })
 
 watch(() => props.book?.document_id, () => {
@@ -1364,6 +1736,7 @@ function setScroll(top: number) {
 function reportScroll() {
   if (scrollRegion.value?.scrollTop === controlledScrollTop) return
   controlledScrollTop = undefined
+  toolbarInteracting = false
   showMoreActions.value = false
   const curTop = scrollRegion.value?.scrollTop ?? 0
   if (curTop <= 48) {
@@ -1384,7 +1757,8 @@ function reportScroll() {
     }
   }
   if (selectionRange.value) {
-    selectionAnchor.value = readSelectionAnchor()
+    if (props.mobile) updateMobileSelectionHandles()
+    else selectionAnchor.value = readSelectionAnchor()
   }
   const off = visibleOffset()
   if (off !== undefined) scrollVisibleOffset.value = off
@@ -1514,6 +1888,9 @@ async function toggleToc() {
 }
 
 function jumpFromToc(offset: number) {
+  const cur = currentSwipeSnapshot()
+  if (cur) pushSwipeEntry(swipeBackStack.value, cur)
+  swipeForwardStack.value = []
   if (props.mobile) {
     closeToc(false)
     void nextTick(() => scrollRegion.value?.focus({ preventScroll: true }))
@@ -1662,21 +2039,54 @@ function pushSwipeEntry(stack: SwipeHistoryEntry[], entry: SwipeHistoryEntry) {
   if (stack.length > SWIPE_HISTORY_LIMIT) stack.shift()
 }
 
-function resolveScrollSwipePlan(dir: 'prev' | 'next'): { canGo: boolean; label: string; run: () => void } {
+function isSameReadingSpot(a: SwipeHistoryEntry, b: SwipeHistoryEntry): boolean {
+  return a.pageStart === b.pageStart && Math.abs(a.offset - b.offset) < 120
+}
+
+function peekDifferentSwipeEntry(stack: SwipeHistoryEntry[], cur: SwipeHistoryEntry | null): SwipeHistoryEntry | null {
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    const item = stack[i]!
+    if (!cur || !isSameReadingSpot(item, cur)) return item
+  }
+  return null
+}
+
+function popDifferentSwipeEntry(stack: SwipeHistoryEntry[], cur: SwipeHistoryEntry | null): SwipeHistoryEntry | null {
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (!cur || !isSameReadingSpot(item, cur)) return item
+  }
+  return null
+}
+
+function resolveScrollSwipePlan(dir: 'prev' | 'next', preferSegment = false): { canGo: boolean; label: string; run: () => void } {
   const page = props.page
   if (!page) return { canGo: false, label: '', run: () => {} }
+  const curSnap = currentSwipeSnapshot()
 
   if (dir === 'next') {
-    const remembered = swipeForwardStack.value[swipeForwardStack.value.length - 1]
+    const remembered = peekDifferentSwipeEntry(swipeForwardStack.value, curSnap)
     if (remembered) {
       return {
         canGo: true,
         label: '回到上次阅读位置',
         run: () => {
           const cur = currentSwipeSnapshot()
+          const target = popDifferentSwipeEntry(swipeForwardStack.value, cur)
           if (cur) pushSwipeEntry(swipeBackStack.value, cur)
-          const target = swipeForwardStack.value.pop()
           if (target) emit('turnPage', target.pageStart, target.offset)
+        },
+      }
+    }
+    if (preferSegment && page.next_offset !== null) {
+      const nextOffset = page.next_offset
+      return {
+        canGo: true,
+        label: '下一段',
+        run: () => {
+          const cur = currentSwipeSnapshot()
+          if (cur) pushSwipeEntry(swipeBackStack.value, cur)
+          emit('turnPage', nextOffset)
         },
       }
     }
@@ -1711,16 +2121,28 @@ function resolveScrollSwipePlan(dir: 'prev' | 'next'): { canGo: boolean; label: 
   }
 
   // dir === 'prev'
-  const remembered = swipeBackStack.value[swipeBackStack.value.length - 1]
+  const remembered = peekDifferentSwipeEntry(swipeBackStack.value, curSnap)
   if (remembered) {
     return {
       canGo: true,
       label: '回到上次阅读位置',
       run: () => {
         const cur = currentSwipeSnapshot()
+        const target = popDifferentSwipeEntry(swipeBackStack.value, cur)
         if (cur) pushSwipeEntry(swipeForwardStack.value, cur)
-        const target = swipeBackStack.value.pop()
         if (target) emit('turnPage', target.pageStart, target.offset)
+      },
+    }
+  }
+  if (preferSegment && page.previous_offset !== null) {
+    const prevOffset = page.previous_offset
+    return {
+      canGo: true,
+      label: '上一段',
+      run: () => {
+        const cur = currentSwipeSnapshot()
+        if (cur) pushSwipeEntry(swipeForwardStack.value, cur)
+        emit('turnPage', prevOffset)
       },
     }
   }
@@ -1768,9 +2190,14 @@ function resolveScrollSwipePlan(dir: 'prev' | 'next'): { canGo: boolean; label: 
   return { canGo: false, label: hasChapters.value ? '已是第一章' : '已是第一段', run: () => {} }
 }
 
-const TOUCH_EDGE_GUARD_PX = 24
-const TOUCH_LOCK_PX = 16
-const TOUCH_SWIPE_TRIGGER_PX = 56
+const TOUCH_LEFT_EDGE_GUARD_PX = 16
+const TOUCH_RIGHT_EDGE_GUARD_PX = 4
+const TOUCH_LOCK_X_PX = 14
+const TOUCH_LOCK_Y_PX = 18
+const TOUCH_LONG_PRESS_GUARD_MS = 280
+const TOUCH_SWIPE_TRIGGER_PX = 44
+const TOUCH_FLICK_TRIGGER_PX = 28
+const TOUCH_FLICK_MAX_MS = 240
 
 function clearTouchSwipe() {
   touchSwipeMode = 'idle'
@@ -1780,38 +2207,79 @@ function clearTouchSwipe() {
   if (swipeHintClearTimer === undefined) swipeHint.value = null
 }
 
+function hasLiveTextSelection(): boolean {
+  const sel = window.getSelection()
+  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0)
+}
+
+function cancelMobileLongPress() {
+  if (mobileLongPressTimer !== undefined) {
+    window.clearTimeout(mobileLongPressTimer)
+    mobileLongPressTimer = undefined
+  }
+}
+
 function handleReaderTouchStart(event: TouchEvent) {
-  if (!props.book || !props.page || props.loading) return
+  if (!props.book || !props.page) return
+  cancelMobileLongPress()
+  pendingTapClearSelection = false
   if (event.touches.length !== 1) {
     clearTouchSwipe()
     return
   }
+  if (draggingHandle.value) return
   if (popoverTarget.value || annotationPopoverTarget.value || mobileTocOpen.value) return
-  if (selectionRange.value) return
   if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
-  const sel = window.getSelection()
-  if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
 
   const target = event.target instanceof HTMLElement ? event.target : null
-  if (target?.closest('.selection-toolbar, .lookup-popover, .ann-inline-popover, .chapter-guide-body, button, a, input, textarea')) {
+  if (target?.closest('.mobile-sel-handle, .selection-toolbar, .lookup-popover, .ann-inline-popover, .chapter-guide-body, button, a, input, textarea')) {
     return
   }
-  if (isHorizontallyScrollableTarget(event.target)) return
 
   const touch = event.touches[0]!
-  // 留出系统边缘返回手势安全区，避免与 iOS Safari 侧滑返回冲突
-  if (touch.clientX < TOUCH_EDGE_GUARD_PX || touch.clientX > window.innerWidth - TOUCH_EDGE_GUARD_PX) {
-    return
-  }
   touchStartX = touch.clientX
   touchStartY = touch.clientY
+  touchStartTime = performance.now()
   touchLastDx = 0
+
+  // 手机端已有自定义选区时：短点空白处取消选区，不触发横滑切页
+  if (props.mobile && selectionRange.value) {
+    pendingTapClearSelection = true
+    return
+  }
+
+  // 手机端在正文区长按 340ms 触发 Subtext 自定义选词（彻底告别 iOS 系统黑条）
+  if (props.mobile && prose.value && target && prose.value.contains(target) && !target.closest('[data-non-corpus], .corpus-ref-link')) {
+    const startX = touch.clientX
+    const startY = touch.clientY
+    mobileLongPressTimer = window.setTimeout(() => {
+      mobileLongPressTimer = undefined
+      clearTouchSwipe()
+      const off = caretOffsetAtPoint(startX, startY, true)
+      if (off === null) return
+      const picked = selectWordAtOffset(off)
+      if (!picked) return
+      mobileLongPressActive = true
+      mobileLongPressAnchor = picked
+      isTouchSelecting.value = true
+      try { navigator.vibrate?.(12) } catch { /* 忽略不支持震动的浏览器 */ }
+    }, 340)
+  }
+
+  if (!props.mobile && hasLiveTextSelection()) return
+  if (isHorizontallyScrollableTarget(event.target)) return
+
+  // 左侧留 16px 给 iOS Safari 边缘返回手势；右侧仅留 4px，避免右手拇指从屏幕右缘起手往左滑被拦截
+  if (touch.clientX < TOUCH_LEFT_EDGE_GUARD_PX || touch.clientX > window.innerWidth - TOUCH_RIGHT_EDGE_GUARD_PX) {
+    return
+  }
   touchSwipeMode = 'pending'
 }
 
 function handleReaderTouchMove(event: TouchEvent) {
-  if (touchSwipeMode === 'idle' || touchSwipeMode === 'vertical') return
+  if (draggingHandle.value) return
   if (event.touches.length !== 1) {
+    cancelMobileLongPress()
     clearTouchSwipe()
     return
   }
@@ -1821,81 +2289,126 @@ function handleReaderTouchMove(event: TouchEvent) {
   const absX = Math.abs(dx)
   const absY = Math.abs(dy)
 
+  // 长按已进入选词态：手指继续滑即可实时拖选字词，锁死页面绝不晃动
+  if (mobileLongPressActive && mobileLongPressAnchor) {
+    if (event.cancelable) event.preventDefault()
+    const off = caretOffsetAtPoint(touch.clientX, touch.clientY - 12)
+    if (off !== null) {
+      if (off < mobileLongPressAnchor.start) {
+        setMobileSelection(off, mobileLongPressAnchor.end)
+      } else if (off > mobileLongPressAnchor.end) {
+        setMobileSelection(mobileLongPressAnchor.start, off)
+      } else {
+        setMobileSelection(mobileLongPressAnchor.start, mobileLongPressAnchor.end)
+      }
+    }
+    return
+  }
+
+  if (absX >= 10 || absY >= 10) {
+    cancelMobileLongPress()
+    pendingTapClearSelection = false
+  }
+
+  if (touchSwipeMode === 'idle' || touchSwipeMode === 'vertical') return
+  if (!props.mobile && hasLiveTextSelection()) {
+    clearTouchSwipe()
+    return
+  }
+
   if (touchSwipeMode === 'pending') {
-    if (absY >= TOUCH_LOCK_PX && absY >= absX * 0.9) {
+    if (performance.now() - touchStartTime >= TOUCH_LONG_PRESS_GUARD_MS) {
       touchSwipeMode = 'vertical'
       return
     }
-    if (absX >= TOUCH_LOCK_PX && absX > absY * 1.35) {
+    if (absY >= TOUCH_LOCK_Y_PX && absY > absX * 1.15) {
+      touchSwipeMode = 'vertical'
+      return
+    }
+    if (absX >= TOUCH_LOCK_X_PX && absX > absY * 1.2) {
       touchSwipeMode = 'horizontal'
-      touchDragging.value = true
+      if (isPaged.value) touchDragging.value = true
     } else {
       return
     }
   }
 
-  // 已锁定为水平滑动手势：60fps 跟手位移，移动端静默切换不弹提醒胶囊
   if (event.cancelable) event.preventDefault()
   touchLastDx = dx
-  const dir: 'prev' | 'next' = dx < 0 ? 'next' : 'prev'
   if (isPaged.value) {
+    const dir: 'prev' | 'next' = dx < 0 ? 'next' : 'prev'
     const canGo = dir === 'next' ? canTurnNextVisual.value : canTurnPrevVisual.value
     const maxDrag = Math.max(120, pagedGeometry.value.frameWidth * 0.85)
     const damped = canGo ? dx : dx * 0.25
     touchDragX.value = Math.max(-maxDrag, Math.min(maxDrag, damped))
-  } else {
-    const plan = resolveScrollSwipePlan(dir)
-    const factor = plan.canGo ? 0.38 : 0.16
-    const maxDrag = plan.canGo ? 88 : 32
-    touchDragX.value = Math.max(-maxDrag, Math.min(maxDrag, dx * factor))
   }
 }
 
 function handleReaderTouchEnd() {
+  cancelMobileLongPress()
+  if (mobileLongPressActive) {
+    mobileLongPressActive = false
+    mobileLongPressAnchor = null
+    isTouchSelecting.value = false
+    void nextTick(updateMobileSelectionHandles)
+    return
+  }
+  if (pendingTapClearSelection) {
+    pendingTapClearSelection = false
+    clearSelectionAndPopover()
+    return
+  }
   if (touchSwipeMode !== 'horizontal') {
     clearTouchSwipe()
     return
   }
   const dx = touchLastDx
   const absX = Math.abs(dx)
+  const elapsed = performance.now() - touchStartTime
   touchSwipeMode = 'idle'
   touchLastDx = 0
   touchDragging.value = false
 
-  if (absX < TOUCH_SWIPE_TRIGGER_PX || props.loading || !props.page) {
+  if (!props.mobile && hasLiveTextSelection()) {
+    touchDragX.value = 0
+    return
+  }
+
+  const triggered = absX >= TOUCH_SWIPE_TRIGGER_PX || (absX >= TOUCH_FLICK_TRIGGER_PX && elapsed <= TOUCH_FLICK_MAX_MS)
+  if (!triggered || !props.page) {
     if (isPaged.value) pagedAnimate.value = true
     touchDragX.value = 0
     return
   }
 
-  const dir: 'prev' | 'next' = dx < 0 ? 'next' : 'prev'
   if (isPaged.value) {
+    const dir: 'prev' | 'next' = dx < 0 ? 'next' : 'prev'
     const canGo = dir === 'next' ? canTurnNextVisual.value : canTurnPrevVisual.value
     pagedAnimate.value = true
     touchDragX.value = 0
     if (canGo) turnVisualPage(dir)
   } else {
-    const plan = resolveScrollSwipePlan(dir)
+    // 滚动模式：手指从右往左滑（←，dx < 0）前往下一段，从左往右滑（→，dx > 0）回到上次读的位置或上一段（与翻页模式一致）
+    const dir: 'prev' | 'next' = dx < 0 ? 'next' : 'prev'
+    const plan = resolveScrollSwipePlan(dir, true)
     if (plan.canGo) {
-      pendingScrollEnterDir = dir
-      touchDragX.value = dir === 'next' ? -40 : 40
+      scrollPageFading.value = true
+      if (scrollFadeTimer !== undefined) window.clearTimeout(scrollFadeTimer)
+      scrollFadeTimer = window.setTimeout(() => {
+        scrollFadeTimer = undefined
+        scrollPageFading.value = false
+      }, 180)
       plan.run()
-      // 兜底：若目标页与当前页同段（仅滚到记忆位置），自动平滑归位
-      if (scrollSlideTimer !== undefined) window.clearTimeout(scrollSlideTimer)
-      scrollSlideTimer = window.setTimeout(() => {
-        scrollSlideTimer = undefined
-        if (pendingScrollEnterDir) {
-          pendingScrollEnterDir = null
-          touchDragX.value = 0
-        }
-      }, 220)
-    } else {
-      touchDragX.value = 0
     }
   }
 }
 
 function handleReaderTouchCancel() {
+  cancelMobileLongPress()
+  mobileLongPressActive = false
+  mobileLongPressAnchor = null
+  pendingTapClearSelection = false
+  isTouchSelecting.value = false
   clearTouchSwipe()
 }
 
@@ -1994,6 +2507,7 @@ defineExpose({
   scrollToOffset,
   getSelectionRange,
   hasSelection: () => Boolean(selectionRange.value),
+  recentlyHadSelection: () => Boolean(selectionRange.value) || performance.now() - lastMobileSelectionClearedAt < 420,
   runSelectionAction(action: 'dict' | 'annotate' | 'research') {
     if (action === 'dict') openSelectionPopover('dict')
     else if (action === 'annotate') annotateSelection()
@@ -2132,16 +2646,6 @@ defineExpose({
             </button>
           </div>
           <button
-            v-if="(totalMediaCount ?? 0) > 0"
-            class="btn btn-sm btn-ghost subbar-media-btn"
-            type="button"
-            :aria-label="`图录（共 ${totalMediaCount} 张）`"
-            title="浏览全书原书插图与地图图录（支持跨章对照与高倍缩放）"
-            @click="emit('openMediaLightbox', { gallery: true })"
-          >
-            <ImageIcon aria-hidden="true" /><span class="subbar-btn-text">图录</span><span class="subbar-media-count tabular">({{ totalMediaCount }})</span>
-          </button>
-          <button
             class="btn btn-sm btn-ghost"
             type="button"
             :disabled="!page || loading"
@@ -2235,7 +2739,12 @@ defineExpose({
           </header>
           <h1 v-else-if="!isPaged || !page || page.start_offset > 0" id="reader-heading" class="sr-only">{{ book.title }}</h1>
 
-          <p v-if="loading && !page" class="muted" role="status">正在读取正文…</p>
+          <p v-if="loading && !page" class="reader-loading-state" role="status">
+            <Loader2 aria-hidden="true" class="spin-icon" /><span>正在加载正文与插图…</span>
+          </p>
+          <div v-else-if="loading && page" class="reader-loading-pill" role="status" data-non-corpus="true">
+            <Loader2 aria-hidden="true" class="spin-icon" /><span>正在加载…</span>
+          </div>
           <div v-if="progressError" class="callout callout-warn" style="margin-bottom: 14px;" role="status">
             {{ progressError }}
           </div>
@@ -2420,9 +2929,51 @@ defineExpose({
         <ChevronRight v-if="swipeHint.dir === 'next'" aria-hidden="true" />
       </div>
 
+      <!-- 手机端自定义选区起止水滴手柄（完全绕开 iOS 系统拷贝/查询/翻译黑条） -->
+      <template v-if="mobile && mobileSelectionHandles && selectionRange && !popoverTarget && !annotationPopoverTarget">
+        <div
+          class="mobile-sel-handle is-start"
+          :class="{ 'is-dragging': draggingHandle === 'start' }"
+          :style="{
+            left: `${mobileSelectionHandles.start.x}px`,
+            top: `${mobileSelectionHandles.start.y}px`,
+            '--handle-line-h': `${mobileSelectionHandles.start.h}px`,
+          }"
+          data-non-corpus="true"
+          role="slider"
+          aria-label="调整选中起点"
+          @touchstart.stop.prevent="startHandleDrag('start', $event)"
+          @touchmove.stop.prevent="moveHandleDrag($event)"
+          @touchend.stop="endHandleDrag"
+          @touchcancel.stop="endHandleDrag"
+        >
+          <span class="mobile-sel-dot" />
+          <span class="mobile-sel-stem" />
+        </div>
+        <div
+          class="mobile-sel-handle is-end"
+          :class="{ 'is-dragging': draggingHandle === 'end' }"
+          :style="{
+            left: `${mobileSelectionHandles.end.x}px`,
+            top: `${mobileSelectionHandles.end.y}px`,
+            '--handle-line-h': `${mobileSelectionHandles.end.h}px`,
+          }"
+          data-non-corpus="true"
+          role="slider"
+          aria-label="调整选中终点"
+          @touchstart.stop.prevent="startHandleDrag('end', $event)"
+          @touchmove.stop.prevent="moveHandleDrag($event)"
+          @touchend.stop="endHandleDrag"
+          @touchcancel.stop="endHandleDrag"
+        >
+          <span class="mobile-sel-stem" />
+          <span class="mobile-sel-dot" />
+        </div>
+      </template>
+
       <!-- 唯一统一选区浮动操作栏（松手后浮现；短选区高频外露查词/百科/AI语境/批注，长选区优先无遮罩带入右侧研究） -->
       <div
-        v-if="selectionRange && selectionAnchorVisible && !popoverTarget && !annotationPopoverTarget && !isPointerSelecting"
+        v-if="selectionRange && selectionAnchorVisible && !popoverTarget && !annotationPopoverTarget && !isPointerSelecting && !isTouchSelecting"
         class="selection-toolbar"
         :style="mobile ? undefined : selectionToolbarStyle"
         role="toolbar"
@@ -2589,6 +3140,30 @@ defineExpose({
           </div>
           <span class="sel-tool-count tabular">{{ selectionLength }} 字</span>
         </template>
+        <span class="sel-tool-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="sel-tool-btn"
+          :class="{ 'is-primary': copiedSelection }"
+          title="复制选中原文"
+          @pointerdown.prevent
+          @click="copySelection"
+        >
+          <Check v-if="copiedSelection" aria-hidden="true" />
+          <Copy v-else aria-hidden="true" />
+          {{ copiedSelection ? '已复制' : '复制' }}
+        </button>
+        <span class="sel-tool-sep" aria-hidden="true" />
+        <button
+          type="button"
+          class="sel-tool-btn is-icon"
+          title="关闭并取消选中"
+          aria-label="关闭划词操作栏"
+          @pointerdown.prevent
+          @click="clearSelectionAndPopover"
+        >
+          <X aria-hidden="true" />
+        </button>
       </div>
 
       <!-- 行内半透明批注与语义高亮气泡（位于正文容器之外，严守 INV-02 零码点偏移） -->

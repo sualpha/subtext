@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   ArrowUpRight, BookMarked, BookOpen, Compass, CornerDownLeft, CornerUpLeft,
-  Cpu, FolderPlus, Globe, HelpCircle, Highlighter, Image as ImageIcon, LayoutDashboard,
+  Cpu, FolderPlus, Globe, HelpCircle, Highlighter, LayoutDashboard,
   ListTree, Maximize2, MessageSquarePlus, Moon, Palette, PanelRight, Search,
   ShieldCheck, Sparkles, Sun, Type, X,
 } from '@lucide/vue'
@@ -26,7 +26,6 @@ const props = defineProps<{
   preferences: ReadingPreferences
   pinnedIds: string[]
   recentMap: Record<string, number>
-  mediaCount?: number
 }>()
 
 const emit = defineEmits<{
@@ -41,7 +40,6 @@ const emit = defineEmits<{
   readerSelectionAction: [action: 'dict' | 'annotate' | 'research']
   updatePreference: [patch: Partial<ReadingPreferences>]
   openDialog: [dialog: 'import' | 'discovery' | 'engines' | 'backup' | 'tasks' | 'bookmarks' | 'annotations' | 'reading-settings' | 'onboarding']
-  openMediaGallery: []
   exactSearch: [query: string]
   prefillResearch: [query: string]
 }>()
@@ -210,18 +208,6 @@ const commandItems = computed<PaletteItem[]>(() => {
         run: () => { emit('switchTab', 'research'); emit('close') },
       },
     )
-
-    if ((props.mediaCount ?? 0) > 0) {
-      items.push({
-        id: 'open-epub-gallery',
-        group: '工作区导航',
-        title: `查看本书原书插图与地图图录（共 ${props.mediaCount} 幅）`,
-        subtitle: '支持高倍无级缩放与跨章节对照查看',
-        icon: ImageIcon,
-        keywords: 'image map illustration 插图 地图 图录 世系表 大观园',
-        run: () => { emit('openMediaGallery'); emit('close') },
-      })
-    }
 
     items.push(
       {

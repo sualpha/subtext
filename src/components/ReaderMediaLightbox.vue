@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  BookOpen, ChevronLeft, ChevronRight, Grid, Loader2, RotateCcw, X, ZoomIn, ZoomOut,
+  BookOpen, ChevronLeft, ChevronRight, Loader2, RotateCcw, X, ZoomIn, ZoomOut,
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { mediaDisplayTitle, type EpubMediaItem } from '../epubMedia'
@@ -214,16 +214,6 @@ onBeforeUnmount(() => {
             <BookOpen aria-hidden="true" />定位正文
           </button>
         </template>
-
-        <button
-          v-if="items.length > 1"
-          type="button"
-          class="media-bar-btn is-text"
-          :class="{ active: galleryOpen }"
-          @click="galleryOpen = !galleryOpen"
-        >
-          <Grid aria-hidden="true" />{{ galleryOpen ? '返回大图' : '全书图录' }}
-        </button>
 
         <button type="button" class="media-bar-btn" aria-label="关闭灯箱" title="关闭（Esc）" @click="emit('close')">
           <X aria-hidden="true" />

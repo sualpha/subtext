@@ -121,6 +121,7 @@
 
 /* ---------- Mobile Portrait Layout (< 768px) ---------- */
 .companion-mobile {
+  --mobile-topbar-h: 40px;
   --companion-nav-height: 54px;
   --companion-bottom-edge: calc(28px + env(safe-area-inset-bottom));
   --companion-nav-space: calc(var(--companion-nav-height) + var(--companion-bottom-edge));
@@ -179,6 +180,7 @@
 .companion-mobile .reader-subbar::-webkit-scrollbar { display: none; }
 
 .companion-mobile :is(.workspace-topbar, .reader-subbar, .reader-pane) { touch-action: manipulation; }
+.companion-mobile .selection-toolbar { -webkit-touch-callout: none; }
 
 .companion-mobile .reader-subbar [data-toc-toggle] {
   flex: none;
@@ -253,17 +255,6 @@
 
 .companion-mobile .reader-subbar-right .subbar-btn-text {
   display: none;
-}
-
-.companion-mobile .reader-subbar-right .subbar-media-count {
-  font-size: 10.5px;
-  color: var(--ink-muted);
-}
-
-@media (max-width: 440px) {
-  .companion-mobile:not(.companion-landscape) .reader-subbar-right .subbar-media-count {
-    display: none;
-  }
 }
 
 .companion-mobile .reader-subbar-right .subbar-split-btn {
@@ -461,6 +452,82 @@
   gap: 3px 4px;
   padding: 6px 8px;
   touch-action: manipulation;
+}
+
+/* 手机端彻底接管划词选区：禁用系统默认选区与苹果「拷贝/查询/翻译」黑条，改由 Subtext 自绘高亮与水滴手柄 */
+.companion-mobile .reading-prose-container {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.mobile-custom-selection {
+  background: rgba(37, 120, 232, 0.22);
+  border-radius: 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+[data-reading-theme="dark"] .mobile-custom-selection,
+[data-reading-theme="slate"] .mobile-custom-selection {
+  background: rgba(88, 166, 255, 0.32);
+}
+
+.mobile-sel-handle {
+  position: absolute;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.mobile-sel-handle::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: -14px;
+  bottom: -14px;
+  width: 44px;
+  transform: translateX(-50%);
+}
+.mobile-sel-handle.is-start {
+  transform: translate(-50%, -12px);
+}
+.mobile-sel-handle.is-end {
+  transform: translateX(-50%);
+}
+.mobile-sel-stem {
+  width: 2px;
+  height: var(--handle-line-h, 24px);
+  background: #2578e8;
+  border-radius: 1px;
+  pointer-events: none;
+}
+.mobile-sel-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #2578e8;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 34, 66, 0.28);
+  pointer-events: none;
+  transition: transform 110ms var(--ease);
+}
+[data-reading-theme="dark"] .mobile-sel-stem,
+[data-reading-theme="slate"] .mobile-sel-stem,
+[data-reading-theme="dark"] .mobile-sel-dot,
+[data-reading-theme="slate"] .mobile-sel-dot {
+  background: #58a6ff;
+}
+[data-reading-theme="dark"] .mobile-sel-dot,
+[data-reading-theme="slate"] .mobile-sel-dot {
+  border-color: #161b22;
+}
+.mobile-sel-handle.is-dragging .mobile-sel-dot {
+  transform: scale(1.28);
 }
 .companion-mobile.mobile-nav-open .selection-toolbar {
   bottom: calc(var(--companion-nav-space) + 10px) !important;
@@ -693,6 +760,63 @@
   border-radius: 0 16px 16px 0;
 }
 
+/* 手机阅读态：顶部书名栏与副工具栏采用零跳动浮层覆盖，轻点屏幕与底部导航同步显隐 */
+.companion-mobile.companion-landscape {
+  --mobile-topbar-h: 34px;
+}
+.companion-mobile.mobile-chrome-auto {
+  --companion-bottom-edge: calc(18px + env(safe-area-inset-bottom));
+}
+.companion-mobile.mobile-chrome-auto .workspace-topbar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 44;
+  min-height: calc(var(--mobile-topbar-h) + env(safe-area-inset-top));
+  padding: max(4px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 4px max(14px, env(safe-area-inset-left));
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease);
+}
+.companion-mobile.mobile-chrome-auto .reader-subbar {
+  position: fixed;
+  top: calc(var(--mobile-topbar-h) + env(safe-area-inset-top));
+  left: 0;
+  right: 0;
+  z-index: 44;
+  padding: 2px max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease);
+}
+.companion-mobile.mobile-chrome-auto.mobile-chrome-open .workspace-topbar,
+.companion-mobile.mobile-chrome-auto.mobile-chrome-open .reader-subbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.companion-mobile.mobile-chrome-auto .reader-subbar.is-dimmed {
+  opacity: 0;
+}
+.companion-mobile.mobile-chrome-auto.mobile-chrome-open .reader-subbar.is-dimmed {
+  opacity: 1;
+}
+.companion-mobile.mobile-chrome-auto .mobile-toc-shade {
+  position: fixed;
+  z-index: 45;
+}
+.companion-mobile.mobile-chrome-auto .toc-drawer {
+  position: fixed;
+  z-index: 46;
+}
+
 .companion-mobile.mobile-reader-focused {
   padding-inline-start: env(safe-area-inset-left);
   padding-bottom: env(safe-area-inset-bottom);
@@ -708,8 +832,7 @@
 .companion-mobile.mobile-reader-focused .reader-subbar .reader-chapter-label { max-width: none; }
 
 @media (max-width: 375px) {
-  .companion-mobile:not(.mobile-reader-focused) .reader-subbar-left > .muted,
-  .companion-mobile .reader-subbar-right .subbar-media-count {
+  .companion-mobile:not(.mobile-reader-focused) .reader-subbar-left > .muted {
     display: none;
   }
 }

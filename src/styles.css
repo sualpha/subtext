@@ -4339,8 +4339,43 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   border-color: var(--accent-border);
   box-shadow: var(--shadow-sm);
 }
+.reader-loading-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+.reader-loading-pill {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 47;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  pointer-events: none;
+}
+.reader-loading-state .spin-icon,
+.reader-loading-pill .spin-icon {
+  width: 14px;
+  height: 14px;
+}
+
 .reader-media-frame {
   width: 100%;
+  min-height: 160px;
   max-height: 300px;
   display: flex;
   align-items: center;
@@ -4350,20 +4385,36 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
   background: var(--bg-rail);
 }
 .reader-media-img {
+  width: 100%;
+  height: 100%;
   max-width: 100%;
   max-height: 300px;
-  width: auto;
-  height: auto;
   object-fit: contain;
   display: block;
 }
 .reader-media-placeholder {
+  width: 100%;
+  min-height: 160px;
   display: inline-flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 28px 12px;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 12px;
   font-size: 12px;
   color: var(--ink-muted);
+  background: linear-gradient(
+    90deg,
+    var(--bg-rail) 0%,
+    color-mix(in srgb, var(--bg-surface) 70%, var(--bg-rail)) 50%,
+    var(--bg-rail) 100%
+  );
+  background-size: 200% 100%;
+  animation: mediaShimmer 1.4s ease-in-out infinite;
+}
+@keyframes mediaShimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
 }
 .reader-media-caption {
   width: 100%;

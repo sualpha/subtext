@@ -211,6 +211,17 @@ export async function acceptCompanionPosition(documentId: string, position: Read
   await cacheResponse('load_reading_position', { documentId }, position).catch(() => {})
 }
 
+export async function hasPendingPositionWrite(documentId: string): Promise<boolean> {
+  const queue = await pendingWrites().catch(() => [])
+  return queue.some(entry => entry.command === 'save_reading_position' && entry.args.documentId === documentId)
+}
+
+export function isKnownCompanionPosition(documentId: string, position: ReadingPosition | null): boolean {
+  if (!activePositions.has(documentId)) return false
+  const prev = activePositions.get(documentId) ?? null
+  return prev?.page_start === position?.page_start && prev?.offset === position?.offset
+}
+
 async function readAnnotations(args: RpcArgs) {
   let base: ReadingAnnotation[]
   try {
@@ -254,6 +265,13 @@ function immutableCacheKey(command: string, args: RpcArgs): string | null {
   }
   if (command === 'ensure_and_list_page_references' && !args.forceRebuild) {
     return `refs:${args.documentId}:${args.startOffset}:${args.endOffset}`
+  }
+  if (command === 'ensure_and_list_epub_media' && !args.forceRebuild && !args.includeAll) {
+    return `media:${args.documentId}:${args.startOffset}:${args.endOffset}`
+  }
+  if (command === 'read_epub_media_batch' && Array.isArray(args.mediaIds)) {
+    const ids = [...(args.mediaIds as string[])].sort().join(',')
+    return ids ? `media-batch:${args.documentId}:${ids}` : null
   }
   return null
 }
@@ -338,15 +356,22 @@ async function warmPageBundle(documentId: string, startOffset: number, generatio
   try {
     const p = await invoke<Page>('read_document', { documentId, startOffset, includeCatalog: false })
     if (!companionOnline.value || generation !== prefetchGeneration) return p
-    // 同步预热正交排版样式与文内注码，确保滑动切页后零闪烁
-    await Promise.all([
+    // 同步预热正交排版样式、文内注码与本页插图元数据，确保切页零跳动、零闪烁
+    const [, , mediaRes] = await Promise.all([
       invoke('ensure_and_list_page_styles', {
         documentId, startOffset: p.start_offset, endOffset: p.end_offset, forceRebuild: false,
       }).catch(() => {}),
       invoke('ensure_and_list_page_references', {
         documentId, startOffset: p.start_offset, endOffset: p.end_offset, forceRebuild: false,
       }).catch(() => {}),
+      invoke<{ page_media?: { media_id: string }[] }>('ensure_and_list_epub_media', {
+        documentId, startOffset: p.start_offset, endOffset: p.end_offset, includeAll: false, forceRebuild: false,
+      }).catch(() => null),
     ])
+    const mediaIds = (mediaRes?.page_media ?? []).map(item => item.media_id).slice(0, 6)
+    if (mediaIds.length && companionOnline.value && generation === prefetchGeneration) {
+      await invoke('read_epub_media_batch', { documentId, mediaIds }).catch(() => {})
+    }
     return p
   } catch {
     return null
