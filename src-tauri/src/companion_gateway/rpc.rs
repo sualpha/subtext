@@ -99,6 +99,7 @@ async fn dispatch(app: &AppHandle, device: Arc<Session>, request: &Request) -> R
         "load_book_covers" => run!(crate::book_covers::load_book_covers(app.clone(), "documentIds").await),
         "ensure_and_list_epub_media" => run!(crate::epub_media::ensure_and_list_epub_media(app.clone(), "documentId", "startOffset", "endOffset", "includeAll", "forceRebuild").await),
         "read_epub_media_batch" => run!(crate::epub_media::read_epub_media_batch(app.clone(), "documentId", "mediaIds").await),
+        "ensure_and_list_page_styles" => run!(crate::text_styles::ensure_and_list_page_styles(app.clone(), "documentId", "startOffset", "endOffset", "forceRebuild").await),
         "ensure_and_list_page_references" => run!(crate::quick_lookup::ensure_and_list_page_references(app.clone(), "documentId", "startOffset", "endOffset", "forceRebuild").await),
         "lookup_local_term" => run!(crate::quick_lookup::lookup_local_term(app.clone(), "documentId", "term", "startOffset", "endOffset", "currentChapterIndex", "contextBefore", "contextAfter").await),
         "get_book_profile" => run!(crate::research::get_book_profile(app.clone(), "documentId", "force").await),

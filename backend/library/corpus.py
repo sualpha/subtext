@@ -31,11 +31,12 @@ from book_profiler import (
 )
 
 
-MAX_FILE_BYTES = 8 * 1024 * 1024
-MAX_TEXT_IMPORT_BYTES = 32 * 1024 * 1024
-MAX_EPUB_BYTES = 32 * 1024 * 1024
-MAX_COMPANION_IMPORT_BYTES = 50 * 1024 * 1024
-MAX_EPUB_TEXT_BYTES = 32 * 1024 * 1024
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_TEXT_IMPORT_BYTES = 256 * 1024 * 1024
+MAX_EPUB_BYTES = 256 * 1024 * 1024
+MAX_COMPANION_IMPORT_BYTES = 256 * 1024 * 1024
+MAX_EPUB_TEXT_BYTES = 128 * 1024 * 1024
+MAX_EPUB_META_BYTES = 8 * 1024 * 1024
 MAX_CHAPTERS = 2_000
 IMPORT_PREVIEW_LENGTH = 900
 IMPORT_PREVIEW_CHAPTERS = 16
@@ -186,13 +187,13 @@ def epub_member(archive, name, limit):
 
 def epub_xml(archive, name):
     return ET.fromstring(
-        epub_member(archive, name, 2 * 1024 * 1024),
+        epub_member(archive, name, MAX_EPUB_META_BYTES),
         parser=ET.XMLParser(target=EpubMetadataTree()),
     )
 
 
 def epub_toc_xml(archive, name):  # 兼容 EPUB 导航文件的标准 DOCTYPE，同时拒绝文档内的实体定义。
-    data = epub_member(archive, name, 2 * 1024 * 1024)  # 和其他书内元数据使用同一大小上限。
+    data = epub_member(archive, name, MAX_EPUB_META_BYTES)  # 和其他书内元数据使用同一大小上限。
     validator = expat.ParserCreate()  # 默认不会载入外部 DTD 或发出网络请求。
 
     def check_doctype(_name, _system, _public, has_internal_subset):  # 检查声明结构，无需识别具体 DTD 地址。
@@ -477,6 +478,8 @@ def read_import_file(path, *, companion_upload=False):
     else:
         limit = MAX_EPUB_BYTES if document_format == "epub" else MAX_TEXT_IMPORT_BYTES
     try:
+        if path.stat().st_size > limit:
+            raise CorpusError(f"所选格式的文件大小上限为 {limit // (1024 * 1024)} MiB。")
         with path.open("rb") as source:
             raw = source.read(limit + 1)
     except OSError as error:
@@ -775,6 +778,9 @@ def delete_document(db, document_id):
         "document_reference_index_state",
         "document_media_anchors",
         "document_media_index_state",
+        "document_style_blocks",
+        "document_style_inlines",
+        "document_style_index_state",
         "document_covers",
         "book_lookup_settings",
         "quick_lookup_cache",

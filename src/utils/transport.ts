@@ -85,7 +85,7 @@ async function request<T>(path: string, body: unknown, options: RequestOptions =
     throw new Offline()
   }
   if (!response.ok || payload?.status !== 'success') {
-    throw new RpcError(payload?.error || (response.status === 413 ? '单文件上限为 50 MiB。' : '伴读请求未完成。'), response.status)
+    throw new RpcError(payload?.error || (response.status === 413 ? '单文件上限为 256 MiB。' : '伴读请求未完成。'), response.status)
   }
   companionOnline.value = true
   companionAccessRequired.value = false
@@ -115,7 +115,7 @@ export async function bootstrapCompanion() {
 }
 
 export async function previewUploadedDocument<T>(file: File) {
-  if (file.size > 50 * 1024 * 1024) throw new Error('单文件上限为 50 MiB。')
+  if (file.size > 256 * 1024 * 1024) throw new Error('单文件上限为 256 MiB。')
   const body = new FormData()
   body.append('file', file)
   return request<T>('/api/import/preview', body, { upload: true })
@@ -242,6 +242,40 @@ async function writeAnnotation(command: string, args: RpcArgs) {
   return annotationDrafts(base, await pendingWrites(), args.documentId)
 }
 
+const IMMUTABLE_CACHE_LIMIT = 140
+const immutableMemoryCache = new Map<string, unknown>()
+
+function immutableCacheKey(command: string, args: RpcArgs): string | null {
+  if (command === 'read_document' && !args.includeCatalog) {
+    return `read:${args.documentId}:${args.startOffset}`
+  }
+  if (command === 'ensure_and_list_page_styles' && !args.forceRebuild) {
+    return `styles:${args.documentId}:${args.startOffset}:${args.endOffset}`
+  }
+  if (command === 'ensure_and_list_page_references' && !args.forceRebuild) {
+    return `refs:${args.documentId}:${args.startOffset}:${args.endOffset}`
+  }
+  return null
+}
+
+function getImmutableMemory<T>(key: string): T | undefined {
+  if (!immutableMemoryCache.has(key)) return undefined
+  const value = immutableMemoryCache.get(key) as T
+  // 刷新 LRU 顺序
+  immutableMemoryCache.delete(key)
+  immutableMemoryCache.set(key, value)
+  return value
+}
+
+function setImmutableMemory(key: string, value: unknown) {
+  immutableMemoryCache.delete(key)
+  immutableMemoryCache.set(key, value)
+  if (immutableMemoryCache.size > IMMUTABLE_CACHE_LIMIT) {
+    const oldest = immutableMemoryCache.keys().next().value
+    if (oldest !== undefined) immutableMemoryCache.delete(oldest)
+  }
+}
+
 export async function invoke<T>(command: string, args: RpcArgs = {}): Promise<T> {
   if (isTauriDesktop()) {
     const tauri = await import('@tauri-apps/api/core')
@@ -269,29 +303,86 @@ export async function invoke<T>(command: string, args: RpcArgs = {}): Promise<T>
     case 'save_reading_annotation':
     case 'remove_reading_annotation': return await writeAnnotation(command, args) as T
   }
+
+  // CORE-01 不可变快照读取：优先命中内存 LRU → IndexedDB 本地缓存（0ms 零网络等待），未命中再请求电脑端
+  const memKey = immutableCacheKey(command, args)
+  if (memKey) {
+    const memHit = getImmutableMemory<T>(memKey)
+    if (memHit !== undefined) return memHit
+    const idbHit = await cachedResponse(command, args).catch(() => undefined)
+    if (idbHit !== undefined) {
+      setImmutableMemory(memKey, idbHit)
+      return idbHit as T
+    }
+  }
+
   try {
     const result = await rpc<T>(command, args)
+    if (memKey) setImmutableMemory(memKey, result)
     await cacheResponse(command, args, result).catch(() => {})
     return result
   } catch (error) {
     if (!(error instanceof Offline)) throw error
     const cached = await cachedResponse(command, args).catch(() => undefined)
-    if (cached !== undefined) return cached as T
+    if (cached !== undefined) {
+      if (memKey) setImmutableMemory(memKey, cached)
+      return cached as T
+    }
     throw error
   }
 }
 
 let prefetchGeneration = 0
-export async function prefetchReadingPages(documentId: string, page: Page) {
+async function warmPageBundle(documentId: string, startOffset: number, generation: number): Promise<Page | null> {
+  if (!companionOnline.value || generation !== prefetchGeneration) return null
+  try {
+    const p = await invoke<Page>('read_document', { documentId, startOffset, includeCatalog: false })
+    if (!companionOnline.value || generation !== prefetchGeneration) return p
+    // 同步预热正交排版样式与文内注码，确保滑动切页后零闪烁
+    await Promise.all([
+      invoke('ensure_and_list_page_styles', {
+        documentId, startOffset: p.start_offset, endOffset: p.end_offset, forceRebuild: false,
+      }).catch(() => {}),
+      invoke('ensure_and_list_page_references', {
+        documentId, startOffset: p.start_offset, endOffset: p.end_offset, forceRebuild: false,
+      }).catch(() => {}),
+    ])
+    return p
+  } catch {
+    return null
+  }
+}
+
+export async function prefetchReadingPages(documentId: string, page: Page, extraOffsets: number[] = []) {
   const generation = ++prefetchGeneration
-  let offset = page.next_offset
-  for (let index = 0; index < 4 && offset !== null && companionOnline.value && generation === prefetchGeneration; index++) {
-    try {
-      const args = { documentId, startOffset: offset, includeCatalog: false }
-      const cached = await cachedResponse('read_document', args) as Page | undefined
-      const next = cached?.start_offset === offset ? cached : await invoke<Page>('read_document', args)
-      offset = next.next_offset
-    } catch { break }
+  const seen = new Set<number>([page.start_offset])
+
+  // 1) 优先预加载紧邻的上一页、下一页以及相邻章节起点（左滑/右滑最高频目标）
+  const immediateTargets: number[] = []
+  if (page.next_offset !== null) immediateTargets.push(page.next_offset)
+  if (page.previous_offset !== null) immediateTargets.push(page.previous_offset)
+  for (const off of extraOffsets) {
+    if (Number.isFinite(off) && off >= 0) immediateTargets.push(off)
+  }
+
+  let nextCursor: number | null = page.next_offset
+  for (const target of immediateTargets) {
+    if (!companionOnline.value || generation !== prefetchGeneration) return
+    if (seen.has(target)) continue
+    seen.add(target)
+    const loaded = await warmPageBundle(documentId, target, generation)
+    if (target === page.next_offset && loaded) {
+      nextCursor = loaded.next_offset
+    }
+  }
+
+  // 2) 继续向后静默预热后续 3 段正文与样式
+  for (let index = 0; index < 3 && nextCursor !== null && companionOnline.value && generation === prefetchGeneration; index++) {
+    if (seen.has(nextCursor)) break
+    seen.add(nextCursor)
+    const loaded = await warmPageBundle(documentId, nextCursor, generation)
+    if (!loaded) break
+    nextCursor = loaded.next_offset
   }
 }
 

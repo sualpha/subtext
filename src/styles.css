@@ -5,6 +5,8 @@
 :root {
   --font-ui: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", "Segoe UI", system-ui, sans-serif;
   --font-serif: "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", "STSong", "SimSun", Georgia, serif;
+  --font-kaiti: "Kaiti SC", "STKaiti", "Subtext LXGW WenKai", "LXGW WenKai", "KaiTi", var(--font-serif);
+  --font-heiti: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", var(--font-ui);
   --reader-font-family: var(--font-serif);
   --reader-max-width: 720px;
   --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
@@ -1790,6 +1792,7 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 .reader-pane {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior-x: none;
   padding: 32px clamp(22px, 5vw, 60px) 96px;
@@ -1860,6 +1863,330 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 }
 .reading-prose-container > .reading-text {
   margin: 0;
+}
+
+/* ---------- 正交排版语义层（CORE-01 / INV-02 零字符增删精排） ---------- */
+.corpus-block-sep {
+  display: block;
+  font-size: 0;
+  line-height: 0;
+  height: 0;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+.corpus-block {
+  display: block;
+  margin: 0;
+}
+.corpus-block.is-hidden {
+  font-size: 0;
+  line-height: 0;
+  height: 0;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+.corpus-block.is-hidden:has(.active-passage) {
+  font-size: 0.9em;
+  line-height: 1.5;
+  height: auto;
+  overflow: visible;
+  margin: 0.4em 0;
+}
+.corpus-block.is-align-center {
+  text-align: center;
+}
+.corpus-block.is-align-right {
+  text-align: right;
+}
+
+/* 场景分隔符（非原文装饰节点，轻盈书卷节奏） */
+.corpus-scene-break {
+  display: block;
+  text-align: center;
+  font-family: var(--font-serif);
+  font-size: 0.85em;
+  line-height: 1;
+  letter-spacing: 0.55em;
+  text-indent: 0.55em;
+  color: var(--ink-muted);
+  opacity: 0.48;
+  margin: 1.15em 0 0.95em;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+
+/* 正文段落（带场景分隔前的普通段落，与原段距保持一致） */
+.corpus-block.is-body-para {
+  margin: 0 0 calc(var(--reader-line-height, 1.9) * 0.52em + var(--reader-para-gap, 0em));
+}
+
+/* 各级章 / 节 / 部标题 */
+.corpus-block.is-heading {
+  color: var(--ink);
+  letter-spacing: 0.025em;
+  break-after: avoid;
+  -webkit-column-break-after: avoid;
+  break-inside: avoid;
+  -webkit-column-break-inside: avoid;
+}
+.corpus-block.is-heading.is-h1 {
+  font-size: 1.48em;
+  font-weight: 700;
+  line-height: 1.38;
+  letter-spacing: 0.06em;
+  text-align: center;
+  margin: 1.75em 0 1.05em;
+}
+.corpus-block.is-heading.is-h1::after {
+  content: "";
+  display: block;
+  width: 36px;
+  height: 2px;
+  margin: 12px auto 0;
+  border-radius: 2px;
+  background: var(--accent-border);
+}
+.corpus-block.is-heading.is-h2 {
+  font-size: 1.3em;
+  font-weight: 700;
+  line-height: 1.42;
+  letter-spacing: 0.035em;
+  margin: 1.5em 0 0.8em;
+}
+.corpus-block.is-heading.is-h3 {
+  font-size: 1.18em;
+  font-weight: 650;
+  line-height: 1.48;
+  margin: 1.35em 0 0.68em;
+}
+.corpus-block.is-heading.is-h4 {
+  font-family: var(--font-heiti);
+  font-size: 1.03em;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: color-mix(in srgb, var(--ink) 74%, var(--accent));
+  margin: 1.25em 0 0.55em;
+}
+
+/* 知识卡片 / 侧栏附注框（如《明朝那些事儿》参考消息） */
+.corpus-container.is-callout {
+  margin: 1.15em 0;
+  padding: 15px 20px 16px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-rail) 74%, var(--bg-surface));
+  border: 1px solid var(--border);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 62%, var(--border-strong));
+  box-shadow: var(--shadow-xs);
+  font-family: var(--font-kaiti);
+  font-size: 0.94em;
+  line-height: 1.82;
+  color: color-mix(in srgb, var(--ink) 90%, var(--ink-secondary));
+}
+.corpus-container.is-callout .corpus-block.is-callout-title {
+  font-family: var(--font-heiti);
+  font-size: 0.95em;
+  font-weight: 650;
+  line-height: 1.48;
+  letter-spacing: 0.035em;
+  color: var(--accent);
+  margin: 0 0 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border-strong);
+  break-after: avoid;
+  -webkit-column-break-after: avoid;
+}
+.corpus-container.is-callout .corpus-block.is-container-body {
+  margin: 0;
+  text-align: justify;
+  text-justify: inter-ideograph;
+}
+.corpus-container.is-callout .corpus-block.is-container-body + .corpus-block-sep + .corpus-block.is-container-body {
+  margin-top: 0.65em;
+}
+
+/* 引用块 / 章首题记 / 史料引文 */
+.corpus-container.is-blockquote {
+  margin: 1.1em 0;
+  padding: 12px 18px 12px 20px;
+  border-left: 2.5px solid color-mix(in srgb, var(--accent) 48%, var(--border-strong));
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: color-mix(in srgb, var(--bg-rail) 44%, transparent);
+  font-family: var(--font-kaiti);
+  font-size: 0.95em;
+  line-height: 1.84;
+  color: color-mix(in srgb, var(--ink) 88%, var(--ink-secondary));
+}
+.corpus-container.is-blockquote .corpus-block.is-quote {
+  margin: 0;
+}
+.corpus-container.is-blockquote .corpus-block + .corpus-block-sep + .corpus-block.is-quote {
+  margin-top: 0.55em;
+}
+.corpus-container.is-blockquote .corpus-block.is-signature {
+  margin: 0.55em 0 0;
+}
+.reading-text > .corpus-block.is-quote {
+  margin: 0.95em 0;
+  padding: 9px 16px 9px 18px;
+  border-left: 2.5px solid var(--border-strong);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: color-mix(in srgb, var(--bg-rail) 32%, transparent);
+  font-family: var(--font-kaiti);
+  font-size: 0.95em;
+  line-height: 1.84;
+  color: color-mix(in srgb, var(--ink) 88%, var(--ink-secondary));
+}
+.reading-text > .corpus-block.is-quote + .corpus-block-sep + .corpus-block.is-quote {
+  margin-top: -0.45em;
+}
+
+/* 居中诗词 / 献词 */
+.corpus-block.is-poetry {
+  text-align: center;
+  font-family: var(--font-kaiti);
+  font-size: 0.96em;
+  line-height: 1.88;
+  letter-spacing: 0.045em;
+  color: color-mix(in srgb, var(--ink) 88%, var(--ink-secondary));
+  margin: 0.55em 0;
+}
+.corpus-block.is-poetry + .corpus-block-sep + .corpus-block.is-poetry {
+  margin-top: 0.14em;
+}
+
+/* 右对齐落款 / 题记署名 */
+.corpus-block.is-signature {
+  text-align: right;
+  font-family: var(--font-kaiti);
+  font-size: 0.92em;
+  line-height: 1.7;
+  color: var(--ink-secondary);
+  margin: 0.3em 0 0.9em;
+}
+
+/* 插图标题与图注说明 */
+.corpus-block.is-figure-title {
+  text-align: center;
+  font-family: var(--font-heiti);
+  font-size: 0.88em;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+  margin: 1.2em 0 0.32em;
+  break-after: avoid;
+  -webkit-column-break-after: avoid;
+}
+.corpus-block.is-caption {
+  font-family: var(--font-kaiti);
+  font-size: 0.88em;
+  line-height: 1.68;
+  color: var(--ink-secondary);
+  margin: 0.35em 0 0.95em;
+}
+.corpus-block.is-caption + .corpus-block-sep + .corpus-block.is-caption {
+  margin-top: -0.5em;
+}
+
+/* 章末注释区（与正文清晰分层） */
+.corpus-container.is-notes {
+  margin: 1.55em 0 0.8em;
+  padding: 13px 16px;
+  border-top: 1px solid var(--border-strong);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-rail) 52%, transparent);
+  font-size: 0.84em;
+  line-height: 1.72;
+  color: var(--ink-secondary);
+}
+.corpus-container.is-notes .corpus-block.is-note {
+  margin: 0;
+}
+.corpus-container.is-notes .corpus-block.is-note + .corpus-block-sep + .corpus-block.is-note {
+  margin-top: 0.55em;
+}
+
+/* 版权页 / 书内目录等书目元信息 */
+.corpus-block.is-meta {
+  font-size: 0.88em;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+  margin: 0.28em 0;
+}
+
+/* Markdown 代码块 */
+.corpus-container.is-codeblock {
+  margin: 1em 0;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  line-height: 1.6;
+  overflow-x: auto;
+}
+
+/* 行内语义强调样式 */
+.is-s-bold {
+  font-weight: 700;
+}
+.is-s-italic {
+  font-style: italic;
+}
+.is-s-kaiti {
+  font-family: var(--font-kaiti);
+  color: color-mix(in srgb, var(--ink) 86%, var(--accent));
+}
+.is-s-underline {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.24em;
+  text-decoration-color: color-mix(in srgb, var(--ink-secondary) 55%, transparent);
+}
+.is-s-strike {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+.is-s-sup {
+  font-size: 0.74em;
+  vertical-align: super;
+  line-height: 0;
+}
+.is-s-sub {
+  font-size: 0.74em;
+  vertical-align: sub;
+  line-height: 0;
+}
+.is-s-code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 0.08em 0.36em;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+}
+.is-s-badge {
+  display: inline-block;
+  font-family: var(--font-heiti);
+  font-size: 0.76em;
+  font-weight: 600;
+  line-height: 1.35;
+  padding: 0.1em 0.52em;
+  margin-right: 0.42em;
+  border-radius: 5px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  vertical-align: 0.06em;
+}
+.corpus-container.is-notes .is-s-badge {
+  font-size: 0.82em;
+  padding: 0.04em 0.42em;
+  margin-right: 0.45em;
 }
 
 /* 正文页首恒高单行微导览条（零跳动 CLS=0）。 */
@@ -5349,4 +5676,27 @@ mark.annotation-highlight[data-ann-color="rose"].has-note {
 .reader-pane.is-paged .reading-text {
   text-align: justify;
   text-justify: inter-ideograph;
+}
+.reader-pane.is-paged .corpus-container.is-callout {
+  padding: 12px 15px 13px;
+  margin: 0.85em 0;
+  break-inside: auto;
+}
+.reader-pane.is-paged .corpus-container.is-blockquote {
+  padding: 9px 14px 9px 16px;
+  margin: 0.8em 0;
+}
+.reader-pane.is-paged .corpus-container.is-notes {
+  padding: 10px 13px;
+  margin: 1.1em 0 0.6em;
+}
+.reader-pane.is-paged .corpus-block.is-heading.is-h1 {
+  margin: 1.1em 0 0.75em;
+}
+.reader-pane.is-paged .corpus-block.is-heading.is-h2 {
+  margin: 1.0em 0 0.6em;
+}
+.reader-pane.is-paged .corpus-block.is-heading.is-h3,
+.reader-pane.is-paged .corpus-block.is-heading.is-h4 {
+  margin: 0.9em 0 0.45em;
 }

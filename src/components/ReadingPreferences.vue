@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  AlignJustify, BookOpen, Check, ChevronDown, Palette, RotateCcw, Search, Trash2, Type, Upload, X,
+  AlignJustify, BookOpen, Check, ChevronDown, HelpCircle, Lock, Palette, RotateCcw, Search, Trash2, Type, Upload, X,
 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { errorMessage } from '../library'
@@ -17,11 +17,15 @@ import {
   readingModes, readingThemes, resolveReaderFontStack, saveReadingPreferences,
   type ReadingModeValue, type ReadingPreferences, type ReadingThemeValue, type SystemFontInfo,
 } from '../readingPreferences'
+import {
+  applyOrientationLock, loadSavedOrientationLock, type OrientationLockMode,
+} from '../utils/orientationLock'
 
-const props = defineProps<{ current: ReadingPreferences; loadFailed: boolean }>()
+const props = defineProps<{ current: ReadingPreferences; loadFailed: boolean; mobile?: boolean }>()
 const emit = defineEmits<{
   close: []
   preview: [preferences: ReadingPreferences, fontStack?: string]
+  openMobileGuide: []
 }>()
 
 const drawerEl = ref<HTMLElement | null>(null)
@@ -45,6 +49,30 @@ const lexiconStatus = ref<CustomLexiconStatus>({ total_count: 0, sources: [] })
 const lexiconBusy = ref(false)
 const lexiconNotice = ref('')
 const lexiconError = ref('')
+
+const orientationMode = ref<OrientationLockMode>(loadSavedOrientationLock())
+const orientationHint = ref('')
+const orientationHintIsWarn = ref(false)
+const orientationBusy = ref(false)
+
+const orientationOptions: { value: OrientationLockMode; label: string }[] = [
+  { value: 'unlocked', label: '跟随系统' },
+  { value: 'portrait', label: '锁定竖屏' },
+  { value: 'landscape', label: '锁定横屏' },
+]
+
+async function selectOrientationLock(mode: OrientationLockMode) {
+  if (orientationBusy.value) return
+  orientationBusy.value = true
+  try {
+    const res = await applyOrientationLock(mode)
+    orientationMode.value = res.mode
+    orientationHint.value = res.message
+    orientationHintIsWarn.value = !res.ok
+  } finally {
+    orientationBusy.value = false
+  }
+}
 
 // 当外部（例如命令面板或顶栏切换主题）更新偏好时同步抽屉内部状态
 watch(() => props.current, next => {
@@ -616,6 +644,42 @@ onBeforeUnmount(() => {
             {{ option.shortLabel }}
           </button>
         </div>
+      </section>
+
+      <!-- 手机端辅助：屏幕旋转锁定与手势指引 -->
+      <section v-if="mobile" class="prefs-section" aria-label="屏幕旋转与手机手势">
+        <span class="prefs-section-label"><Lock aria-hidden="true" />屏幕方向锁定</span>
+        <div class="prefs-width-seg" role="radiogroup" aria-label="屏幕方向锁定">
+          <button
+            v-for="option in orientationOptions"
+            :key="option.value"
+            type="button"
+            role="radio"
+            class="prefs-width-btn"
+            :class="{ active: orientationMode === option.value }"
+            :aria-checked="orientationMode === option.value"
+            :disabled="orientationBusy"
+            @click="selectOrientationLock(option.value)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+        <p
+          v-if="orientationHint"
+          style="margin: 6px 0 0; font-size: 11.5px; line-height: 1.5;"
+          :style="{ color: orientationHintIsWarn ? 'var(--warn-ink)' : 'var(--ink-secondary)' }"
+          role="status"
+        >
+          {{ orientationHint }}
+        </p>
+        <button
+          class="btn btn-sm btn-secondary"
+          type="button"
+          style="margin-top: 8px; width: 100%; justify-content: center;"
+          @click="emit('openMobileGuide')"
+        >
+          <HelpCircle aria-hidden="true" />查看手机手势与操作指引
+        </button>
       </section>
 
       <!-- 4. 本机个人扩展词表（紧凑折叠，保留全部原有功能） -->

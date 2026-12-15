@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, watch, Semaphore};
 use crate::{imports::ImportDrafts, python::PROCESS_ERROR};
 
 const DEFAULT_PORT: u16 = 17890;
-const MAX_UPLOAD: usize = 50 * 1024 * 1024;
+const MAX_UPLOAD: usize = 256 * 1024 * 1024;
 const PAIR_AGE: Duration = Duration::from_secs(5 * 60);
 const TICKET_AGE: Duration = Duration::from_secs(60);
 const AUTH_COOKIE: &str = "__Host-subtext-companion";
@@ -753,14 +753,14 @@ async fn upload(HttpState(server): HttpState<Arc<Server>>, headers: HeaderMap, m
             Ok(Ok(Some(bytes))) => {
                 size += bytes.len();
                 if size > MAX_UPLOAD {
-                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "单文件上限为 50 MiB。");
+                    return failure(StatusCode::PAYLOAD_TOO_LARGE, "单文件上限为 256 MiB。");
                 }
                 if output.write_all(&bytes).await.is_err() {
                     return failure(StatusCode::INTERNAL_SERVER_ERROR, "无法写入临时导入文件。");
                 }
             }
             Ok(Ok(None)) => break,
-            Ok(Err(error)) => return failure(error.status(), "上传中断或文件超过 50 MiB。"),
+            Ok(Err(error)) => return failure(error.status(), "上传中断或文件超过 256 MiB。"),
             Err(_) => return failure(StatusCode::REQUEST_TIMEOUT, "上传超时，请重试。"),
         }
     }

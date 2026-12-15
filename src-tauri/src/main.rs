@@ -22,6 +22,7 @@ mod research;
 mod semantic;
 mod storage;
 mod task_bridge;
+mod text_styles;
 mod topic_maps;
 mod wiki;
 mod workbuddy;
@@ -83,6 +84,7 @@ fn main() {
             chapter_guide::cancel_chapter_guide_job,
             chapter_guide::cancel_book_chapter_guide,
             quick_lookup::ensure_and_list_page_references,
+            text_styles::ensure_and_list_page_styles,
             epub_media::ensure_and_list_epub_media,
             epub_media::read_epub_media_batch,
             book_covers::load_book_covers,

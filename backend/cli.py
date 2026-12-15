@@ -22,6 +22,7 @@ ENGINE_ENTRYPOINTS = {
     "saved_studies": ("saved_studies", "main"),
     "semantic": ("semantic_index", "semantic_main"),
     "settings": ("engine_settings", "main"),
+    "text_styles": ("text_styles", "text_styles_main"),
     "topic_maps": ("topic_maps", "topic_maps_main"),
     "wiki": ("wiki_topics", "wiki_topics_main"),
 }

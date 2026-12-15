@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {
-  ArrowLeft, BookMarked, BookOpen, Compass, Cpu, FolderPlus, Globe, LayoutDashboard,
+  ArrowLeft, BookMarked, BookOpen, Compass, Cpu, FolderPlus, Globe, HelpCircle, LayoutDashboard,
   Library, Maximize2, Minimize2, PanelLeft, PanelRight, Search, ShieldCheck, Sparkles, X,
 } from '@lucide/vue'
 import {
@@ -20,6 +20,7 @@ import {
 import {
   ensureAndListPageReferences, type LocalQuoteMatch, type ReferenceLink,
 } from './quickLookup'
+import { ensureAndListPageStyles, type PageTextStyles } from './textStyles'
 import {
   agentAckSuggestion, agentCancelTask, agentDeleteTask, agentListSuggestions, agentListTasks, agentResumeTask, // 接入任务中心的删除命令。
   agentRouterEnabled, agentTaskLabels, type AgentResume, type AgentSuggestion, type AgentTask,
@@ -34,6 +35,7 @@ import CommandPalette from './components/CommandPalette.vue'
 import DocumentImport from './components/DocumentImport.vue'
 import EnginePreferences from './components/EnginePreferences.vue'
 import LibraryPane, { type TaskDockSummary } from './components/LibraryPane.vue'
+import MobileCompanionGuide from './components/MobileCompanionGuide.vue'
 import MyResearchPane from './components/MyResearchPane.vue'
 import OnboardingGuide from './components/OnboardingGuide.vue'
 import OverviewPane from './components/OverviewPane.vue'
@@ -123,11 +125,24 @@ function updateMobileLayout() {
   }
 }
 
+function isEditableElement(el: Element | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
+}
+
 function sizeCompanionViewport() {
   const viewport = window.visualViewport
   if (!viewport) return
-  const keyboard = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
+  const rawDelta = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
+  // 仅当输入框处于聚焦态且高度差达到真实软键盘阈值（>=120px）时才补偿键盘高度，
+  // 防止 iOS Safari 地址栏伸缩/回弹导致底部 fixed 导航栏出现视觉与点击热区错位。
+  const keyboard = isEditableElement(document.activeElement) && rawDelta >= 120 ? Math.round(rawDelta) : 0
   document.documentElement.style.setProperty('--companion-keyboard', `${keyboard}px`)
+}
+
+function resetCompanionKeyboard() {
+  window.setTimeout(sizeCompanionViewport, 60)
 }
 
 function toggleMobileDrawer(drawer: 'library' | 'research') {
@@ -159,21 +174,36 @@ let navDraggedAt = -Infinity
 function startMobileNavDrag(event: PointerEvent) {
   if (!event.isPrimary || event.button !== 0) return
   navDrag = event
-  const handle = event.currentTarget as HTMLElement
-  handle.setPointerCapture(event.pointerId)
+  try {
+    ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+  } catch {
+    // 某些触摸浏览器不支持重复捕获时忽略
+  }
 }
 
 function endMobileNavDrag(event: PointerEvent) {
   const start = navDrag
   navDrag = undefined
   if (!start || start.pointerId !== event.pointerId) return
+  const dx = event.clientX - start.clientX
   const dy = event.clientY - start.clientY
-  if (Math.abs(dy) < 24 || Math.abs(dy) <= Math.abs(event.clientX - start.clientX)) return
-  navDraggedAt = performance.now()
-  setMobileNav(dy < 0)
+  const dist = Math.hypot(dx, dy)
+  const elapsed = event.timeStamp - start.timeStamp
+  // 1) 上滑展开 / 下滑收起
+  if (Math.abs(dy) >= 20 && Math.abs(dy) > Math.abs(dx)) {
+    navDraggedAt = performance.now()
+    setMobileNav(dy < 0)
+    return
+  }
+  // 2) 单击短横条直接切换展开/收起（不依赖 iOS Safari 在 setPointerCapture 后的 click 合成）
+  if (dist < 18 && elapsed <= 360) {
+    navDraggedAt = performance.now()
+    setMobileNav(!mobileNavVisible.value)
+  }
 }
 
 function setMobileNav(open: boolean) {
+  if (open && mobileFocus.value) mobileFocus.value = false
   mobileNavRevealed.value = open
   if (!open) mobileDrawer.value = null
 }
@@ -288,16 +318,44 @@ function isMobileFocusTarget(target: EventTarget | null) {
 let mobilePress: PointerEvent | undefined
 let lastMobileTap: PointerEvent | undefined
 let lastTouchToggle = -Infinity
+let mobileBottomTapPress: PointerEvent | undefined
+
+function isMobileBottomRevealTarget(target: EventTarget | null): boolean {
+  if (!compactCompanion.value || mobileDrawer.value || dialog.value || commandPaletteOpen.value || mediaLightbox.value.open || mobileGuideOpen.value) {
+    return false
+  }
+  if (!(target instanceof Element) || !target.closest('.reader-pane')) return false
+  if (target.closest(
+    'button, a, input, select, textarea, label, mark, [contenteditable], [role="button"], [role="dialog"], '
+    + '.corpus-ref-link, .reader-media-figure, .chapter-guide-card, .selection-toolbar, '
+    + '.ann-inline-popover, .lookup-popover, .toc-drawer, .return-banner, .reader-pager, '
+    + '.reader-paged-nav-zone, .reader-paged-footer',
+  )) {
+    return false
+  }
+  return window.getSelection()?.isCollapsed ?? true
+}
 
 function clearMobileTaps() {
-  mobilePress = lastMobileTap = undefined
+  mobilePress = lastMobileTap = mobileBottomTapPress = undefined
 }
 
 function handleMobilePointerDown(event: PointerEvent) {
-  if (mobileNavVisible.value && !mobileDrawer.value) mobileNavRevealed.value = false
+  const dismissedNav = mobileNavVisible.value && !mobileDrawer.value
+  if (dismissedNav) mobileNavRevealed.value = false
   if (event.pointerType !== 'touch') return
-  if (!event.isPrimary || !isMobileFocusTarget(event.target)) {
+  if (!event.isPrimary) {
     clearMobileTaps()
+    return
+  }
+  // 导航未展开时，轻点阅读屏底部区域（底部 22%）可一键唤出下方三个导航按钮
+  if (!dismissedNav && event.clientY >= window.innerHeight * 0.78 && isMobileBottomRevealTarget(event.target)) {
+    mobileBottomTapPress = event
+  } else {
+    mobileBottomTapPress = undefined
+  }
+  if (!isMobileFocusTarget(event.target)) {
+    mobilePress = lastMobileTap = undefined
     return
   }
   mobilePress = event
@@ -309,19 +367,33 @@ function nearbyTaps(a: PointerEvent, b: PointerEvent, distance: number) {
 
 function handleMobilePointerUp(event: PointerEvent) {
   if (event.pointerType !== 'touch') return
+  const bottomPress = mobileBottomTapPress
+  mobileBottomTapPress = undefined
   const press = mobilePress
   mobilePress = undefined
-  if (!press || press.pointerId !== event.pointerId || event.timeStamp - press.timeStamp > 260 || !nearbyTaps(press, event, 12)) {
-    lastMobileTap = undefined
-    return
-  }
-  if (lastMobileTap && event.timeStamp - lastMobileTap.timeStamp <= 330 && nearbyTaps(lastMobileTap, event, 28)) {
-    lastMobileTap = undefined
-    if (!isMobileFocusTarget(event.target)) return
-    lastTouchToggle = performance.now()
-    toggleMobileReaderFocus()
-  } else {
+
+  if (press && press.pointerId === event.pointerId && event.timeStamp - press.timeStamp <= 260 && nearbyTaps(press, event, 12)) {
+    if (lastMobileTap && event.timeStamp - lastMobileTap.timeStamp <= 330 && nearbyTaps(lastMobileTap, event, 28)) {
+      lastMobileTap = undefined
+      if (!isMobileFocusTarget(event.target)) return
+      lastTouchToggle = performance.now()
+      toggleMobileReaderFocus()
+      return
+    }
     lastMobileTap = event
+  } else {
+    lastMobileTap = undefined
+  }
+
+  // 单击阅读区底部区域直接弹出「书库 · 精读 · AI 研究」三项导航
+  if (
+    bottomPress
+    && bottomPress.pointerId === event.pointerId
+    && event.timeStamp - bottomPress.timeStamp <= 280
+    && nearbyTaps(bottomPress, event, 12)
+    && isMobileBottomRevealTarget(event.target)
+  ) {
+    setMobileNav(true)
   }
 }
 
@@ -346,7 +418,24 @@ const searchError = ref('')
 
 const dialog = ref<'import' | 'discovery' | 'engines' | 'backup' | 'tasks' | 'passage' | 'bookmarks' | 'annotations' | 'reading-settings' | 'onboarding' | 'companion-gateway' | null>(null)
 const ONBOARDING_SEEN_KEY = 'subtext.onboarding.v1.seen'
+const MOBILE_GUIDE_SEEN_KEY = 'subtext.mobile.guide.v1.seen'
 let onboardingAutoChecked = false
+const mobileGuideOpen = ref(false)
+
+function openMobileGuide() {
+  dialog.value = null
+  mobileDrawer.value = null
+  mobileGuideOpen.value = true
+}
+
+function dismissMobileGuide() {
+  mobileGuideOpen.value = false
+  try {
+    localStorage.setItem(MOBILE_GUIDE_SEEN_KEY, '1')
+  } catch {
+    // 忽略受限环境 localStorage 异常
+  }
+}
 
 function handleOnboardingStepPrepare(stepId: string) {
   if (stepId === 'import' || stepId === 'shelf' || stepId === 'settings') {
@@ -425,6 +514,8 @@ const annotationSelection = ref<QuotedRange | null>(null)
 const annotationInitialBody = ref('')
 const pageReferences = ref<ReferenceLink[]>([])
 let pageRefSeq = 0
+const pageStyles = ref<PageTextStyles | null>(null)
+let pageStyleSeq = 0
 const pageMedia = ref<EpubMediaItem[]>([])
 const allBookMedia = ref<EpubMediaItem[]>([])
 const totalMediaCount = ref(0)
@@ -920,11 +1011,17 @@ async function loadLibrary() {
     libraryError.value = errorMessage(error)
   } finally {
     loadingLibrary.value = false
-    if (!companionWeb && !onboardingAutoChecked) {
+    if (!onboardingAutoChecked) {
       onboardingAutoChecked = true
       try {
-        if (!localStorage.getItem(ONBOARDING_SEEN_KEY) && !dialog.value) {
-          dialog.value = 'onboarding'
+        if (!companionWeb) {
+          if (!localStorage.getItem(ONBOARDING_SEEN_KEY) && !dialog.value) {
+            dialog.value = 'onboarding'
+          }
+        } else if (compactCompanion.value) {
+          if (!localStorage.getItem(MOBILE_GUIDE_SEEN_KEY) && !dialog.value) {
+            mobileGuideOpen.value = true
+          }
         }
       } catch {
         // 忽略受限环境 localStorage 异常
@@ -1059,7 +1156,20 @@ async function openPage(offset: number, resumeAt?: number, endBefore?: number): 
     }
     page.value = nextPage
     if (nextPage.catalog) catalog.value = nextPage.catalog
-    if (companionWeb) void prefetchReadingPages(book.value.document_id, nextPage)
+    if (companionWeb) {
+      const chaps = catalog.value?.chapters ?? []
+      const extraOffsets: number[] = []
+      if (chaps.length) {
+        let idx = -1
+        for (let i = 0; i < chaps.length; i += 1) {
+          if (chaps[i]!.start_offset <= nextPage.start_offset) idx = i
+          else break
+        }
+        if (idx > 0) extraOffsets.push(chaps[idx - 1]!.start_offset)
+        if (idx + 1 < chaps.length) extraOffsets.push(chaps[idx + 1]!.start_offset)
+      }
+      void prefetchReadingPages(book.value.document_id, nextPage, extraOffsets)
+    }
     await nextTick()
     if (request !== readRequest) return false
     reader.value?.setScroll(0)
@@ -1604,15 +1714,28 @@ async function refreshPageReferences(documentId: string, startOffset: number, en
   }
 }
 
+async function refreshPageStyles(documentId: string, startOffset: number, endOffset: number, forceRebuild = false) {
+  const seq = ++pageStyleSeq
+  try {
+    const res = await ensureAndListPageStyles(documentId, startOffset, endOffset, forceRebuild)
+    if (seq !== pageStyleSeq || book.value?.document_id !== documentId) return
+    pageStyles.value = res
+  } catch {
+    if (seq === pageStyleSeq) pageStyles.value = null
+  }
+}
+
 watch(
   () => [book.value?.document_id ?? '', page.value?.start_offset ?? -1, page.value?.end_offset ?? -1] as const,
   ([docId, start, end]) => {
     if (!docId || start < 0 || end <= start) {
       pageReferences.value = []
+      pageStyles.value = null
       pageMedia.value = []
       return
     }
     void refreshPageReferences(docId, start, end, false)
+    void refreshPageStyles(docId, start, end, false)
     void refreshPageMedia(docId, start, end, false)
   },
   { immediate: true },
@@ -2110,6 +2233,7 @@ onMounted(() => {
     document.addEventListener('fullscreenchange', syncWebFullscreenState)
     window.visualViewport?.addEventListener('resize', sizeCompanionViewport)
     window.visualViewport?.addEventListener('scroll', sizeCompanionViewport)
+    document.addEventListener('focusout', resetCompanionKeyboard)
     sizeCompanionViewport()
   }
   if (companionWeb) {
@@ -2192,6 +2316,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', syncWebFullscreenState)
   window.visualViewport?.removeEventListener('resize', sizeCompanionViewport)
   window.visualViewport?.removeEventListener('scroll', sizeCompanionViewport)
+  document.removeEventListener('focusout', resetCompanionKeyboard)
   window.removeEventListener('offline', markCompanionOffline)
   window.removeEventListener('online', refreshCompanionConnection)
   window.removeEventListener('pageshow', refreshCompanionConnection)
@@ -2220,6 +2345,7 @@ onBeforeUnmount(() => {
     :class="{
       'companion-web': companionWeb,
       'companion-mobile': compactCompanion,
+      'mobile-nav-open': compactCompanion && mobileNavVisible,
       'mobile-reader-focused': mobileReaderFocused,
       'companion-landscape': landscapeCompanion,
       'mobile-library-open': mobileDrawer === 'library',
@@ -2260,9 +2386,14 @@ onBeforeUnmount(() => {
       <template v-if="compactCompanion" #navigation>
         <div class="mobile-library-header">
           <span>书库</span>
-          <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="关闭书库" @click="mobileDrawer = null">
-            <X aria-hidden="true" />
-          </button>
+          <div style="display: flex; align-items: center; gap: 4px;">
+            <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="手机操作指引" title="手机操作指引" @click="openMobileGuide">
+              <HelpCircle aria-hidden="true" />
+            </button>
+            <button class="btn btn-icon-sm btn-ghost" type="button" aria-label="关闭书库" @click="mobileDrawer = null">
+              <X aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </template>
     </LibraryPane>
@@ -2608,6 +2739,7 @@ onBeforeUnmount(() => {
             :bookmark-toast="bookmarkToast"
             :reading-settings-open="dialog === 'reading-settings'"
             :page-references="pageReferences"
+            :page-styles="pageStyles"
             :page-media="pageMedia"
             :total-media-count="totalMediaCount"
             :media-blob-urls="mediaBlobUrls"
@@ -2787,7 +2919,7 @@ onBeforeUnmount(() => {
       <span aria-hidden="true" />
     </button>
     <Transition name="mobile-nav">
-      <nav v-if="mobileNavVisible" class="mobile-companion-nav" aria-label="伴读导航">
+      <nav v-if="mobileNavVisible" class="mobile-companion-nav" aria-label="伴读导航" @pointerdown.stop>
         <button type="button" :aria-pressed="mobileDrawer === 'library'" @click="toggleMobileDrawer('library')">
           <span class="mobile-nav-pill"><Library aria-hidden="true" /></span>
           <span class="mobile-nav-label">书库</span>
@@ -2828,8 +2960,15 @@ onBeforeUnmount(() => {
       v-if="dialog === 'reading-settings'"
       :current="readingPreferences"
       :load-failed="readingPreferencesLoadFailed"
+      :mobile="compactCompanion"
       @close="dialog = null"
       @preview="previewReadingPreferences"
+      @open-mobile-guide="openMobileGuide"
+    />
+    <MobileCompanionGuide
+      v-if="mobileGuideOpen"
+      @close="dismissMobileGuide"
+      @open-reading-settings="dismissMobileGuide(); dialog = 'reading-settings'"
     />
     <OnboardingGuide
       v-if="dialog === 'onboarding'"

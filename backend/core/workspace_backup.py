@@ -20,8 +20,8 @@ from agent_task_schema import ROUTER_SCHEMA
 
 BACKUP_FORMAT_VERSION = 2
 APP_VERSION = "0.1.0"
-MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
-MAX_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_MEMBER_BYTES = 2 * 1024 * 1024 * 1024
 ALLOWED_MEMBERS = {"manifest.json", "library.sqlite3"}
 COUNT_TABLES = (
     ("documents", "source_documents"),

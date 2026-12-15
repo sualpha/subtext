@@ -17,6 +17,7 @@ pub(crate) mod bundles {
     pub(crate) const CORPUS_ENGINE: &str = "corpus";
     pub(crate) const BOOK_COVERS_ENGINE: &str = "book_covers";
     pub(crate) const EPUB_MEDIA_ENGINE: &str = "epub_media";
+    pub(crate) const TEXT_STYLES_ENGINE: &str = "text_styles";
     pub(crate) const REFERENCE_LINKS_ENGINE: &str = "reference_links";
     pub(crate) const CHAPTER_GUIDE_ENGINE: &str = "chapter_guide";
     pub(crate) const READING: &str = "reading";

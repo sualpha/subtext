@@ -80,7 +80,7 @@ onBeforeUnmount(() => {
 <template>
   <DialogFrame title="导入本地文档预览" :busy wide @close="emit('close')">
     <label v-if="!desktop" class="field">
-      <span class="field-label">选择 TXT、EPUB 或 Markdown 文件（最多 50 MiB）</span>
+      <span class="field-label">选择 TXT、EPUB 或 Markdown 文件（最多 256 MiB）</span>
       <input type="file" class="input" accept=".txt,.epub,.md,.markdown" :disabled="busy" @change="chooseUpload" />
     </label>
     <p v-if="choosing" class="field-help" role="status">{{ desktop ? '正在打开文件选择框并检查编码与目录…' : '正在上传并检查编码与目录…' }}</p>
