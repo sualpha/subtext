@@ -11,9 +11,15 @@ Subtext 伴读在 iPhone Safari 中运行，也可以从主屏幕独立打开。
 3. 用 Safari 打开该地址并完成 Cloudflare Access 验证。在桌面点击「生成新配对码」，输入显示的六位数字，或扫描配对二维码。配对码五分钟有效，只能用一次。
 4. 在 Safari 中选择「分享 → 添加到主屏幕」。首次从主屏幕启动时，若 iOS 使用独立的登录状态，请在新窗口完成 Access 验证，并从桌面生成一个新配对码。
 
-网关默认关闭。首次开启后，Subtext 会记住设置并在每次启动时恢复网关。隧道在线时，已配对的手机会自动重连。手机配对有效期为 30 天，手动关闭网关或选择「撤销所有设备」会提前结束配对。电脑需要保持开机并运行 Subtext，手机才能访问尚未缓存的正文、发起 AI 任务或上传文件。
+网关默认关闭。首次开启后，Subtext 会记住设置并在每次启动时恢复网关。隧道在线时，已配对的手机会自动重连。电脑需要保持开机并运行 Subtext，手机才能访问尚未缓存的正文、发起 AI 任务或上传文件。
 
-从旧版升级后，请在新版中配对一次，之后才能跨重启恢复。已添加到 iPhone 主屏幕的旧图标如果仍有黑边，可以在待同步内容上传后移除它，再用 Safari 添加一次。
+### 设置设备配对有效期
+
+在桌面「个人伴读网关」填写「设备配对有效期（天）」。默认 30 天，可填写 1–365 天。网关已启用时，点击「保存有效期」即可。尚未启用时，点击「开启网关」一并保存。
+
+有效期从设备下次配对成功起算。已有配对按原到期时间结束。想让当前手机使用新时长，可以在原浏览器的新标签页打开桌面生成的新配对链接。浏览器仍保留原凭据时，重新配对会替换该设备的原配对。手动关闭网关或点击「撤销所有设备」可提前结束配对。
+
+如果从尚未保存设备配对的早期版本升级，请在新版中配对一次。已添加到 iPhone 主屏幕的旧图标如果仍有黑边，可以在待同步内容上传后移除它，再用 Safari 添加一次。
 
 ## 手机上的阅读与研究
 
@@ -57,6 +63,16 @@ Subtext 伴读在 iPhone Safari 中运行，也可以从主屏幕独立打开。
    `check` 验证配置并用公开域名测试回环网关。`run` 同样会先检查，按 Ctrl+C 停止隧道。平时启动只需执行 `run`。
 
 5. 在 iPhone Safari 打开 HTTPS 地址并完成 Access 验证和 Subtext 配对。命名隧道支持实时 SSE。Cloudflare Quick Tunnel 缺少这项支持。[Quick Tunnel 限制](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/#limitations)
+
+### 修改 Cloudflare Access 会话时长
+
+通过伴读 HTTPS 地址访问时，Cloudflare Access 会先检查登录状态，随后 Subtext 会检查设备配对。Access 登录过期后，重新完成邮箱验证即可继续使用有效的 Subtext 配对。
+
+1. 打开 Cloudflare Zero Trust 控制台，进入「访问控制 → 策略」。
+2. 找到伴读应用使用的邮箱 **Allow** 策略，点击「编辑」。
+3. 在「策略会话持续时间」选择所需时长，例如 **24 小时**、**1 周**或**自定义时长**，再点击「保存策略」。
+
+如果策略选择「与应用程序会话持续时间相同」，可以在「访问控制 → 应用程序」编辑伴读应用的「会话持续时间」。上述选项设置 Access 会话的时长。应用会话到期时，如果全局身份会话仍有效且仍符合策略，Cloudflare 可以自动续发应用会话。需要重新验证邮箱时，在登录页请求新验证码。邮件验证码从请求起 10 分钟内有效，只能使用一次。[Cloudflare 会话管理](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/) · [邮件验证码](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/)
 
 ### 本机验证
 

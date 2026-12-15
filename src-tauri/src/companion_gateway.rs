@@ -30,7 +30,6 @@ use crate::{imports::ImportDrafts, python::PROCESS_ERROR};
 
 const DEFAULT_PORT: u16 = 17890;
 const MAX_UPLOAD: usize = 50 * 1024 * 1024;
-const SESSION_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const PAIR_AGE: Duration = Duration::from_secs(5 * 60);
 const TICKET_AGE: Duration = Duration::from_secs(60);
 const AUTH_COOKIE: &str = "__Host-subtext-companion";
@@ -69,6 +68,35 @@ struct Settings {
     config: Config,
     #[serde(default)]
     devices: Vec<PairedDevice>,
+    #[serde(default)]
+    pairing_days: PairingDays,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(try_from = "u16")]
+struct PairingDays(u16);
+
+impl PairingDays {
+    const MAX: Self = Self(365);
+
+    fn duration(self) -> Duration {
+        Duration::from_secs(u64::from(self.0) * 24 * 3600)
+    }
+}
+
+impl Default for PairingDays {
+    fn default() -> Self {
+        Self(30)
+    }
+}
+
+impl TryFrom<u16> for PairingDays {
+    type Error = &'static str;
+
+    fn try_from(days: u16) -> Result<Self, Self::Error> {
+        (1..=Self::MAX.0).contains(&days).then_some(Self(days))
+            .ok_or("配对有效期须为 1–365 天。")
+    }
 }
 
 struct Running {
@@ -98,6 +126,7 @@ struct Server {
 #[derive(Default)]
 struct Auth {
     pairing: Option<Pairing>,
+    pairing_days: PairingDays,
     devices: Vec<PairedDevice>,
     sessions: HashMap<TokenHash, Arc<Session>>,
     tickets: HashMap<TokenHash, (TokenHash, Instant)>,
@@ -132,6 +161,7 @@ pub(crate) struct GatewayStatus {
     port: u16,
     origin: String,
     local_url: String,
+    pairing_days: PairingDays,
     paired_devices: usize,
     startup_error: Option<String>,
     pairing_code: Option<String>,
@@ -168,6 +198,10 @@ fn hash(token: &str) -> TokenHash {
     Sha256::digest(token.as_bytes()).into()
 }
 
+fn session_token(device_token: &str, session_key: &[u8; 32]) -> String {
+    URL_SAFE_NO_PAD.encode(hmac_sha256::HMAC::mac(device_token.as_bytes(), session_key))
+}
+
 impl Pairing {
     fn fresh() -> Result<Self, String> {
         let secret = keychain_secret()?;
@@ -196,14 +230,18 @@ impl Auth {
         let token_hash = hash(device_token);
         let device = self.devices.iter().find(|device| device.token_hash == token_hash && device.origin == origin)?;
         let remaining = device.expires.duration_since(SystemTime::now()).ok()?;
-        let token = URL_SAFE_NO_PAD.encode(hmac_sha256::HMAC::mac(device_token.as_bytes(), session_key));
-        self.sessions.entry(hash(&token)).or_insert_with(|| Arc::new(Session {
+        let token = session_token(device_token, session_key);
+        self.remember_session(&token, origin, Instant::now() + remaining.min(PairingDays::MAX.duration()));
+        Some(token)
+    }
+
+    fn remember_session(&mut self, token: &str, origin: &str, expires: Instant) {
+        self.sessions.entry(hash(token)).or_insert_with(|| Arc::new(Session {
             origin: origin.to_owned(),
-            expires: Instant::now() + remaining.min(SESSION_AGE),
+            expires,
             imports: ImportDrafts::default(),
             discovered_books: Mutex::new(VecDeque::new()),
         }));
-        Some(token)
     }
 }
 
@@ -238,13 +276,13 @@ fn load_settings(app: &AppHandle) -> Settings {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-fn save_settings(app: &AppHandle, config: &Config, devices: &[PairedDevice]) -> Result<(), String> {
+fn save_settings(app: &AppHandle, config: &Config, devices: &[PairedDevice], pairing_days: PairingDays) -> Result<(), String> {
     let path = config_path(app)?;
     let directory = path.parent().ok_or(PROCESS_ERROR)?;
     let fail = |_| "无法保存伴读设置。".to_owned();
     std::fs::create_dir_all(directory).map_err(fail)?;
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(fail)?;
-    let settings = Settings { config: config.clone(), devices: devices.to_vec() };
+    let settings = Settings { config: config.clone(), devices: devices.to_vec(), pairing_days };
     serde_json::to_writer(file.as_file_mut(), &settings).map_err(|_| "无法保存伴读设置。")?;
     file.as_file().sync_all().map_err(fail)?;
     file.persist(path).map_err(|_| "无法保存伴读设置。")?;
@@ -254,14 +292,19 @@ fn save_settings(app: &AppHandle, config: &Config, devices: &[PairedDevice]) -> 
 fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
     let gateway = app.state::<CompanionGateway>();
     let gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
-    let config = gateway.running.as_ref().map(|running| running.state.config.clone())
-        .unwrap_or_else(|| load_settings(app).config);
+    let (config, pairing_days) = if let Some(running) = &gateway.running {
+        (running.state.config.clone(), PairingDays::default())
+    } else {
+        let Settings { config, pairing_days, .. } = load_settings(app);
+        (config, pairing_days)
+    };
     let local_url = format!("http://127.0.0.1:{}", config.port);
     let mut status = GatewayStatus {
         enabled: gateway.running.is_some(),
         port: config.port,
         origin: config.origin,
         local_url,
+        pairing_days,
         paired_devices: 0,
         startup_error: gateway.startup_error.clone(),
         pairing_code: None,
@@ -271,6 +314,7 @@ fn read_status(app: &AppHandle) -> Result<GatewayStatus, String> {
     if let Some(running) = gateway.running.as_ref() {
         let mut auth = running.state.auth.lock().map_err(|_| PROCESS_ERROR)?;
         auth.prune();
+        status.pairing_days = auth.pairing_days;
         status.paired_devices = auth.devices.len();
         if let Some(pairing) = auth.pairing.as_ref().filter(|p| p.expires > Instant::now() && p.remaining_attempts > 0) {
             let base = if status.origin.is_empty() { &status.local_url } else { &status.origin };
@@ -292,7 +336,7 @@ pub(crate) fn companion_gateway_status(app: AppHandle) -> Result<GatewayStatus, 
 }
 
 fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Result<Running, String> {
-    let Settings { config, devices } = settings;
+    let Settings { config, devices, pairing_days } = settings;
     if config.port < 1024 || normalize_origin(&config.origin)? != config.origin {
         return Err("已保存的伴读网关地址或端口无效。".into());
     }
@@ -306,10 +350,10 @@ fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Re
     listener.set_nonblocking(true).map_err(|_| PROCESS_ERROR)?;
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| PROCESS_ERROR)?;
     let session_key = random()?;
-    let mut auth = Auth { pairing, devices, ..Auth::default() };
+    let mut auth = Auth { pairing, devices, pairing_days, ..Auth::default() };
     auth.prune();
     if manual_enable {
-        save_settings(app, &config, &auth.devices)?;
+        save_settings(app, &config, &auth.devices, auth.pairing_days)?;
     }
     let (shutdown, signal) = watch::channel(false);
     let state = Arc::new(Server {
@@ -349,34 +393,47 @@ pub(crate) fn restore_on_startup(app: AppHandle) {
 
 #[tauri::command]
 pub(crate) async fn configure_companion_gateway(
-    app: AppHandle, enabled: bool, port: u16, origin: String,
+    app: AppHandle, enabled: bool, port: u16, origin: String, pairing_days: Option<u16>,
 ) -> Result<GatewayStatus, String> {
     if port < 1024 {
         return Err("端口须在 1024–65535 之间。".into());
     }
     let config = Config { enabled, port, origin: normalize_origin(&origin)? };
+    let pairing_days = pairing_days.map(PairingDays::try_from).transpose()?;
     let gateway = app.state::<CompanionGateway>();
     {
         let mut gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
-        if enabled {
-            if gateway.running.is_some() {
-                return Err("请先关闭伴读网关，再应用新的端口或来源。".into());
-            }
-            let saved = load_settings(&app);
-            let devices = if saved.config.enabled && saved.config.port == config.port && saved.config.origin == config.origin {
-                saved.devices
+        if let Some(running) = &gateway.running {
+            let server = &running.state;
+            let mut auth = server.auth.lock().map_err(|_| PROCESS_ERROR)?;
+            let pairing_days = pairing_days.unwrap_or(auth.pairing_days);
+            if enabled {
+                if server.config.port != config.port || server.config.origin != config.origin {
+                    return Err("请先关闭伴读网关，再应用新的端口或来源。".into());
+                }
+                if pairing_days != auth.pairing_days {
+                    save_settings(&app, &config, &auth.devices, pairing_days)?;
+                    auth.pairing_days = pairing_days;
+                }
             } else {
-                Vec::new()
-            };
-            gateway.running = Some(start_gateway(&app, Settings { config, devices }, true)?);
-        } else {
-            if let Some(running) = &gateway.running {
-                let _auth = running.state.auth.lock().map_err(|_| PROCESS_ERROR)?;
-                save_settings(&app, &config, &[])?;
+                save_settings(&app, &config, &[], pairing_days)?;
                 running.shutdown.send_replace(true);
-            } else {
-                save_settings(&app, &config, &[])?;
             }
+        } else {
+            let saved = load_settings(&app);
+            let pairing_days = pairing_days.unwrap_or(saved.pairing_days);
+            if enabled {
+                let devices = if saved.config.enabled && saved.config.port == config.port && saved.config.origin == config.origin {
+                    saved.devices
+                } else {
+                    Vec::new()
+                };
+                gateway.running = Some(start_gateway(&app, Settings { config, devices, pairing_days }, true)?);
+            } else {
+                save_settings(&app, &config, &[], pairing_days)?;
+            }
+        }
+        if !enabled {
             gateway.running.take();
         }
         gateway.startup_error = None;
@@ -393,7 +450,7 @@ pub(crate) fn renew_companion_pairing(app: AppHandle, revoke: bool) -> Result<Ga
         let mut auth = server.auth.lock().map_err(|_| PROCESS_ERROR)?;
         let pairing = Pairing::fresh()?;
         if revoke {
-            save_settings(&app, &server.config, &[])?;
+            save_settings(&app, &server.config, &[], auth.pairing_days)?;
             auth.devices.clear();
             auth.sessions.clear();
             auth.tickets.clear();
@@ -538,7 +595,12 @@ async fn pair(HttpState(server): HttpState<Arc<Server>>, headers: HeaderMap, Jso
         return failure(StatusCode::SERVICE_UNAVAILABLE, "伴读网关已关闭。");
     }
     auth.prune();
-    if auth.devices.len() >= SESSION_LIMIT {
+    let previous_token = cookie_token(&headers, device_cookie_name(&origin));
+    let previous_device = previous_token.and_then(|token| {
+        let token_hash = hash(token);
+        auth.devices.iter().position(|device| device.token_hash == token_hash && device.origin == origin)
+    });
+    if auth.devices.len() >= SESSION_LIMIT && previous_device.is_none() {
         return failure(StatusCode::TOO_MANY_REQUESTS, "配对设备已达上限，请在桌面端撤销旧设备。");
     }
     let Some(pairing) = auth.pairing.as_mut().filter(|p| p.expires > Instant::now() && p.remaining_attempts > 0) else {
@@ -553,24 +615,32 @@ async fn pair(HttpState(server): HttpState<Arc<Server>>, headers: HeaderMap, Jso
         Ok(bytes) => URL_SAFE_NO_PAD.encode(bytes),
         Err(error) => return failure(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    let token_hash = hash(&device_token);
-    auth.devices.push(PairedDevice {
-        token_hash,
+    let validity = auth.pairing_days.duration();
+    let session_expires = Instant::now() + validity;
+    let mut devices = auth.devices.clone();
+    if let Some(index) = previous_device {
+        devices.swap_remove(index);
+    }
+    devices.push(PairedDevice {
+        token_hash: hash(&device_token),
         origin: origin.clone(),
-        expires: SystemTime::now() + SESSION_AGE,
+        expires: SystemTime::now() + validity,
     });
-    let Some(token) = auth.open_session(&device_token, &origin, &server.session_key) else {
-        auth.devices.retain(|device| device.token_hash != token_hash);
-        return failure(StatusCode::INTERNAL_SERVER_ERROR, PROCESS_ERROR);
-    };
-    if let Err(error) = save_settings(&server.app, &server.config, &auth.devices) {
-        auth.devices.pop();
-        auth.sessions.remove(&hash(&token));
+    if let Err(error) = save_settings(&server.app, &server.config, &devices, auth.pairing_days) {
         return failure(StatusCode::INTERNAL_SERVER_ERROR, error);
+    }
+    auth.devices = devices;
+    let token = session_token(&device_token, &server.session_key);
+    auth.remember_session(&token, &origin, session_expires);
+    if let Some(previous_token) = previous_token.filter(|_| previous_device.is_some()) {
+        let previous_session = hash(&session_token(previous_token, &server.session_key));
+        auth.sessions.remove(&previous_session);
+        auth.prune();
+        let _ = server.events.send(("companion-revoked", Value::Null));
     }
     auth.pairing = None;
     let cookie = format_cookie(device_cookie_name(&origin), &origin, &device_token);
-    let cookie = format!("{cookie}; Max-Age={}", SESSION_AGE.as_secs());
+    let cookie = format!("{cookie}; Max-Age={}", validity.as_secs());
     let mut response = session_response(&origin, &token);
     response.headers_mut().append(header::SET_COOKIE, cookie.parse().unwrap());
     response
@@ -768,6 +838,19 @@ mod tests {
         assert_eq!(settings.config.port, 17999);
         assert_eq!(settings.config.origin, "https://read.example.com");
         assert!(settings.devices.is_empty());
+        assert_eq!(settings.pairing_days.0, 30);
+    }
+
+    #[test]
+    fn custom_pairing_days_are_validated_and_persist_as_days() {
+        for days in [1, 7, 60, 365] {
+            let settings: Settings = serde_json::from_value(json!({"pairing_days": days})).unwrap();
+            assert_eq!(settings.pairing_days.duration().as_secs(), days * 24 * 3600);
+            assert_eq!(serde_json::to_value(settings).unwrap()["pairing_days"], days);
+        }
+        for invalid in [json!(0), json!(366), json!(1.5)] {
+            assert!(serde_json::from_value::<Settings>(json!({"pairing_days": invalid})).is_err());
+        }
     }
 
     #[test]
@@ -777,18 +860,23 @@ mod tests {
         let device = PairedDevice {
             token_hash: hash(&device_token),
             origin: origin.to_owned(),
-            expires: SystemTime::now() + SESSION_AGE,
+            expires: SystemTime::now() + PairingDays(60).duration(),
         };
         let mut auth = Auth { devices: vec![device], ..Auth::default() };
         let before = auth.open_session(&device_token, origin, &[1; 32]).unwrap();
-        let saved = Settings { config: Config { enabled: true, port: DEFAULT_PORT, origin: origin.to_owned() }, devices: auth.devices };
+        let saved = Settings {
+            config: Config { enabled: true, port: DEFAULT_PORT, origin: origin.to_owned() },
+            devices: auth.devices,
+            pairing_days: PairingDays(7),
+        };
         let bytes = serde_json::to_string(&saved).unwrap();
         assert!(!bytes.contains(&device_token));
         let restored: Settings = serde_json::from_str(&bytes).unwrap();
         assert!(restored.config.enabled);
-        let mut auth = Auth { devices: restored.devices, ..Auth::default() };
+        let mut auth = Auth { devices: restored.devices, pairing_days: restored.pairing_days, ..Auth::default() };
         assert!(auth.open_session(&device_token, "http://127.0.0.1:17890", &[2; 32]).is_none());
         let after = auth.open_session(&device_token, origin, &[2; 32]).unwrap();
+        assert!(auth.sessions[&hash(&after)].expires - Instant::now() > PairingDays(59).duration());
         assert_ne!(before, after);
         assert!(!auth.sessions.contains_key(&hash(&before)));
         assert_eq!(auth.open_session(&device_token, origin, &[2; 32]).as_deref(), Some(after.as_str()));

@@ -10,6 +10,7 @@ interface GatewayStatus {
   port: number
   origin: string
   local_url: string
+  pairing_days: number
   paired_devices: number
   startup_error?: string
   pairing_code?: string
@@ -22,6 +23,7 @@ defineEmits<{ close: [] }>()
 const status = ref<GatewayStatus>()
 const port = ref(17890)
 const origin = ref('')
+const pairingDays = ref<number | ''>(30)
 const busy = ref(false)
 const error = ref('')
 const copied = ref(false)
@@ -34,6 +36,7 @@ async function refresh(initialize = false) {
     if (initialize) {
       port.value = next.port
       origin.value = next.origin
+      pairingDays.value = next.pairing_days
     }
   } catch (cause) {
     error.value = errorMessage(cause)
@@ -45,8 +48,12 @@ async function update(enabled: boolean) {
   busy.value = true
   error.value = ''
   try {
-    status.value = await invoke<GatewayStatus>('configure_companion_gateway', { enabled, port: port.value, origin: origin.value })
+    status.value = await invoke<GatewayStatus>('configure_companion_gateway', {
+      enabled, port: port.value, origin: origin.value,
+      pairingDays: enabled ? pairingDays.value : null,
+    })
     origin.value = status.value.origin
+    pairingDays.value = status.value.pairing_days
   } catch (cause) {
     error.value = errorMessage(cause)
     await refresh()
@@ -97,6 +104,16 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <span class="field-label">伴读 HTTPS 地址（可选）</span>
         <input v-model.trim="origin" class="input" type="url" placeholder="https://read.example.com" :disabled="busy || status?.enabled" />
       </label>
+      <div class="field">
+        <label class="field-label" for="companion-pairing-days">设备配对有效期（天）</label>
+        <div class="companion-pairing-duration">
+          <input id="companion-pairing-days" v-model.number="pairingDays" class="input" type="number"
+            min="1" max="365" step="1" required :disabled="busy || !status" aria-describedby="companion-pairing-days-help" />
+          <button v-if="status?.enabled" class="btn btn-secondary" type="submit"
+            :disabled="busy || pairingDays === status.pairing_days">保存有效期</button>
+        </div>
+        <span id="companion-pairing-days-help" class="field-help">从下次配对成功起算，可设为 1–365 天。</span>
+      </div>
       <p v-if="error || status?.startup_error" class="callout callout-danger" role="alert">{{ error || status?.startup_error }}</p>
       <div v-if="status?.enabled" class="callout callout-info">
         已启用 · 本机网页 <span class="mono">{{ status.local_url }}</span> · {{ status.paired_devices }} 台已配对
