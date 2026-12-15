@@ -18,7 +18,7 @@ import {
   type ReadingModeValue, type ReadingPreferences, type ReadingThemeValue, type SystemFontInfo,
 } from '../readingPreferences'
 import {
-  applyOrientationLock, loadSavedOrientationLock, type OrientationLockMode,
+  applyOrientationLock, loadSavedOrientationLock, supportsOrientationLock, type OrientationLockMode,
 } from '../utils/orientationLock'
 
 const props = defineProps<{ current: ReadingPreferences; loadFailed: boolean; mobile?: boolean }>()
@@ -50,6 +50,7 @@ const lexiconBusy = ref(false)
 const lexiconNotice = ref('')
 const lexiconError = ref('')
 
+const canLockOrientation = computed(() => Boolean(props.mobile) && supportsOrientationLock())
 const orientationMode = ref<OrientationLockMode>(loadSavedOrientationLock())
 const orientationHint = ref('')
 const orientationHintIsWarn = ref(false)
@@ -646,36 +647,38 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 手机端辅助：屏幕旋转锁定与手势指引 -->
-      <section v-if="mobile" class="prefs-section" aria-label="屏幕旋转与手机手势">
-        <span class="prefs-section-label"><Lock aria-hidden="true" />屏幕方向锁定</span>
-        <div class="prefs-width-seg" role="radiogroup" aria-label="屏幕方向锁定">
-          <button
-            v-for="option in orientationOptions"
-            :key="option.value"
-            type="button"
-            role="radio"
-            class="prefs-width-btn"
-            :class="{ active: orientationMode === option.value }"
-            :aria-checked="orientationMode === option.value"
-            :disabled="orientationBusy"
-            @click="selectOrientationLock(option.value)"
+      <!-- 手机端辅助：屏幕旋转锁定（仅支持的浏览器显示）与手势指引 -->
+      <section v-if="mobile" class="prefs-section" :aria-label="canLockOrientation ? '屏幕旋转与手机手势' : '手机手势与操作指引'">
+        <template v-if="canLockOrientation">
+          <span class="prefs-section-label"><Lock aria-hidden="true" />屏幕方向锁定</span>
+          <div class="prefs-width-seg" role="radiogroup" aria-label="屏幕方向锁定">
+            <button
+              v-for="option in orientationOptions"
+              :key="option.value"
+              type="button"
+              role="radio"
+              class="prefs-width-btn"
+              :class="{ active: orientationMode === option.value }"
+              :aria-checked="orientationMode === option.value"
+              :disabled="orientationBusy"
+              @click="selectOrientationLock(option.value)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <p
+            v-if="orientationHint"
+            style="margin: 6px 0 0; font-size: 11.5px; line-height: 1.5;"
+            :style="{ color: orientationHintIsWarn ? 'var(--warn-ink)' : 'var(--ink-secondary)' }"
+            role="status"
           >
-            {{ option.label }}
-          </button>
-        </div>
-        <p
-          v-if="orientationHint"
-          style="margin: 6px 0 0; font-size: 11.5px; line-height: 1.5;"
-          :style="{ color: orientationHintIsWarn ? 'var(--warn-ink)' : 'var(--ink-secondary)' }"
-          role="status"
-        >
-          {{ orientationHint }}
-        </p>
+            {{ orientationHint }}
+          </p>
+        </template>
         <button
           class="btn btn-sm btn-secondary"
           type="button"
-          style="margin-top: 8px; width: 100%; justify-content: center;"
+          :style="{ marginTop: canLockOrientation ? '8px' : '0', width: '100%', justifyContent: 'center' }"
           @click="emit('openMobileGuide')"
         >
           <HelpCircle aria-hidden="true" />查看手机手势与操作指引

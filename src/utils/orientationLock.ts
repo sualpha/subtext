@@ -20,6 +20,14 @@ export function isAppleTouchDevice(): boolean {
     || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 }
 
+export function supportsOrientationLock(): boolean {
+  if (typeof window === 'undefined' || typeof screen === 'undefined') return false
+  // iPhone / iPad Safari 即使暴露 screen.orientation.lock 也会因系统策略拒绝锁定，不展示无效开关
+  if (isAppleTouchDevice()) return false
+  const orientation = screen.orientation as LockableOrientation | undefined
+  return Boolean(orientation && typeof orientation.lock === 'function')
+}
+
 export function currentOrientationKind(): 'portrait' | 'landscape' {
   if (typeof window === 'undefined') return 'portrait'
   return window.innerWidth > window.innerHeight ? 'landscape' : 'portrait'

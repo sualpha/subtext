@@ -109,12 +109,16 @@ function markCompanionOffline() {
 }
 
 function updateMobileLayout() {
-  landscapeCompanion.value = companionWeb && mobileLandscapeQuery.matches
-  compactCompanion.value = companionWeb && (mobilePortraitQuery.matches || mobileLandscapeQuery.matches)
-  overlayWeb.value = webOverlayQuery.matches
+  const width = window.innerWidth
+  const height = window.innerHeight
+  const isLandscapePhone = mobileLandscapeQuery.matches || (height <= 540 && width > height)
+  const isPortraitPhone = mobilePortraitQuery.matches || width <= 767
+  landscapeCompanion.value = companionWeb && isLandscapePhone
+  compactCompanion.value = companionWeb && (isPortraitPhone || isLandscapePhone)
+  overlayWeb.value = webOverlayQuery.matches || width <= 880
   if (!compactCompanion.value) {
     mobileDrawer.value = null
-    if (companionWeb && webOverlayQuery.matches) {
+    if (companionWeb && overlayWeb.value) {
       railCollapsed.value = true
       companionCollapsed.value = true
     }
@@ -127,7 +131,17 @@ function isEditableElement(el: Element | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
 }
 
+function resetRootViewportScroll() {
+  if (isEditableElement(document.activeElement)) return
+  if (window.scrollX !== 0 || window.scrollY !== 0) {
+    window.scrollTo(0, 0)
+  }
+  if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0
+  if (document.body.scrollTop !== 0) document.body.scrollTop = 0
+}
+
 function sizeCompanionViewport() {
+  resetRootViewportScroll()
   const viewport = window.visualViewport
   if (!viewport) return
   const rawDelta = Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
@@ -135,6 +149,40 @@ function sizeCompanionViewport() {
   // 防止 iOS Safari 地址栏伸缩/回弹导致底部 fixed 导航栏出现视觉与点击热区错位。
   const keyboard = isEditableElement(document.activeElement) && rawDelta >= 120 ? Math.round(rawDelta) : 0
   document.documentElement.style.setProperty('--companion-keyboard', `${keyboard}px`)
+}
+
+const orientationSettleTimers = new Set<number>()
+let orientationSettleRaf: number | undefined
+
+function clearOrientationSettleTimers() {
+  if (orientationSettleRaf !== undefined) {
+    window.cancelAnimationFrame(orientationSettleRaf)
+    orientationSettleRaf = undefined
+  }
+  for (const id of orientationSettleTimers) window.clearTimeout(id)
+  orientationSettleTimers.clear()
+}
+
+function syncCompanionAfterResize() {
+  updateMobileLayout()
+  sizeCompanionViewport()
+}
+
+function handleCompanionOrientationChange() {
+  clearOrientationSettleTimers()
+  syncCompanionAfterResize()
+  // iOS Safari 横竖屏旋转动画结束后才会最终落定 innerWidth / safe-area / visualViewport，延时再同步两次确保热区归位
+  orientationSettleRaf = window.requestAnimationFrame(() => {
+    orientationSettleRaf = undefined
+    syncCompanionAfterResize()
+  })
+  for (const delay of [140, 340]) {
+    const id = window.setTimeout(() => {
+      orientationSettleTimers.delete(id)
+      syncCompanionAfterResize()
+    }, delay)
+    orientationSettleTimers.add(id)
+  }
 }
 
 function resetCompanionKeyboard() {
@@ -2139,6 +2187,9 @@ onMounted(() => {
   webOverlayQuery.addEventListener('change', updateMobileLayout)
   if (companionWeb) {
     document.addEventListener('fullscreenchange', syncWebFullscreenState)
+    window.addEventListener('resize', syncCompanionAfterResize)
+    window.addEventListener('orientationchange', handleCompanionOrientationChange)
+    screen.orientation?.addEventListener?.('change', handleCompanionOrientationChange)
     window.visualViewport?.addEventListener('resize', sizeCompanionViewport)
     window.visualViewport?.addEventListener('scroll', sizeCompanionViewport)
     document.addEventListener('focusout', resetCompanionKeyboard)
@@ -2190,6 +2241,10 @@ onBeforeUnmount(() => {
   mobileLandscapeQuery.removeEventListener('change', updateMobileLayout)
   webOverlayQuery.removeEventListener('change', updateMobileLayout)
   document.removeEventListener('fullscreenchange', syncWebFullscreenState)
+  window.removeEventListener('resize', syncCompanionAfterResize)
+  window.removeEventListener('orientationchange', handleCompanionOrientationChange)
+  screen.orientation?.removeEventListener?.('change', handleCompanionOrientationChange)
+  clearOrientationSettleTimers()
   window.visualViewport?.removeEventListener('resize', sizeCompanionViewport)
   window.visualViewport?.removeEventListener('scroll', sizeCompanionViewport)
   document.removeEventListener('focusout', resetCompanionKeyboard)

@@ -164,6 +164,7 @@ export function annotationDrafts(base: ReadingAnnotation[], entries: PendingWrit
         quote: String(entry.args.quote ?? ''),
         body: String(entry.args.body ?? ''),
         color: (entry.args.color ?? 'jade') as ReadingAnnotation['color'],
+        style: (entry.args.style ?? 'highlight') as ReadingAnnotation['style'],
         updated_at: entry.createdAt,
       })
     }

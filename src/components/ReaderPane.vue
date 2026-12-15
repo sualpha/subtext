@@ -2,13 +2,13 @@
 import {
   Bookmark as BookmarkIcon, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, CornerUpLeft,
   Globe, Highlighter, Image as ImageIcon, ListTree, Loader2, Maximize2, MessageSquarePlus, Minimize2,
-  MoreHorizontal, Sparkles, Type, X,
+  MoreHorizontal, Sparkles, Trash2, Type, X,
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { mediaDisplayTitle, type EpubMediaItem } from '../epubMedia'
 import {
-  ANNOTATION_COLORS, chapterAt, documentMeta, formatCharCount, saveReadingAnnotation,
-  type AnnotationColor, type Book, type Bookmark, type Catalog, type Chapter, type Match, type Page, type QuotedRange, type ReadingAnnotation, type TextRange,
+  chapterAt, documentMeta, formatCharCount, removeReadingAnnotation, saveReadingAnnotation,
+  type AnnotationColor, type AnnotationStyle, type Book, type Bookmark, type Catalog, type Chapter, type Match, type Page, type QuotedRange, type ReadingAnnotation, type TextRange,
 } from '../library'
 import { MAX_PASSAGE_SELECTION } from '../passage'
 import {
@@ -18,6 +18,7 @@ import {
 import type { ReadingPreferences } from '../readingPreferences'
 import type { PageTextStyles, StyleBlockSpan, StyleContainerKind } from '../textStyles'
 import { PagedWheelGesture } from '../utils/wheelPaging'
+import MarkStylePicker from './MarkStylePicker.vue'
 import ReaderAnnotationPopover from './ReaderAnnotationPopover.vue'
 import ReaderInlineParts, { type ReaderTextPart } from './ReaderInlineParts.vue'
 import ReaderLookupPopover, {
@@ -92,8 +93,48 @@ const annotationPopoverTarget = shallowRef<{
   existing: ReadingAnnotation | null
   anchor: PopoverAnchorBox
   initialColor?: AnnotationColor
+  initialStyle?: AnnotationStyle
 } | null>(null)
 const quickHighlightBusy = ref(false)
+const selectionMarkApplied = ref(false)
+const currentSelectionAnnotation = computed(() => {
+  const sel = selectionRange.value
+  if (!sel) return null
+  return props.annotations.find(
+    a => a.start_offset === sel.start_offset && a.end_offset === sel.end_offset,
+  ) ?? null
+})
+const MARK_STYLE_KEY = 'subtext.mark.style.v1'
+const MARK_COLOR_KEY = 'subtext.mark.color.v1'
+
+function loadSavedMarkStyle(): AnnotationStyle {
+  try {
+    const raw = localStorage.getItem(MARK_STYLE_KEY)
+    if (raw === 'highlight' || raw === 'underline' || raw === 'wave') return raw
+  } catch { /* ignore */ }
+  return 'highlight'
+}
+
+function loadSavedMarkColor(): AnnotationColor {
+  try {
+    const raw = localStorage.getItem(MARK_COLOR_KEY)
+    if (raw === 'rose' || raw === 'amber' || raw === 'jade' || raw === 'azure' || raw === 'violet') return raw
+  } catch { /* ignore */ }
+  return 'jade'
+}
+
+const activeMarkStyle = ref<AnnotationStyle>(loadSavedMarkStyle())
+const activeMarkColor = ref<AnnotationColor>(loadSavedMarkColor())
+
+function setActiveMarkStyle(style: AnnotationStyle) {
+  activeMarkStyle.value = style
+  try { localStorage.setItem(MARK_STYLE_KEY, style) } catch { /* ignore */ }
+}
+
+function setActiveMarkColor(color: AnnotationColor) {
+  activeMarkColor.value = color
+  try { localStorage.setItem(MARK_COLOR_KEY, color) } catch { /* ignore */ }
+}
 const copiedSelection = ref(false)
 let copyFeedbackTimer: number | undefined
 const showMoreActions = ref(false)
@@ -171,8 +212,14 @@ const totalPagedColumns = ref(1)
 const totalPagedSpreads = ref(1)
 const pagedAnimate = ref(false)
 let pagedResizeObserver: ResizeObserver | null = null
+let scrollResizeObserver: ResizeObserver | null = null
 let pagedMeasureRaf: number | undefined
+let scrollRestoreRaf: number | undefined
 let pendingPagedRestoreOffset: number | null = null
+let resizeAnchorOffset: number | null = null
+let suppressScrollCaptureUntil = 0
+let lastScrollViewportWidth = 0
+const layoutSettleTimers = new Set<number>()
 const pagedWheel = new PagedWheelGesture()
 
 const pagedGeometry = computed(() => {
@@ -299,6 +346,7 @@ function setPagedSpread(target: number, animate = true, knownOffset?: number) {
 
 function turnVisualPage(dir: 'prev' | 'next') {
   if (props.loading || !props.page || !isPaged.value || pendingPagedRestoreOffset !== null) return
+  resizeAnchorOffset = null
   clearSelectionAndPopover()
   measurePagedColumns()
   if (dir === 'next') {
@@ -355,6 +403,98 @@ function schedulePagedMeasure(preserveOffset?: number | null) {
   pagedMeasureRaf = frame
 }
 
+function clearLayoutSettleTimers() {
+  if (scrollRestoreRaf !== undefined) {
+    window.cancelAnimationFrame(scrollRestoreRaf)
+    scrollRestoreRaf = undefined
+  }
+  for (const id of layoutSettleTimers) window.clearTimeout(id)
+  layoutSettleTimers.clear()
+}
+
+function captureResizeAnchor(): number | null {
+  const page = props.page
+  if (!page) return null
+  if (resizeAnchorOffset !== null && resizeAnchorOffset >= page.start_offset && resizeAnchorOffset < page.end_offset) {
+    return resizeAnchorOffset
+  }
+  const candidate = pendingPagedRestoreOffset ?? scrollVisibleOffset.value ?? visibleOffset() ?? page.start_offset
+  const clamped = Math.min(Math.max(page.start_offset, candidate), Math.max(page.start_offset, page.end_offset - 1))
+  resizeAnchorOffset = clamped
+  return clamped
+}
+
+function restoreScrollAnchor(anchor: number) {
+  const region = scrollRegion.value
+  const page = props.page
+  if (!region || !page || isPaged.value) return
+  if (anchor <= page.start_offset) {
+    region.scrollTop = 0
+    controlledScrollTop = region.scrollTop
+    scrollVisibleOffset.value = page.start_offset
+    return
+  }
+  const bounds = measureCharacters()?.(anchor - page.start_offset)
+  if (!bounds) return
+  const targetTop = Math.max(0, Math.round(region.scrollTop + bounds.top - region.getBoundingClientRect().top))
+  region.scrollTop = targetTop
+  controlledScrollTop = region.scrollTop
+  scrollVisibleOffset.value = anchor
+}
+
+function scheduleScrollAnchorRestore(withSettle = false) {
+  const page = props.page
+  if (isPaged.value || !page) return
+  const anchor = captureResizeAnchor()
+  if (anchor === null) return
+  suppressScrollCaptureUntil = Math.max(suppressScrollCaptureUntil, performance.now() + (withSettle ? 650 : 420))
+  clearLayoutSettleTimers()
+  const apply = () => {
+    if (isPaged.value || props.page !== page || resizeAnchorOffset === null) return
+    const region = scrollRegion.value
+    if (region) {
+      lastScrollViewportWidth = region.clientWidth
+    }
+    restoreScrollAnchor(resizeAnchorOffset)
+  }
+  scrollRestoreRaf = window.requestAnimationFrame(() => {
+    scrollRestoreRaf = undefined
+    apply()
+  })
+  if (withSettle) {
+    for (const delay of [140, 340]) {
+      const id = window.setTimeout(() => {
+        layoutSettleTimers.delete(id)
+        apply()
+      }, delay)
+      layoutSettleTimers.add(id)
+    }
+  }
+}
+
+function setupScrollObserver() {
+  scrollResizeObserver?.disconnect()
+  scrollResizeObserver = null
+  if (isPaged.value || typeof ResizeObserver === 'undefined') return
+  const region = scrollRegion.value
+  if (!region) return
+  lastScrollViewportWidth = region.clientWidth
+  scrollResizeObserver = new ResizeObserver(() => {
+    if (isPaged.value) return
+    const w = region.clientWidth
+    const h = region.clientHeight
+    if (w <= 0 || h <= 0) return
+    const prevW = lastScrollViewportWidth
+    lastScrollViewportWidth = w
+    // 仅宽度变化会导致正文换行重排（如手机横竖屏切换 / 侧栏显隐）；
+    // 纯高度微调（如 Safari 滑动时地址栏伸缩）不触发强行回弹，避免与用户手势抢滚动。
+    if (prevW > 0 && Math.abs(w - prevW) >= 4) {
+      scheduleScrollAnchorRestore(true)
+    }
+  })
+  scrollResizeObserver.observe(region)
+}
+
 function setupPagedObserver() {
   pagedResizeObserver?.disconnect()
   pagedResizeObserver = null
@@ -368,13 +508,33 @@ function setupPagedObserver() {
     const h = Math.round(entry.contentRect.height)
     if (w <= 0 || h <= 0) return
     if (w === pagedHostWidth.value && h === pagedHostHeight.value) return
+    captureResizeAnchor()
     preservePagedLayout()
   })
   pagedResizeObserver.observe(host)
 }
 
 function preservePagedLayout() {
-  schedulePagedMeasure(pendingPagedRestoreOffset ?? scrollVisibleOffset.value ?? props.page?.start_offset)
+  schedulePagedMeasure(resizeAnchorOffset ?? pendingPagedRestoreOffset ?? scrollVisibleOffset.value ?? props.page?.start_offset)
+}
+
+function handleOrientationRelayout() {
+  const page = props.page
+  if (!page) return
+  captureResizeAnchor()
+  if (isPaged.value) {
+    clearLayoutSettleTimers()
+    preservePagedLayout()
+    for (const delay of [140, 340]) {
+      const id = window.setTimeout(() => {
+        layoutSettleTimers.delete(id)
+        if (isPaged.value && props.page === page) preservePagedLayout()
+      }, delay)
+      layoutSettleTimers.add(id)
+    }
+    return
+  }
+  scheduleScrollAnchorRestore(true)
 }
 
 const selectionLength = computed(() => {
@@ -421,19 +581,19 @@ function fallbackAnchorBox(): PopoverAnchorBox | null {
 const selectionToolbarStyle = computed(() => {
   const anchor = selectionAnchor.value
   if (!anchor) return {}
-  const barWidth = canQuickLookupSelection.value ? 336 : 292
+  const barWidth = canQuickLookupSelection.value ? 344 : 300
   const centerX = (anchor.left + anchor.right) / 2
   const left = Math.max(12, Math.min(centerX - barWidth / 2, anchor.containerWidth - barWidth - 12))
-  const preferAbove = anchor.top >= 92
+  const preferAbove = anchor.top >= 116
   if (preferAbove) {
     return {
       left: `${Math.round(left)}px`,
-      top: `${Math.round(Math.max(48, Math.min(anchor.containerHeight - 48, anchor.top - 44)))}px`,
+      top: `${Math.round(Math.max(48, Math.min(anchor.containerHeight - 88, anchor.top - 84)))}px`,
     }
   }
   return {
     left: `${Math.round(left)}px`,
-    top: `${Math.round(Math.max(48, Math.min(anchor.containerHeight - 48, anchor.bottom + 10)))}px`,
+    top: `${Math.round(Math.max(48, Math.min(anchor.containerHeight - 88, anchor.bottom + 10)))}px`,
   }
 })
 
@@ -444,6 +604,8 @@ const tocChapters = computed(() => props.catalog?.navigation ?? props.catalog?.c
 watch(() => props.page, () => { // 换书和换页时重算目录高亮位置。
   scrollVisibleOffset.value = null
   pendingPagedRestoreOffset = null
+  resizeAnchorOffset = null
+  clearLayoutSettleTimers()
   currentSpread.value = 0
   pagedAnimate.value = false
   touchDragging.value = false
@@ -553,7 +715,7 @@ const renderUnits = computed<RenderUnit[]>(() => {
   const match = props.selectedMatch
   const active = match && match.start_offset >= pageStart && match.end_offset <= pageEnd
     ? { start: match.start_offset, end: match.end_offset } : null
-  const customSel = props.mobile && selectionRange.value
+  const customSel = props.mobile && selectionRange.value && !selectionMarkApplied.value
     ? {
       start: Math.max(selectionRange.value.start_offset, pageStart),
       end: Math.min(selectionRange.value.end_offset, pageEnd),
@@ -1132,6 +1294,7 @@ function setMobileSelection(rawStart: number, rawEnd: number) {
   if (selectionRange.value?.start_offset === startOffset && selectionRange.value?.end_offset === endOffset) return
   showMoreActions.value = false
   copiedSelection.value = false
+  selectionMarkApplied.value = false
   selectionRange.value = { start_offset: startOffset, end_offset: endOffset, quote }
   selectionAnchor.value = fallbackAnchorBox()
   void nextTick(updateMobileSelectionHandles)
@@ -1273,6 +1436,9 @@ async function copySelection() {
 function handleProsePointerDown(event: PointerEvent) {
   if (event.button !== 0) return
   showMoreActions.value = false
+  if (selectionMarkApplied.value) {
+    clearSelectionAndPopover()
+  }
   if (event.pointerType === 'touch' || props.mobile) return
   isPointerSelecting.value = true
 }
@@ -1402,6 +1568,7 @@ function clearSelectionAndPopover() {
   annotationPopoverTarget.value = null
   showMoreActions.value = false
   copiedSelection.value = false
+  selectionMarkApplied.value = false
 }
 
 function openAnnotationPopoverFromMark(note: ReadingAnnotation, event: Event) {
@@ -1422,8 +1589,10 @@ function openAnnotationPopoverFromMark(note: ReadingAnnotation, event: Event) {
   }
 }
 
-async function quickHighlightSelection(color: AnnotationColor) {
+async function quickHighlightSelection(color: AnnotationColor, style: AnnotationStyle = activeMarkStyle.value) {
   if (props.loading || quickHighlightBusy.value || !props.book) return
+  setActiveMarkColor(color)
+  setActiveMarkStyle(style)
   const selection = getSelectionRange() ?? selectionRange.value
   if (!selection) return
   const existing = props.annotations.find(
@@ -1436,12 +1605,39 @@ async function quickHighlightSelection(color: AnnotationColor) {
       selection,
       existing?.body ?? '',
       color,
+      style,
     )
+    emit('annotationsChanged', updated)
+    // 立即在正文中展现刚划好的高亮/直线/波浪线（隐藏蓝色选区遮罩），同时保留底部操作栏方便继续切样式或换色
+    selectionRange.value = selection
+    selectionMarkApplied.value = true
+    mobileSelectionHandles.value = null
+    window.getSelection()?.removeAllRanges()
+  } finally {
+    quickHighlightBusy.value = false
+  }
+}
+
+async function removeSelectionMark() {
+  if (props.loading || quickHighlightBusy.value || !props.book || !selectionRange.value) return
+  quickHighlightBusy.value = true
+  try {
+    const updated = await removeReadingAnnotation(props.book.document_id, selectionRange.value)
     emit('annotationsChanged', updated)
     clearSelectionAndPopover()
   } finally {
     quickHighlightBusy.value = false
   }
+}
+
+function handleToolbarSelectStyle(style: AnnotationStyle) {
+  const color = currentSelectionAnnotation.value?.color ?? activeMarkColor.value
+  void quickHighlightSelection(color, style)
+}
+
+function handleToolbarSelectColor(color: AnnotationColor) {
+  const style = currentSelectionAnnotation.value?.style ?? activeMarkStyle.value
+  void quickHighlightSelection(color, style)
 }
 
 function handleLookupSaveAnnotation(payload: { selection: QuotedRange; draftBody: string }) {
@@ -1560,6 +1756,8 @@ function annotateSelection() {
       selection,
       existing,
       anchor,
+      initialColor: existing?.color ?? activeMarkColor.value,
+      initialStyle: existing?.style ?? activeMarkStyle.value,
     }
     return
   }
@@ -1587,12 +1785,16 @@ onMounted(() => {
   window.addEventListener('touchend', handleGlobalTouchEnd, { passive: true })
   window.addEventListener('touchcancel', handleGlobalTouchEnd, { passive: true })
   window.addEventListener('keydown', handleReaderKeydown)
-  if (isPaged.value) {
-    void nextTick(() => {
+  window.addEventListener('orientationchange', handleOrientationRelayout)
+  screen.orientation?.addEventListener?.('change', handleOrientationRelayout)
+  void nextTick(() => {
+    if (isPaged.value) {
       setupPagedObserver()
       schedulePagedMeasure(props.page?.start_offset ?? null)
-    })
-  }
+    } else {
+      setupScrollObserver()
+    }
+  })
 })
 onBeforeUnmount(() => {
   document.fonts?.removeEventListener('loadingdone', preservePagedLayout)
@@ -1603,8 +1805,13 @@ onBeforeUnmount(() => {
   window.removeEventListener('touchend', handleGlobalTouchEnd)
   window.removeEventListener('touchcancel', handleGlobalTouchEnd)
   window.removeEventListener('keydown', handleReaderKeydown)
+  window.removeEventListener('orientationchange', handleOrientationRelayout)
+  screen.orientation?.removeEventListener?.('change', handleOrientationRelayout)
   pagedResizeObserver?.disconnect()
   pagedResizeObserver = null
+  scrollResizeObserver?.disconnect()
+  scrollResizeObserver = null
+  clearLayoutSettleTimers()
   if (pagedMeasureRaf !== undefined) window.cancelAnimationFrame(pagedMeasureRaf)
   pagedWheel.reset()
   if (swipeResetTimer !== undefined) window.clearTimeout(swipeResetTimer)
@@ -1653,12 +1860,14 @@ watch(() => props.book?.document_id, () => {
   pagedWheel.reset()
 })
 
-watch([isPaged, pagedCanvasHost], ([paged]) => {
+watch([isPaged, pagedCanvasHost, scrollRegion], ([paged]) => {
   if (paged) {
+    scrollResizeObserver?.disconnect()
+    scrollResizeObserver = null
     subbarDimmed.value = false
     void nextTick(() => {
       setupPagedObserver()
-      schedulePagedMeasure(pendingPagedRestoreOffset ?? scrollVisibleOffset.value ?? props.page?.start_offset ?? null)
+      schedulePagedMeasure(resizeAnchorOffset ?? pendingPagedRestoreOffset ?? scrollVisibleOffset.value ?? props.page?.start_offset ?? null)
     })
   } else {
     pagedResizeObserver?.disconnect()
@@ -1666,6 +1875,9 @@ watch([isPaged, pagedCanvasHost], ([paged]) => {
     currentSpread.value = 0
     pagedAnimate.value = false
     pendingPagedRestoreOffset = null
+    void nextTick(() => {
+      setupScrollObserver()
+    })
   }
 })
 
@@ -1703,11 +1915,27 @@ function setScroll(top: number) {
 }
 
 function reportScroll() {
-  if (scrollRegion.value?.scrollTop === controlledScrollTop) return
+  const region = scrollRegion.value
+  if (!region) return
+  if (region.scrollTop === controlledScrollTop) return
   controlledScrollTop = undefined
+  const curW = region.clientWidth
+  // 横竖屏切换或容器宽度突变导致的浏览器自动截断滚动：先于 ResizeObserver 到达时直接拦截，
+  // 保留旋转前锚点码点并按原字词位置恢复，避免进度跳走并被误保存。
+  if (!isPaged.value && lastScrollViewportWidth > 0 && Math.abs(curW - lastScrollViewportWidth) >= 4) {
+    captureResizeAnchor()
+    lastScrollViewportWidth = curW
+    scheduleScrollAnchorRestore(true)
+    return
+  }
+  lastScrollViewportWidth = curW
+  if (!isPaged.value && performance.now() < suppressScrollCaptureUntil) {
+    return
+  }
+  resizeAnchorOffset = null
   toolbarInteracting = false
   showMoreActions.value = false
-  const curTop = scrollRegion.value?.scrollTop ?? 0
+  const curTop = region.scrollTop
   if (curTop <= 48) {
     subbarDimmed.value = false
   } else if (curTop > lastScrollTop + 14 && curTop > 120) {
@@ -1759,6 +1987,7 @@ function visibleOffset() {
   if (!current || !region || !prose.value) return
   if (isPaged.value) {
     if (pendingPagedRestoreOffset !== null) return pendingPagedRestoreOffset
+    if (resizeAnchorOffset !== null) return resizeAnchorOffset
     if (!pagedTrack.value) return current.start_offset
     const g = pagedGeometry.value
     if (g.colStride <= 0 || currentSpread.value <= 0) return current.start_offset
@@ -1779,6 +2008,9 @@ function visibleOffset() {
     }
     return current.start_offset + first
   }
+  if (!isPaged.value && resizeAnchorOffset !== null && performance.now() < suppressScrollCaptureUntil) {
+    return resizeAnchorOffset
+  }
   const viewportTop = region.getBoundingClientRect().top
   if (prose.value.getBoundingClientRect().top >= viewportTop) return current.start_offset
   const measure = measureCharacters()
@@ -1797,6 +2029,8 @@ function visibleOffset() {
 function scrollToOffset(offset: number) {
   const region = scrollRegion.value
   if (!region || !props.page || offset < props.page.start_offset) return false
+  resizeAnchorOffset = null
+  clearLayoutSettleTimers()
   if (isPaged.value) {
     const clampedRel = Math.min(
       Math.max(0, offset - props.page.start_offset),
@@ -1814,7 +2048,7 @@ function scrollToOffset(offset: number) {
   scrollVisibleOffset.value = offset // 概览打开期间阅读页可能隐藏，仍要记录已加载的续读码点。
   const bounds = measureCharacters()?.(offset - props.page.start_offset)
   if (!bounds) return false
-  setScroll(region.scrollTop + bounds.top - region.getBoundingClientRect().top)
+  setScroll(Math.max(0, Math.round(region.scrollTop + bounds.top - region.getBoundingClientRect().top)))
   return true
 }
 
@@ -2854,7 +3088,7 @@ defineExpose({
       </div>
 
       <!-- 手机端自定义选区起止水滴手柄（完全绕开 iOS 系统拷贝/查询/翻译黑条） -->
-      <template v-if="mobile && mobileSelectionHandles && selectionRange && !popoverTarget && !annotationPopoverTarget">
+      <template v-if="mobile && mobileSelectionHandles && selectionRange && !selectionMarkApplied && !popoverTarget && !annotationPopoverTarget">
         <div
           class="mobile-sel-handle is-start"
           :class="{ 'is-dragging': draggingHandle === 'start' }"
@@ -2895,7 +3129,7 @@ defineExpose({
         </div>
       </template>
 
-      <!-- 唯一统一选区浮动操作栏（松手后浮现；短选区高频外露查词/百科/AI语境/批注，长选区优先无遮罩带入右侧研究） -->
+      <!-- 唯一统一选区浮动操作栏（双层整洁卡片：上排功能按钮整齐对齐，下排提供直线/波浪线切换与 5 色高亮/划线） -->
       <div
         v-if="selectionRange && selectionAnchorVisible && !popoverTarget && !annotationPopoverTarget && !isPointerSelecting && !isTouchSelecting"
         class="selection-toolbar"
@@ -2906,191 +3140,164 @@ defineExpose({
         @touchstart.stop="markToolbarInteraction"
         @pointerdown.stop="markToolbarInteraction"
       >
-        <template v-if="canQuickLookupSelection">
-          <button
-            type="button"
-            class="sel-tool-btn is-primary"
-            title="查询本机离线中文词典（整词优先，Cmd/Ctrl + D）"
-            @pointerdown.prevent
-            @click="openSelectionPopover('dict')"
-          >
-            <BookOpen aria-hidden="true" />查词
-          </button>
-          <span class="sel-tool-sep" aria-hidden="true" />
+        <div class="sel-tool-actions" :class="{ 'is-long': !canQuickLookupSelection }">
           <button
             type="button"
             class="sel-tool-btn"
-            title="查免 Key 权威百科摘要、本书设定与原典（零 Token，Cmd/Ctrl + Shift + D）"
+            :class="{ 'is-primary': copiedSelection }"
+            title="复制选中原文"
             @pointerdown.prevent
-            @click="openSelectionPopover('wiki')"
+            @click="copySelection"
           >
-            <Globe aria-hidden="true" />百科
+            <Check v-if="copiedSelection" aria-hidden="true" />
+            <Copy v-else aria-hidden="true" />
+            <span>{{ copiedSelection ? '已复制' : '复制' }}</span>
           </button>
-          <span class="sel-tool-sep" aria-hidden="true" />
-          <button
-            type="button"
-            class="sel-tool-btn"
-            title="结合当前段落前后语境进行 AI 凝练点拨"
-            @pointerdown.prevent
-            @click="openSelectionPopover('ai')"
-          >
-            <Sparkles aria-hidden="true" />AI 语境
-          </button>
-          <span class="sel-tool-sep" aria-hidden="true" />
-          <div class="sel-color-dots" role="group" aria-label="一键语义高亮">
-            <button
-              v-for="opt in ANNOTATION_COLORS"
-              :key="opt.value"
-              type="button"
-              class="sel-color-dot-btn"
-              :data-ann-color="opt.value"
-              :title="`一键高亮 · ${opt.label}`"
-              :aria-label="`一键高亮 · ${opt.label}`"
-              :disabled="quickHighlightBusy"
-              @pointerdown.prevent
-              @click="quickHighlightSelection(opt.value)"
-            />
-          </div>
-          <button
-            type="button"
-            class="sel-tool-btn"
-            title="就地打开气泡添加高亮或个人批注"
-            @pointerdown.prevent
-            @click="annotateSelection"
-          >
-            <Highlighter aria-hidden="true" />批注
-          </button>
-          <span class="sel-tool-sep" aria-hidden="true" />
-          <div class="sel-tool-more-wrap">
-            <button
-              type="button"
-              class="sel-tool-btn is-icon"
-              :class="{ active: showMoreActions }"
-              :aria-expanded="showMoreActions"
-              title="更多操作（片段解读、带入研究）"
-              aria-label="更多操作"
-              @pointerdown.prevent
-              @click="showMoreActions = !showMoreActions"
-            >
-              <MoreHorizontal aria-hidden="true" />
-            </button>
-            <div v-if="showMoreActions" class="sel-more-menu" role="menu">
-              <div class="sel-more-meta tabular">已选 {{ selectionLength }} 字</div>
-              <button
-                type="button"
-                class="sel-more-item"
-                role="menuitem"
-                :disabled="selectionTooLong"
-                @pointerdown.prevent
-                @click="analyzeSelection"
-              >
-                <Sparkles aria-hidden="true" />片段解读
-              </button>
-              <button
-                type="button"
-                class="sel-more-item"
-                role="menuitem"
-                @pointerdown.prevent
-                @click="attachSelectionToResearch"
-              >
-                <MessageSquarePlus aria-hidden="true" />带入研究
-              </button>
-            </div>
-          </div>
-        </template>
 
-        <template v-else>
-          <button
-            type="button"
-            class="sel-tool-btn is-primary"
-            title="无遮罩送入右侧 AI 研究侧栏附带提问，不离开当前正文"
-            @pointerdown.prevent
-            @click="attachSelectionToResearch"
-          >
-            <MessageSquarePlus aria-hidden="true" />带入研究
-          </button>
-          <span class="sel-tool-sep" aria-hidden="true" />
-          <div class="sel-color-dots" role="group" aria-label="一键语义高亮">
-            <button
-              v-for="opt in ANNOTATION_COLORS"
-              :key="opt.value"
-              type="button"
-              class="sel-color-dot-btn"
-              :data-ann-color="opt.value"
-              :title="`一键高亮 · ${opt.label}`"
-              :aria-label="`一键高亮 · ${opt.label}`"
-              :disabled="quickHighlightBusy"
-              @pointerdown.prevent
-              @click="quickHighlightSelection(opt.value)"
-            />
-          </div>
-          <button
-            type="button"
-            class="sel-tool-btn"
-            title="就地打开气泡添加高亮或个人批注"
-            @pointerdown.prevent
-            @click="annotateSelection"
-          >
-            <Highlighter aria-hidden="true" />批注
-          </button>
-          <span class="sel-tool-sep" aria-hidden="true" />
-          <div class="sel-tool-more-wrap">
+          <template v-if="canQuickLookupSelection">
             <button
               type="button"
-              class="sel-tool-btn is-icon"
-              :class="{ active: showMoreActions }"
-              :aria-expanded="showMoreActions"
-              title="更多操作（独立片段解读卡）"
-              aria-label="更多操作"
+              class="sel-tool-btn is-primary"
+              title="查询本机离线中文词典（整词优先，Cmd/Ctrl + D）"
               @pointerdown.prevent
-              @click="showMoreActions = !showMoreActions"
+              @click="openSelectionPopover('dict')"
             >
-              <MoreHorizontal aria-hidden="true" />
+              <BookOpen aria-hidden="true" /><span>查词</span>
             </button>
-            <div v-if="showMoreActions" class="sel-more-menu" role="menu">
-              <div class="sel-more-meta tabular">已选 {{ selectionLength }} 字</div>
+            <button
+              type="button"
+              class="sel-tool-btn"
+              title="查免 Key 权威百科摘要、本书设定与原典（零 Token，Cmd/Ctrl + Shift + D）"
+              @pointerdown.prevent
+              @click="openSelectionPopover('wiki')"
+            >
+              <Globe aria-hidden="true" /><span>百科</span>
+            </button>
+            <button
+              type="button"
+              class="sel-tool-btn"
+              title="结合当前段落前后语境进行 AI 凝练点拨"
+              @pointerdown.prevent
+              @click="openSelectionPopover('ai')"
+            >
+              <Sparkles aria-hidden="true" /><span>AI 语境</span>
+            </button>
+            <button
+              type="button"
+              class="sel-tool-btn"
+              title="就地打开气泡添加划线或个人批注"
+              @pointerdown.prevent
+              @click="annotateSelection"
+            >
+              <Highlighter aria-hidden="true" /><span>批注</span>
+            </button>
+            <div class="sel-tool-more-wrap">
               <button
                 type="button"
-                class="sel-more-item"
-                role="menuitem"
-                :disabled="selectionTooLong"
-                :title="selectionTooLong ? `单段精细解读上限为 ${MAX_PASSAGE_SELECTION} 字` : '打开独立片段解读与证据复核弹窗'"
+                class="sel-tool-btn"
+                :class="{ active: showMoreActions }"
+                :aria-expanded="showMoreActions"
+                title="更多操作（片段解读、带入研究）"
+                aria-label="更多操作"
                 @pointerdown.prevent
-                @click="analyzeSelection"
+                @click="showMoreActions = !showMoreActions"
               >
-                <Sparkles aria-hidden="true" />{{ selectionTooLong ? `超 ${MAX_PASSAGE_SELECTION} 字` : '独立片段解读' }}
+                <MoreHorizontal aria-hidden="true" /><span>更多</span>
               </button>
+              <div v-if="showMoreActions" class="sel-more-menu" role="menu">
+                <div class="sel-more-meta tabular">已选 {{ selectionLength }} 字</div>
+                <button
+                  type="button"
+                  class="sel-more-item"
+                  role="menuitem"
+                  :disabled="selectionTooLong"
+                  @pointerdown.prevent
+                  @click="analyzeSelection"
+                >
+                  <Sparkles aria-hidden="true" />片段解读
+                </button>
+                <button
+                  type="button"
+                  class="sel-more-item"
+                  role="menuitem"
+                  @pointerdown.prevent
+                  @click="attachSelectionToResearch"
+                >
+                  <MessageSquarePlus aria-hidden="true" />带入研究
+                </button>
+              </div>
             </div>
+          </template>
+
+          <template v-else>
+            <button
+              type="button"
+              class="sel-tool-btn is-primary"
+              title="无遮罩送入右侧 AI 研究侧栏附带提问，不离开当前正文"
+              @pointerdown.prevent
+              @click="attachSelectionToResearch"
+            >
+              <MessageSquarePlus aria-hidden="true" /><span>带入研究</span>
+            </button>
+            <button
+              type="button"
+              class="sel-tool-btn"
+              title="就地打开气泡添加划线或个人批注"
+              @pointerdown.prevent
+              @click="annotateSelection"
+            >
+              <Highlighter aria-hidden="true" /><span>批注</span>
+            </button>
+            <button
+              type="button"
+              class="sel-tool-btn"
+              :disabled="selectionTooLong"
+              :title="selectionTooLong ? `单段精细解读上限为 ${MAX_PASSAGE_SELECTION} 字` : '打开独立片段解读与证据复核弹窗'"
+              @pointerdown.prevent
+              @click="analyzeSelection"
+            >
+              <Sparkles aria-hidden="true" /><span>{{ selectionTooLong ? `超 ${MAX_PASSAGE_SELECTION} 字` : '片段解读' }}</span>
+            </button>
+          </template>
+        </div>
+
+        <div class="sel-tool-mark-row">
+          <MarkStylePicker
+            compact
+            :color="currentSelectionAnnotation?.color ?? activeMarkColor"
+            :style-mode="currentSelectionAnnotation?.style ?? activeMarkStyle"
+            :disabled="quickHighlightBusy"
+            @select-style="handleToolbarSelectStyle"
+            @select-color="handleToolbarSelectColor"
+          />
+          <div style="display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0;">
+            <button
+              v-if="currentSelectionAnnotation"
+              type="button"
+              class="sel-tool-remove-btn"
+              title="移除此划线"
+              aria-label="移除此划线"
+              :disabled="quickHighlightBusy"
+              @pointerdown.prevent
+              @click="removeSelectionMark"
+            >
+              <Trash2 aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="sel-tool-close-btn"
+              title="关闭并取消选中"
+              aria-label="关闭划词操作栏"
+              @pointerdown.prevent
+              @click="clearSelectionAndPopover"
+            >
+              <X aria-hidden="true" />
+            </button>
           </div>
-          <span class="sel-tool-count tabular">{{ selectionLength }} 字</span>
-        </template>
-        <span class="sel-tool-sep" aria-hidden="true" />
-        <button
-          type="button"
-          class="sel-tool-btn"
-          :class="{ 'is-primary': copiedSelection }"
-          title="复制选中原文"
-          @pointerdown.prevent
-          @click="copySelection"
-        >
-          <Check v-if="copiedSelection" aria-hidden="true" />
-          <Copy v-else aria-hidden="true" />
-          {{ copiedSelection ? '已复制' : '复制' }}
-        </button>
-        <span class="sel-tool-sep" aria-hidden="true" />
-        <button
-          type="button"
-          class="sel-tool-btn is-icon"
-          title="关闭并取消选中"
-          aria-label="关闭划词操作栏"
-          @pointerdown.prevent
-          @click="clearSelectionAndPopover"
-        >
-          <X aria-hidden="true" />
-        </button>
+        </div>
       </div>
 
-      <!-- 行内半透明批注与语义高亮气泡（位于正文容器之外，严守 INV-02 零码点偏移） -->
+      <!-- 行内半透明批注与划线气泡（位于正文容器之外，严守 INV-02 零码点偏移） -->
       <ReaderAnnotationPopover
         v-if="book && annotationPopoverTarget"
         :document-id="book.document_id"
@@ -3098,6 +3305,7 @@ defineExpose({
         :existing="annotationPopoverTarget.existing"
         :anchor="annotationPopoverTarget.anchor"
         :initial-color="annotationPopoverTarget.initialColor"
+        :initial-style="annotationPopoverTarget.initialStyle"
         :chapter-title="chapterAt(catalog, annotationPopoverTarget.selection.start_offset)?.title"
         @close="annotationPopoverTarget = null"
         @changed="list => emit('annotationsChanged', list)"

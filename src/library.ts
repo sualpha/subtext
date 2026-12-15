@@ -1,5 +1,4 @@
-import { invoke, isTauriDesktop } from './utils/transport'
-import { markdownQuote, shareCompanionMarkdown } from './utils/companionExport'
+import { invoke } from './utils/transport'
 
 export interface Book {
   document_id: string
@@ -93,27 +92,42 @@ export interface Bookmark extends QuotedRange {
   created_at: string
 }
 
-export type AnnotationColor = 'jade' | 'amber' | 'azure' | 'rose'
+export type AnnotationColor = 'rose' | 'amber' | 'jade' | 'azure' | 'violet'
+export type AnnotationStyle = 'highlight' | 'underline' | 'wave'
 
 export const ANNOTATION_COLORS: {
   value: AnnotationColor
   label: string
-  shortLabel: string
 }[] = [
-  { value: 'jade', label: '人物线索 / 伏笔', shortLabel: '人物·伏笔' },
-  { value: 'amber', label: '核心论点 / 金句', shortLabel: '核心·金句' },
-  { value: 'azure', label: '修辞细节 / 意象', shortLabel: '修辞·意象' },
-  { value: 'rose', label: '存疑 / 待考据', shortLabel: '存疑·考据' },
+  { value: 'rose', label: '红色' },
+  { value: 'amber', label: '橙色' },
+  { value: 'jade', label: '绿色' },
+  { value: 'azure', label: '蓝色' },
+  { value: 'violet', label: '紫色' },
+]
+
+export const ANNOTATION_STYLES: {
+  value: AnnotationStyle
+  label: string
+}[] = [
+  { value: 'highlight', label: '高亮' },
+  { value: 'underline', label: '直线' },
+  { value: 'wave', label: '波浪线' },
 ]
 
 export function annotationColorMeta(color?: string) {
-  return ANNOTATION_COLORS.find(item => item.value === color) ?? ANNOTATION_COLORS[0]!
+  return ANNOTATION_COLORS.find(item => item.value === color) ?? ANNOTATION_COLORS[2]!
+}
+
+export function annotationStyleMeta(style?: string) {
+  return ANNOTATION_STYLES.find(item => item.value === style) ?? ANNOTATION_STYLES[0]!
 }
 
 export interface ReadingAnnotation extends TextRange {
   quote: string | null
   body: string
   color: AnnotationColor
+  style?: AnnotationStyle
   updated_at: string
 }
 
@@ -163,27 +177,14 @@ export const saveReadingAnnotation = (
   selection: QuotedRange,
   body: string,
   color: AnnotationColor = 'jade',
+  style: AnnotationStyle = 'highlight',
 ) => {
   const { quote, ...range } = selection
-  return invoke<ReadingAnnotation[]>('save_reading_annotation', { documentId, range, quote, body, color })
+  return invoke<ReadingAnnotation[]>('save_reading_annotation', { documentId, range, quote, body, color, style })
 }
 
 export const removeReadingAnnotation = (documentId: string, { start_offset, end_offset }: TextRange) =>
   invoke<ReadingAnnotation[]>('remove_reading_annotation', { documentId, range: { start_offset, end_offset } })
-
-export async function exportReadingAnnotations(documentId: string, includeQuotes: boolean) {
-  if (isTauriDesktop()) return invoke<{ filename: string } | null>('export_reading_annotations', { documentId, includeQuotes })
-  const notes = await listReadingAnnotations(documentId)
-  const sections = notes.map((note, index) => [
-    `## 批注 ${index + 1} · ${annotationColorMeta(note.color).label}`,
-    `原文码点 ${note.start_offset}–${note.end_offset}`,
-    includeQuotes && note.quote ? markdownQuote(note.quote) : '',
-    note.body,
-  ].filter(Boolean).join('\n\n'))
-  return shareCompanionMarkdown(`Subtext-批注-${documentId.slice(0, 8)}`, [
-    '# 阅读批注', `原文快照 ${documentId}`, ...sections,
-  ].join('\n\n'))
-}
 
 export function documentFormatName(format: Book['format']): string {
   return { txt: 'TXT', epub: 'EPUB', markdown: 'Markdown' }[format]

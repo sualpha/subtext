@@ -156,17 +156,20 @@ class ReadingStateTests(unittest.TestCase):
         self.assertEqual(migrated_prefs["paragraph_spacing"], 0.4)
         self.assertEqual(migrated_prefs["letter_spacing"], 0.015)
 
-        # 保存多色语义高亮与原地切色
-        saved, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="伏笔一", color="amber")
+        # 保存 5 色与 3 种样式（默认高亮 / 直线 / 波浪线）并原地切换
+        saved, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="批注一", color="amber")
         self.assertEqual(saved["color"], "amber")
-        recolored, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="伏笔一", color="rose")
-        self.assertEqual(recolored["color"], "rose")
-        self.assertEqual(self.call("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="伏笔一", color="neon")["status"], "failure")
-
-        dest = self.root / "语义导出.md"
-        self.data("export_annotations", path=str(dest), include_quotes=True)
-        md = dest.read_text(encoding="utf-8")
-        self.assertIn("语义标记 · 存疑 / 待考据", md)
+        self.assertEqual(saved["style"], "highlight")
+        recolored, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="批注一", color="violet", style="wave")
+        self.assertEqual(recolored["color"], "violet")
+        self.assertEqual(recolored["style"], "wave")
+        underlined, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="批注一", color="rose", style="underline")
+        self.assertEqual(underlined["color"], "rose")
+        self.assertEqual(underlined["style"], "underline")
+        back_to_hl, = self.data("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="批注一", color="jade", style="highlight")
+        self.assertEqual(back_to_hl["style"], "highlight")
+        self.assertEqual(self.call("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="批注一", color="neon")["status"], "failure")
+        self.assertEqual(self.call("save_annotation", start_offset=1, end_offset=4, quote="😀\n雪", body="批注一", color="rose", style="zigzag")["status"], "failure")
 
     def test_bookmarks_use_exact_code_points_and_are_idempotent(self):
         with ThreadPoolExecutor(max_workers=4) as workers:
@@ -233,58 +236,3 @@ class ReadingStateTests(unittest.TestCase):
         self.assertEqual(self.data("list_annotations"), [{**note, "quote": None}])
         self.assertEqual(self.call("save_annotation", **coords, quote="𠮷😀", body="另一条")["status"], "failure")
         self.assertEqual(self.data("remove_annotation", **coords), [])
-
-    def test_export_orders_annotations_by_source_and_keeps_other_versions_out(self):
-        self.data("save_annotation", start_offset=0, end_offset=4, quote="𠮷😀\n雪",
-                  body="第一条 <em>个人笔记</em>\n[普通文本](https://example.invalid)")
-        self.data("save_annotation", start_offset=5, end_offset=7, quote="了，", body="")
-        other_version = self.import_text("新版内容。")
-        self.data("save_annotation", document_id=other_version, start_offset=0, end_offset=2,
-                  quote="新版", body="其他版本批注")
-        with closing(corpus.open_library(self.library)) as db, db:
-            db.execute("INSERT INTO document_chapters VALUES (?, 0, ?, 1)", (self.document_id, "第一回 雪夜"))
-        destination = self.root / "雪夜 批注.md"
-        self.assertEqual(self.data("export_annotations", path=str(destination), include_quotes=True),
-                         {"filename": destination.name})
-        markdown = destination.read_text(encoding="utf-8")
-        self.assertIn(self.document_id, markdown)
-        self.assertIn(corpus.sha256(self.text.encode("utf-8")), markdown)
-        self.assertIn("第一回 雪夜", markdown)
-        self.assertIn("### 个人批注", markdown)
-        self.assertIn("### 原文引文", markdown)
-        self.assertIn("> 𠮷😀\n> 雪", markdown)
-        self.assertIn("仅保存高亮。", markdown)
-        self.assertIn("&lt;em&gt;个人笔记&lt;/em&gt;", markdown)
-        self.assertIn(r"\[普通文本\]\(", markdown)
-        self.assertNotIn("其他版本批注", markdown)
-        self.assertLess(markdown.index("[0, 4)"), markdown.index("[5, 7)"))
-
-        self.data("export_annotations", path=str(destination), include_quotes=False)
-        note_only = destination.read_text(encoding="utf-8")
-        self.assertIn("本次导出省略引文", note_only)
-        self.assertIn("个人笔记", note_only)
-        self.assertIn("[0, 4)", note_only)
-        self.assertNotIn("𠮷😀", note_only)
-        self.assertNotIn("> 了，", note_only)
-
-    def test_export_marks_changed_anchor_and_failed_requests_do_not_touch_destination(self):
-        destination = self.root / "待导出.markdown"
-        destination.write_text("已有内容", encoding="utf-8")
-        options = {"path": str(destination), "include_quotes": True}
-        self.assertEqual(self.call("export_annotations", **options)["status"], "failure")
-        self.assertEqual(destination.read_text(encoding="utf-8"), "已有内容")
-        note, = self.data("save_annotation", start_offset=0, end_offset=2, quote="𠮷😀", body="保留个人见解")
-        with closing(corpus.open_library(self.library)) as db, db:
-            db.execute("UPDATE source_documents SET text_hash = 'changed' WHERE document_id = ?", (self.document_id,))
-        self.data("export_annotations", **options)
-        output = destination.read_text(encoding="utf-8")
-        self.assertIn("保留个人见解", output)
-        self.assertIn("原文暂无法校验", output)
-        self.assertIn("批注绑定的 SHA-256 · " + note["snapshot_hash"], output)
-        self.assertNotIn("𠮷😀", output)
-        invalid = self.root / "不可覆盖.txt"
-        invalid.write_text("原有文本", encoding="utf-8")
-        self.assertEqual(self.call("export_annotations", path=str(invalid), include_quotes=True)["status"], "failure")
-        self.assertEqual(invalid.read_text(encoding="utf-8"), "原有文本")
-        self.assertEqual(self.call("export_annotations", path=str(destination), include_quotes="false")["status"], "failure")
-        self.assertEqual(destination.read_text(encoding="utf-8"), output)

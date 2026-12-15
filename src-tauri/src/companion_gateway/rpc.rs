@@ -146,7 +146,7 @@ async fn dispatch(app: &AppHandle, device: Arc<Session>, request: &Request) -> R
         "list_reading_bookmarks" => run!(crate::reading::list_reading_bookmarks(app.clone(), "documentId").await),
         "set_reading_bookmark" => run!(crate::reading::set_reading_bookmark(app.clone(), "documentId", "offset", "present").await),
         "list_reading_annotations" => run!(crate::reading::list_reading_annotations(app.clone(), "documentId").await),
-        "save_reading_annotation" => run!(crate::reading::save_reading_annotation(app.clone(), "documentId", "range", "quote", "body", "color").await),
+        "save_reading_annotation" => run!(crate::reading::save_reading_annotation(app.clone(), "documentId", "range", "quote", "body", "color", "style").await),
         "remove_reading_annotation" => run!(crate::reading::remove_reading_annotation(app.clone(), "documentId", "range").await),
         // 伴读与研究
         "get_quick_lookup_state" => run!(crate::quick_lookup::get_quick_lookup_state(app.clone(), "documentId").await),

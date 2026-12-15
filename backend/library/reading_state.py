@@ -7,8 +7,6 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from markdown_export import MarkdownExportError, chapter_title_at, markdown_quote, markdown_text, write_markdown
-
 
 BOOKMARK_PREVIEW_LENGTH = 48
 MAX_ANNOTATION_SPAN = 6000
@@ -52,13 +50,10 @@ NUMERIC_PREFERENCE_SPECS = {
     "paragraph_spacing": (0.0, 1.5, 2),
     "letter_spacing": (0.0, 0.15, 3),
 }
-ANNOTATION_COLOR_LABELS = {
-    "jade": "人物线索 / 伏笔",
-    "amber": "核心论点 / 金句",
-    "azure": "修辞细节 / 意象",
-    "rose": "存疑 / 待考据",
-}
+ANNOTATION_COLORS = ("rose", "amber", "jade", "azure", "violet")
 DEFAULT_ANNOTATION_COLOR = "jade"
+ANNOTATION_STYLES = ("highlight", "underline", "wave")
+DEFAULT_ANNOTATION_STYLE = "highlight"
 UNSAFE_FONT_CHARS = set(';\n\r\0{}\\"\'<>')
 
 
@@ -110,6 +105,7 @@ def prepare_tables(db):
             quote_hash TEXT NOT NULL,
             body TEXT NOT NULL,
             color TEXT NOT NULL DEFAULT 'jade',
+            style TEXT NOT NULL DEFAULT 'highlight',
             updated_at TEXT NOT NULL,
             PRIMARY KEY (document_id, start_offset, end_offset)
         );
@@ -131,6 +127,8 @@ def prepare_tables(db):
     ann_cols = {r[1] for r in db.execute("PRAGMA table_info(reading_annotations)").fetchall()}
     if "color" not in ann_cols:
         db.execute("ALTER TABLE reading_annotations ADD COLUMN color TEXT NOT NULL DEFAULT 'jade'")
+    if "style" not in ann_cols:
+        db.execute("ALTER TABLE reading_annotations ADD COLUMN style TEXT NOT NULL DEFAULT 'highlight'")
     pref_cols = {r[1] for r in db.execute("PRAGMA table_info(reading_preferences)").fetchall()}
     if "font_family" not in pref_cols:
         db.execute("ALTER TABLE reading_preferences ADD COLUMN font_family TEXT NOT NULL DEFAULT 'songti'")
@@ -160,7 +158,7 @@ def hash_quote(quote):
 
 def list_annotations(db, document_id):
     rows = db.execute("""
-        SELECT a.start_offset, a.end_offset, a.body, a.color, a.updated_at, a.quote_hash, a.snapshot_hash,
+        SELECT a.start_offset, a.end_offset, a.body, a.color, a.style, a.updated_at, a.quote_hash, a.snapshot_hash,
             CASE WHEN a.snapshot_hash = d.text_hash AND a.end_offset <= d.char_count
                 THEN substr(d.normalized_text, a.start_offset + 1, a.end_offset - a.start_offset) END AS quote
         FROM reading_annotations a JOIN source_documents d USING (document_id)
@@ -172,52 +170,13 @@ def list_annotations(db, document_id):
         item = dict(row)
         expected_hash = item.pop("quote_hash")
         raw_color = item.get("color")
-        item["color"] = raw_color if raw_color in ANNOTATION_COLOR_LABELS else DEFAULT_ANNOTATION_COLOR
+        item["color"] = raw_color if raw_color in ANNOTATION_COLORS else DEFAULT_ANNOTATION_COLOR
+        raw_style = item.get("style")
+        item["style"] = raw_style if raw_style in ANNOTATION_STYLES else DEFAULT_ANNOTATION_STYLE
         if item["quote"] is not None and hash_quote(item["quote"]) != expected_hash:
             item["quote"] = None
         annotations.append(item)
     return annotations
-
-
-def render_annotations_markdown(db, document_id, source, include_quotes):
-    if type(include_quotes) is not bool:
-        raise ReadingStateError("批注导出选项无效。")
-    annotations = sorted(list_annotations(db, document_id), key=lambda row: (row["start_offset"], row["end_offset"]))
-    if not annotations:
-        raise ReadingStateError("当前版本没有可导出的批注。")
-
-    title = markdown_text(" ".join(source["title"].splitlines()))
-    filename = markdown_text(" ".join(source["filename"].splitlines()))
-    quote_mode = "包含通过校验的引文" if include_quotes else "本次导出省略引文"
-    lines = [
-        "# Subtext 个人批注", "",
-        f"- 作品 · {title}",
-        f"- 本地版本文件 · {filename}",
-        f"- 原文快照 ID · {markdown_text(document_id)}",
-        f"- 原文快照 SHA-256 · {markdown_text(source['text_hash'])}",
-        f"- 原文引文 · {quote_mode}",
-    ]
-    for index, annotation in enumerate(annotations, start=1):
-        start, end = annotation["start_offset"], annotation["end_offset"]
-        quote = annotation["quote"]
-        lines.extend([
-            "", f"## 批注 {index}", "",
-            f"- 原文范围 · [{start}, {end})（Unicode 码点）",
-            f"- 语义标记 · {ANNOTATION_COLOR_LABELS.get(annotation.get('color'), ANNOTATION_COLOR_LABELS[DEFAULT_ANNOTATION_COLOR])}",
-            f"- 更新时间（UTC） · {annotation['updated_at']}",
-        ])
-        if annotation["snapshot_hash"] != source["text_hash"]:
-            lines.append(f"- 批注绑定的 SHA-256 · {markdown_text(annotation['snapshot_hash'])}")
-        if quote is not None:
-            chapter = chapter_title_at(db, document_id, start)
-            if chapter:
-                lines.append(f"- 起点最近目录项 · {markdown_text(chapter)}")
-        lines.extend(["", "### 个人批注", "", markdown_text(annotation["body"]) or "仅保存高亮。"])
-        if quote is None:
-            lines.extend(["", "### 原文引文", "", "原文暂无法校验。"])
-        elif include_quotes:
-            lines.extend(["", "### 原文引文", "", *markdown_quote(quote)])
-    return "\n".join(lines) + "\n"
 
 
 def update_annotations(db, request, scope, char_count):
@@ -236,8 +195,11 @@ def update_annotations(db, request, scope, char_count):
         if not isinstance(body, str) or len(body) > MAX_ANNOTATION_LENGTH or "\0" in body:
             raise ReadingStateError(f"批注最多可填写 {MAX_ANNOTATION_LENGTH} 个字符。")
         color = request.get("color", DEFAULT_ANNOTATION_COLOR)
-        if not isinstance(color, str) or color not in ANNOTATION_COLOR_LABELS:
-            raise ReadingStateError("批注语义颜色无效。")
+        if not isinstance(color, str) or color not in ANNOTATION_COLORS:
+            raise ReadingStateError("划线颜色无效。")
+        style = request.get("style", DEFAULT_ANNOTATION_STYLE)
+        if not isinstance(style, str) or style not in ANNOTATION_STYLES:
+            raise ReadingStateError("划线样式无效。")
         if end - start > MAX_ANNOTATION_SPAN:
             raise ReadingStateError("请选择一页正文以内的批注范围。")
         quote = db.execute("""
@@ -248,19 +210,22 @@ def update_annotations(db, request, scope, char_count):
         updated_at = datetime.now(timezone.utc).isoformat()
         result = db.execute("""
             INSERT INTO reading_annotations
-                (document_id, snapshot_hash, start_offset, end_offset, quote_hash, body, color, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (document_id, snapshot_hash, start_offset, end_offset, quote_hash, body, color, style, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (document_id, start_offset, end_offset) DO UPDATE SET
                 body = excluded.body,
                 color = excluded.color,
+                style = excluded.style,
                 updated_at = CASE
-                    WHEN reading_annotations.body = excluded.body AND reading_annotations.color = excluded.color
+                    WHEN reading_annotations.body = excluded.body
+                        AND reading_annotations.color = excluded.color
+                        AND reading_annotations.style = excluded.style
                     THEN reading_annotations.updated_at
                     ELSE excluded.updated_at
                 END
             WHERE reading_annotations.snapshot_hash = excluded.snapshot_hash
                 AND reading_annotations.quote_hash = excluded.quote_hash
-        """, (document_id, snapshot_hash, start, end, hash_quote(quote), body.strip(), color, updated_at))
+        """, (document_id, snapshot_hash, start, end, hash_quote(quote), body.strip(), color, style, updated_at))
         if not result.rowcount:
             raise ReadingStateError("已有批注的原文校验失败。请先检查该批注。")
     return list_annotations(db, document_id)
@@ -369,8 +334,6 @@ def dispatch(db, request):
 
     scope = (document_id, source["text_hash"])
     char_count = source["char_count"]
-    if command == "export_annotations":
-        return render_annotations_markdown(db, document_id, source, request["include_quotes"])
     if command == "list_annotations":
         return list_annotations(db, document_id)
     if command in ("save_annotation", "remove_annotation"):
@@ -422,19 +385,14 @@ def dispatch(db, request):
 def main():
     try:
         request = json.loads(sys.stdin.buffer.read())
-        export = request["command"] == "export_annotations"
         uri = Path(sys.argv[1]).resolve().as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=30)) as db:
             db.row_factory = sqlite3.Row
             prepare_tables(db)
             with db:
-                if export:
-                    db.execute("BEGIN")
                 data = dispatch(db, request)
-        if export:
-            data = write_markdown(Path(request["path"]), data)
         response = {"status": "success", "data": data}
-    except (ReadingStateError, MarkdownExportError) as error:
+    except ReadingStateError as error:
         response = {"status": "failure", "error": str(error)}
     except (OSError, sqlite3.Error):
         response = {"status": "failure", "error": "无法访问本地阅读记录，请检查磁盘空间和权限后重试。"}

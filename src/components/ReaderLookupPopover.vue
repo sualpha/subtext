@@ -288,9 +288,6 @@ async function loadTarget() {
     localLoading.value = false
 
     if (initialTab === 'wiki' && !encyclopediaCards.value.length) {
-      const state = await getQuickLookupState(props.documentId).catch(() => null)
-      if (seq !== loadSeq) return
-      lookupState.value = state
       await requestSingleChannel('encyclopedia', false)
     } else if (initialTab === 'ai' && !aiSummary.value) {
       const state = await getQuickLookupState(props.documentId).catch(() => null)
@@ -309,23 +306,21 @@ async function loadTarget() {
 async function requestSingleChannel(kind: 'encyclopedia' | 'ai', forceRefresh = false) {
   if (props.target.kind !== 'selection') return
   actionError.value = ''
-  const st = await ensureStateLoaded()
-  if (!st) return
 
   if (kind === 'encyclopedia') {
-    if (!st.settings.allow_encyclopedia) {
-      pendingConfirmKind.value = 'encyclopedia'
-      return
-    }
+    // 用户显式点击「百科」按钮即代表本轮授权联网查询免 Key 公开百科，直接检索，不再二次弹窗打断
     await launchContextual({
       fetchEncyclopedia: true,
       runAiSummary: false,
       forceRefresh,
-      confirmEncyclopedia: false,
+      confirmEncyclopedia: true,
       confirmAi: false,
     })
     return
   }
+
+  const st = await ensureStateLoaded()
+  if (!st) return
 
   // AI 语境分析完全独立于百科，按自身模型配置与端点授权校验
   if (!st.engine.ready) {
@@ -351,6 +346,17 @@ async function confirmAndRun() {
   pendingConfirmKind.value = null
   const wantEnc = kind === 'encyclopedia'
   const wantAi = kind === 'ai'
+  if (lookupState.value) {
+    lookupState.value = {
+      ...lookupState.value,
+      settings: {
+        ...lookupState.value.settings,
+        allow_encyclopedia: wantEnc ? true : lookupState.value.settings.allow_encyclopedia,
+        allow_ai_summary: wantAi ? true : lookupState.value.settings.allow_ai_summary,
+      },
+      needs_reconfirm: wantAi ? false : lookupState.value.needs_reconfirm,
+    }
+  }
   await launchContextual({
     fetchEncyclopedia: wantEnc,
     runAiSummary: wantAi,
@@ -358,7 +364,6 @@ async function confirmAndRun() {
     confirmEncyclopedia: wantEnc,
     confirmAi: wantAi,
   })
-  lookupState.value = await getQuickLookupState(props.documentId).catch(() => lookupState.value)
 }
 
 async function launchContextual(opts: {
@@ -499,6 +504,10 @@ function applyLookupResult(result: LookupFinished) {
     if (data.ai_error) aiError.value = data.ai_error
     if (data.needs_encyclopedia_confirm) pendingConfirmKind.value = 'encyclopedia'
     else if (data.needs_ai_confirm) pendingConfirmKind.value = 'ai'
+    else {
+      // 后台任务落盘完成后再刷新授权状态，避免在 Python 尚未写入时读回旧的未授权缓存
+      void getQuickLookupState(props.documentId).then(st => { lookupState.value = st }).catch(() => {})
+    }
   }
 }
 

@@ -3,6 +3,7 @@ import {
   ArrowLeftRight, BookOpen, Highlighter, Maximize2, PanelBottomOpen, Smartphone, X,
 } from '@lucide/vue'
 import { onBeforeUnmount, onMounted } from 'vue'
+import { supportsOrientationLock } from '../utils/orientationLock'
 
 const emit = defineEmits<{
   close: []
@@ -23,7 +24,7 @@ const tips = [
   {
     icon: Highlighter,
     title: '长按划词查字典、复制与批注',
-    body: '长按正文中的字词直接触发专属蓝底选中（彻底告别系统黑条），可顺手拖动或微调起止蓝色水滴手柄；松手后底部浮现「查词 · 百科 · AI 语境 · 四色高亮 · 批注 · 复制」操作条。',
+    body: '长按正文中的字词直接触发专属蓝底选中（彻底告别系统黑条），可顺手拖动或微调起止蓝色水滴手柄；松手后底部浮现操作栏，上排「复制 · 查词 · 百科 · AI 语境 · 批注」，下排支持直线、波浪线与五色高亮。',
   },
   {
     icon: Maximize2,
@@ -32,8 +33,10 @@ const tips = [
   },
   {
     icon: Smartphone,
-    title: '屏幕旋转锁定与离线续读',
-    body: '可在「阅读设置」里切换方向锁定（iPhone 因系统限制请从右上角下滑控制中心开启方向锁定）。已打开的页面会自动离线缓存，断网也能继续读。',
+    title: supportsOrientationLock() ? '屏幕旋转锁定与离线续读' : '方向锁定与离线续读',
+    body: supportsOrientationLock()
+      ? '可在「阅读设置」里切换方向锁定。已打开的页面会自动离线缓存，断网也能继续读。'
+      : '如需锁定竖屏，请从屏幕右上角下滑打开系统「控制中心」开启竖排方向锁定。已打开的页面会自动离线缓存，断网也能继续读。',
   },
 ]
 

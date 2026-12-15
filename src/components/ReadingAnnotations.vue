@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { BookMarked, Download, Trash2 } from '@lucide/vue'
+import { BookMarked, Trash2 } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import {
-  ANNOTATION_COLORS, annotationColorMeta, chapterAt, errorMessage,
-  exportReadingAnnotations, removeReadingAnnotation, saveReadingAnnotation,
-  type AnnotationColor, type Catalog, type QuotedRange, type ReadingAnnotation, type TextRange,
+  ANNOTATION_COLORS, ANNOTATION_STYLES, chapterAt, errorMessage,
+  removeReadingAnnotation, saveReadingAnnotation,
+  type AnnotationColor, type AnnotationStyle, type Catalog, type QuotedRange, type ReadingAnnotation, type TextRange,
 } from '../library'
 import DialogFrame from './DialogFrame.vue'
+import MarkStyleIcon from './MarkStyleIcon.vue'
+import MarkStylePicker from './MarkStylePicker.vue'
 
 const props = defineProps<{
   documentId: string
@@ -27,9 +29,10 @@ const emit = defineEmits<{
 const draft = ref<QuotedRange | null>(props.selection)
 const body = ref('')
 const draftColor = ref<AnnotationColor>('jade')
+const draftStyle = ref<AnnotationStyle>('highlight')
 const filter = ref('')
 const colorFilter = ref<AnnotationColor | 'all'>('all')
-const includeQuotes = ref(true)
+const styleFilter = ref<AnnotationStyle | 'all'>('all')
 const busy = ref(false)
 const error = ref('')
 const status = ref('')
@@ -46,6 +49,7 @@ const existing = computed(() => {
 watch([draft, existing, () => props.initialBody], () => {
   const base = existing.value?.body ?? ''
   draftColor.value = existing.value?.color ?? 'jade'
+  draftStyle.value = existing.value?.style ?? 'highlight'
   const prefill = props.initialBody?.trim() ?? ''
   if (prefill && draft.value && props.selection && sameRange(draft.value, props.selection)) {
     body.value = base && !base.includes(prefill) ? `${base}\n\n${prefill}` : (base || prefill)
@@ -58,6 +62,7 @@ const filtered = computed(() => {
   const query = filter.value.trim().toLowerCase()
   return props.annotations.filter(item => {
     if (colorFilter.value !== 'all' && (item.color || 'jade') !== colorFilter.value) return false
+    if (styleFilter.value !== 'all' && (item.style || 'highlight') !== styleFilter.value) return false
     return !query || item.body.toLowerCase().includes(query) || item.quote?.toLowerCase().includes(query)
   })
 })
@@ -68,6 +73,7 @@ function edit(item: ReadingAnnotation) {
   status.value = ''
   draft.value = { start_offset: item.start_offset, end_offset: item.end_offset, quote: item.quote }
   draftColor.value = item.color || 'jade'
+  draftStyle.value = item.style || 'highlight'
 }
 
 function jump(item: ReadingAnnotation) {
@@ -85,9 +91,9 @@ async function save() {
   busy.value = true
   error.value = ''
   try {
-    emit('changed', await saveReadingAnnotation(props.documentId, draft.value, text, draftColor.value))
+    emit('changed', await saveReadingAnnotation(props.documentId, draft.value, text, draftColor.value, draftStyle.value))
     draft.value = null
-    status.value = text ? '批注已保存。' : '高亮已保存。'
+    status.value = text ? '批注已保存。' : '标注已保存。'
   } catch (cause) {
     error.value = errorMessage(cause)
   } finally {
@@ -102,22 +108,7 @@ async function remove() {
   try {
     emit('changed', await removeReadingAnnotation(props.documentId, pendingRemoval.value))
     pendingRemoval.value = null
-    status.value = '批注和高亮已移除。'
-  } catch (cause) {
-    error.value = errorMessage(cause)
-  } finally {
-    busy.value = false
-  }
-}
-
-async function exportAll() {
-  if (busy.value || !props.annotations.length) return
-  busy.value = true
-  error.value = ''
-  status.value = ''
-  try {
-    const exported = await exportReadingAnnotations(props.documentId, includeQuotes.value)
-    if (exported) status.value = `已导出至 ${exported.filename}`
+    status.value = '批注和划线已移除。'
   } catch (cause) {
     error.value = errorMessage(cause)
   } finally {
@@ -127,7 +118,7 @@ async function exportAll() {
 </script>
 
 <template>
-  <DialogFrame title="当前版本的批注与语义高亮" :busy wide @close="emit('close')">
+  <DialogFrame title="划线与批注" :busy wide @close="emit('close')">
     <div v-if="loadError" class="callout callout-danger" role="alert">
       <div class="callout-body">{{ loadError }}</div>
       <button class="btn btn-sm btn-secondary" type="button" @click="emit('reload')">重试</button>
@@ -139,24 +130,14 @@ async function exportAll() {
     <form v-if="draft" class="form-grid" @submit.prevent="save">
       <blockquote class="source-blockquote" :data-ann-color="draftColor">{{ draft.quote }}</blockquote>
       <div class="field">
-        <span class="field-label">语义高亮标记</span>
-        <div class="ann-color-picker-row" role="radiogroup" aria-label="选择语义高亮颜色">
-          <button
-            v-for="opt in ANNOTATION_COLORS"
-            :key="opt.value"
-            type="button"
-            role="radio"
-            class="ann-color-chip"
-            :class="{ active: draftColor === opt.value }"
-            :data-ann-color="opt.value"
-            :aria-checked="draftColor === opt.value"
-            :disabled="busy"
-            @click="draftColor = opt.value"
-          >
-            <span class="ann-color-dot" :data-ann-color="opt.value" />
-            <span>{{ opt.label }}</span>
-          </button>
-        </div>
+        <span class="field-label">划线与颜色</span>
+        <MarkStylePicker
+          :color="draftColor"
+          :style-mode="draftStyle"
+          :disabled="busy"
+          @select-style="draftStyle = $event"
+          @select-color="draftColor = $event"
+        />
       </div>
       <div class="field">
         <label class="field-label" for="annotation-text">个人批注（可选）</label>
@@ -191,66 +172,91 @@ async function exportAll() {
         在「原文精读」中划选一段正文即可一键点色高亮或写批注，单击正文划线处也可就地编辑。
       </p>
       <template v-else>
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <button class="btn btn-sm btn-secondary" type="button" :disabled="busy" @click="exportAll">
-              <Download aria-hidden="true" />{{ busy ? '正在导出…' : '导出全部为 Markdown' }}
-            </button>
-            <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; cursor: pointer;">
-              <input v-model="includeQuotes" type="checkbox" class="toggle-input" style="margin: 0;" :disabled="busy" />包含原文引文
-            </label>
-          </div>
+        <div style="display: flex; flex-direction: column; gap: 8px;">
           <input
             v-model="filter"
             class="input"
-            style="width: min(210px, 100%); height: 30px;"
+            style="width: 100%; height: 34px;"
             type="search"
-            placeholder="搜索批注或原文…"
-            aria-label="搜索批注或原文"
+            placeholder="搜索划线原文或批注…"
+            aria-label="搜索划线原文或批注"
             :disabled="busy"
           />
+          <div class="ann-filter-strip" role="group" aria-label="按样式筛选">
+            <button
+              type="button"
+              class="ann-filter-pill"
+              :class="{ active: styleFilter === 'all' && colorFilter === 'all' }"
+              @click="styleFilter = 'all'; colorFilter = 'all'"
+            >
+              全部 ({{ annotations.length }})
+            </button>
+            <button
+              v-for="st in ANNOTATION_STYLES"
+              :key="st.value"
+              type="button"
+              class="ann-filter-pill is-style-pill"
+              :class="{ active: styleFilter === st.value }"
+              :title="`筛选${st.label}`"
+              :aria-label="`筛选${st.label}`"
+              @click="styleFilter = styleFilter === st.value ? 'all' : st.value"
+            >
+              <MarkStyleIcon :style-mode="st.value" />
+              <span>{{ st.label }}</span>
+            </button>
+          </div>
+          <div class="ann-filter-strip" role="group" aria-label="按颜色筛选">
+            <button
+              v-for="opt in ANNOTATION_COLORS"
+              :key="opt.value"
+              type="button"
+              class="ann-filter-pill is-dot-only"
+              :class="{ active: colorFilter === opt.value }"
+              :title="`筛选${opt.label}`"
+              :aria-label="`筛选${opt.label}`"
+              @click="colorFilter = colorFilter === opt.value ? 'all' : opt.value"
+            >
+              <span class="ann-color-dot" :data-ann-color="opt.value" />
+            </button>
+          </div>
         </div>
 
-        <div class="ann-filter-strip" role="tablist" aria-label="按语义色筛选">
-          <button
-            type="button"
-            class="ann-filter-pill"
-            :class="{ active: colorFilter === 'all' }"
-            @click="colorFilter = 'all'"
-          >
-            全部 ({{ annotations.length }})
-          </button>
-          <button
-            v-for="opt in ANNOTATION_COLORS"
-            :key="opt.value"
-            type="button"
-            class="ann-filter-pill"
-            :class="{ active: colorFilter === opt.value }"
-            @click="colorFilter = opt.value"
-          >
-            <span class="ann-color-dot" :data-ann-color="opt.value" />
-            {{ opt.shortLabel }}
-          </button>
-        </div>
-
-        <p v-if="!filtered.length" class="rail-empty">没有匹配的批注。</p>
-        <div v-else style="display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto;">
+        <p v-if="!filtered.length" class="rail-empty">没有匹配的划线或批注。</p>
+        <div v-else style="display: flex; flex-direction: column; gap: 8px; max-height: 380px; overflow-y: auto;">
           <div v-for="item in filtered" :key="`${item.start_offset}-${item.end_offset}`" class="point-card">
-            <p class="point-interpretation" style="white-space: pre-wrap;">{{ item.body || '仅保存高亮' }}</p>
-            <p class="field-help serif">{{ item.quote === null ? '原文暂无法校验' : `「${excerpt(item.quote)}」` }}</p>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-              <span class="ann-tag-badge" :data-ann-color="item.color || 'jade'">
-                <span class="ann-color-dot" :data-ann-color="item.color || 'jade'" />
-                {{ annotationColorMeta(item.color).shortLabel }}
-              </span>
-              <span class="badge badge-neutral" style="margin-right: auto;">{{ chapterAt(catalog, item.start_offset)?.title || '正文' }}</span>
-              <button v-if="item.quote !== null" class="btn btn-sm btn-soft" type="button" :disabled="busy" @click="jump(item)">
-                <BookMarked aria-hidden="true" />跳转
-              </button>
-              <button v-if="item.quote !== null" class="btn btn-sm btn-ghost" type="button" :disabled="busy" @click="edit(item)">编辑</button>
-              <button class="btn btn-sm btn-ghost" type="button" :disabled="busy" @click="pendingRemoval = item; status = ''">
-                <Trash2 aria-hidden="true" />
-              </button>
+            <p v-if="item.body" class="point-interpretation" style="white-space: pre-wrap;">{{ item.body }}</p>
+            <p class="field-help serif" style="line-height: 1.8;">
+              <template v-if="item.quote === null">原文暂无法校验</template>
+              <mark
+                v-else
+                class="annotation-highlight"
+                :data-ann-color="item.color || 'jade'"
+                :data-ann-style="item.style || 'highlight'"
+              >「{{ excerpt(item.quote) }}」</mark>
+            </p>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1;">
+                <span
+                  class="ann-style-badge"
+                  :data-ann-color="item.color || 'jade'"
+                  :title="ANNOTATION_STYLES.find(s => s.value === (item.style || 'highlight'))?.label"
+                >
+                  <MarkStyleIcon :style-mode="item.style || 'highlight'" />
+                </span>
+                <span
+                  class="badge badge-neutral"
+                  style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
+                >{{ chapterAt(catalog, item.start_offset)?.title || '正文' }}</span>
+              </div>
+              <div style="display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; white-space: nowrap;">
+                <button v-if="item.quote !== null" class="btn btn-sm btn-soft" type="button" :disabled="busy" @click="jump(item)">
+                  <BookMarked aria-hidden="true" />跳转
+                </button>
+                <button v-if="item.quote !== null" class="btn btn-sm btn-ghost" type="button" :disabled="busy" @click="edit(item)">编辑</button>
+                <button class="btn btn-sm btn-ghost" type="button" aria-label="删除" :disabled="busy" @click="pendingRemoval = item; status = ''">
+                  <Trash2 aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </div>
         </div>

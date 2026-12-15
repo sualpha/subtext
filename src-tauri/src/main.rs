@@ -76,7 +76,6 @@ fn main() {
             reading::list_reading_annotations,
             reading::save_reading_annotation,
             reading::remove_reading_annotation,
-            reading::export_reading_annotations,
             quick_lookup::ensure_and_list_page_references,
             text_styles::ensure_and_list_page_styles,
             epub_media::ensure_and_list_epub_media,

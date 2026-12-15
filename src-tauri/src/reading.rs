@@ -1,4 +1,3 @@
-use crate::exports::export_markdown;
 use crate::python::bundles::READING;
 use crate::python::call_python;
 use serde::{Deserialize, Serialize};
@@ -181,6 +180,7 @@ pub(crate) async fn save_reading_annotation(
     quote: String,
     body: String,
     color: Option<String>,
+    style: Option<String>,
 ) -> Result<Value, String> {
     let stored = call_python(
         app.clone(),
@@ -193,6 +193,7 @@ pub(crate) async fn save_reading_annotation(
             "quote": quote,
             "body": body,
             "color": color.unwrap_or_else(|| "jade".to_string()),
+            "style": style.unwrap_or_else(|| "highlight".to_string()),
         }),
     )
     .await?;
@@ -217,25 +218,4 @@ pub(crate) async fn remove_reading_annotation(
     .await?;
     crate::companion_gateway::emit_all(&app, "companion-annotations-changed", document_id);
     Ok(stored)
-}
-
-#[tauri::command]
-pub(crate) async fn export_reading_annotations(
-    app: AppHandle,
-    document_id: String,
-    include_quotes: bool,
-) -> Result<Option<Value>, String> {
-    export_markdown(
-        app,
-        "导出当前版本的批注",
-        "批注",
-        &document_id,
-        READING,
-        json!({
-            "command": "export_annotations",
-            "document_id": document_id,
-            "include_quotes": include_quotes,
-        }),
-    )
-    .await
 }

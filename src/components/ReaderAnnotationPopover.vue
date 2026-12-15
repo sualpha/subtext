@@ -2,9 +2,10 @@
 import { Check, Highlighter, MessageSquarePlus, Trash2, X } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  ANNOTATION_COLORS, errorMessage, removeReadingAnnotation, saveReadingAnnotation,
-  type AnnotationColor, type QuotedRange, type ReadingAnnotation,
+  errorMessage, removeReadingAnnotation, saveReadingAnnotation,
+  type AnnotationColor, type AnnotationStyle, type QuotedRange, type ReadingAnnotation,
 } from '../library'
+import MarkStylePicker from './MarkStylePicker.vue'
 import type { PopoverAnchorBox } from './ReaderLookupPopover.vue'
 
 const props = defineProps<{
@@ -14,6 +15,7 @@ const props = defineProps<{
   anchor: PopoverAnchorBox
   chapterTitle?: string
   initialColor?: AnnotationColor
+  initialStyle?: AnnotationStyle
 }>()
 
 const emit = defineEmits<{
@@ -25,15 +27,17 @@ const emit = defineEmits<{
 const popoverEl = ref<HTMLElement | null>(null)
 const textareaEl = ref<HTMLTextAreaElement | null>(null)
 const draftColor = ref<AnnotationColor>(props.existing?.color ?? props.initialColor ?? 'jade')
+const draftStyle = ref<AnnotationStyle>(props.existing?.style ?? props.initialStyle ?? 'highlight')
 const draftBody = ref(props.existing?.body ?? '')
 const busy = ref(false)
 const confirmDelete = ref(false)
 const error = ref('')
 
 watch(
-  () => [props.selection.start_offset, props.selection.end_offset, props.existing?.color, props.existing?.body],
+  () => [props.selection.start_offset, props.selection.end_offset, props.existing?.color, props.existing?.style, props.existing?.body],
   () => {
     draftColor.value = props.existing?.color ?? props.initialColor ?? 'jade'
+    draftStyle.value = props.existing?.style ?? props.initialStyle ?? 'highlight'
     draftBody.value = props.existing?.body ?? ''
     confirmDelete.value = false
     error.value = ''
@@ -67,8 +71,9 @@ const shortQuote = computed(() => {
   return pts.length <= 72 ? props.selection.quote : `${pts.slice(0, 72).join('')}…`
 })
 
-async function pickColor(color: AnnotationColor) {
+async function persistAppearance(color: AnnotationColor, style: AnnotationStyle) {
   draftColor.value = color
+  draftStyle.value = style
   error.value = ''
   if (!props.existing || busy.value) return
   busy.value = true
@@ -78,6 +83,7 @@ async function pickColor(color: AnnotationColor) {
       props.selection,
       draftBody.value.trim(),
       color,
+      style,
     )
     emit('changed', updated)
   } catch (cause) {
@@ -97,6 +103,7 @@ async function saveAndClose() {
       props.selection,
       draftBody.value.trim(),
       draftColor.value,
+      draftStyle.value,
     )
     emit('changed', updated)
     emit('close')
@@ -136,8 +143,11 @@ function handleTextareaKeydown(e: KeyboardEvent) {
   }
 }
 
+let openedAt = 0
+
 function handleOutsidePointerDown(e: PointerEvent) {
   if (busy.value) return
+  if (performance.now() - openedAt < 180) return
   const el = popoverEl.value
   if (el && !el.contains(e.target as Node)) {
     emit('close')
@@ -145,9 +155,10 @@ function handleOutsidePointerDown(e: PointerEvent) {
 }
 
 onMounted(() => {
+  openedAt = performance.now()
   window.setTimeout(() => {
     document.addEventListener('pointerdown', handleOutsidePointerDown)
-  }, 0)
+  }, 60)
   void nextTick(() => {
     textareaEl.value?.focus({ preventScroll: true })
   })
@@ -164,14 +175,16 @@ onBeforeUnmount(() => {
     class="lookup-popover ann-inline-popover"
     :style="popoverStyle"
     role="dialog"
-    aria-label="行内高亮与个人批注"
+    aria-label="划线与批注"
     data-non-corpus="true"
+    @touchstart.stop
+    @pointerdown.stop
   >
     <header class="lookup-popover-head">
       <div class="lookup-title-wrap">
         <div class="lookup-title-row">
           <Highlighter aria-hidden="true" style="width: 14px; height: 14px; color: var(--accent);" />
-          <span class="lookup-ref-label">{{ existing ? '编辑高亮与批注' : '添加高亮与批注' }}</span>
+          <span class="lookup-ref-label">{{ existing ? '编辑划线与批注' : '添加划线与批注' }}</span>
           <span v-if="chapterTitle" class="badge badge-neutral" style="font-size: 10.5px;">{{ chapterTitle }}</span>
         </div>
       </div>
@@ -181,24 +194,13 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="lookup-popover-body" style="gap: 8px;">
-      <div class="ann-color-picker-row" role="radiogroup" aria-label="选择语义高亮颜色">
-        <button
-          v-for="opt in ANNOTATION_COLORS"
-          :key="opt.value"
-          type="button"
-          role="radio"
-          class="ann-color-chip"
-          :class="{ active: draftColor === opt.value }"
-          :data-ann-color="opt.value"
-          :aria-checked="draftColor === opt.value"
-          :title="opt.label"
-          :disabled="busy"
-          @click="pickColor(opt.value)"
-        >
-          <span class="ann-color-dot" :data-ann-color="opt.value" />
-          <span>{{ opt.shortLabel }}</span>
-        </button>
-      </div>
+      <MarkStylePicker
+        :color="draftColor"
+        :style-mode="draftStyle"
+        :disabled="busy"
+        @select-style="style => persistAppearance(draftColor, style)"
+        @select-color="color => persistAppearance(color, draftStyle)"
+      />
 
       <p class="ann-quote-preview" :data-ann-color="draftColor">「{{ shortQuote }}」</p>
 
@@ -208,7 +210,7 @@ onBeforeUnmount(() => {
         class="textarea ann-inline-textarea"
         rows="3"
         maxlength="4000"
-        placeholder="记录人物伏笔、核心论点或考据存疑；留空则仅保存语义色高亮（Cmd/Ctrl + Enter 保存）"
+        placeholder="写下想法或批注；留空仅保存划线/高亮（Cmd/Ctrl + Enter 保存）"
         :disabled="busy"
         @keydown="handleTextareaKeydown"
       />
@@ -250,7 +252,7 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <button type="button" class="btn btn-xs btn-primary" :disabled="busy" @click="saveAndClose">
-        <Check aria-hidden="true" />{{ busy ? '保存中…' : (draftBody.trim() ? '保存批注' : '保存高亮') }}
+        <Check aria-hidden="true" />{{ busy ? '保存中…' : (draftBody.trim() ? '保存批注' : '保存标注') }}
       </button>
     </footer>
   </aside>

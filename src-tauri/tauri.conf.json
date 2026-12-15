@@ -1,6 +1,6 @@
 {
   "productName": "Subtext",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "identifier": "app.subtext.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
