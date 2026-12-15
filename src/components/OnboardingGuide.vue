@@ -69,8 +69,8 @@ const steps = computed<TourStep[]>(() => [
     selectors: ['[data-tour="reader-subbar"]', '[data-tour="workspace-tabs"]', '.welcome-actions'],
     preferredSide: 'bottom',
     kicker: '第 4 步 · 精读工具与伴读气泡',
-    title: '目录、AI 微导览与划词高亮',
-    body: '这里可展开目录、开启页首单行 AI 微导览与管理书签/批注。正文里划选任意字词即可唤出离线中文词典、百科、AI 语境与四色语义高亮，单击文内注码可先气泡预览。',
+    title: '目录、书签与划词高亮',
+    body: '这里可展开目录与管理书签/批注。正文里划选任意字词即可唤出离线中文词典、百科、AI 语境与四色语义高亮，单击文内注码可先气泡预览。',
     tip: `快捷键：${modKey.value}+K 全局命令面板（# 跳章节 / @ 切书），${modKey.value}+D 划词查字典，←/→ 翻页`,
   },
   {

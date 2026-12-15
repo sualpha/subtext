@@ -829,7 +829,7 @@ def carry_forward_append_only_snapshot(db, prev_doc_id, new_doc_id):
         return {c[1] for c in db.execute(f"PRAGMA table_info({tbl})")}
 
     # 1) 单文档唯一键表：先清掉新文档上可能刚生成的空白默认记录，再迁移旧记录
-    for unique_tbl in ("reading_positions", "book_profiles", "book_guide_settings", "book_lookup_settings"):
+    for unique_tbl in ("reading_positions", "book_profiles", "book_lookup_settings"):
         cols = _cols(unique_tbl)
         if "document_id" in cols and db.execute(
             f"SELECT 1 FROM {unique_tbl} WHERE document_id = ? LIMIT 1", (prev_doc_id,)
@@ -872,7 +872,6 @@ def carry_forward_append_only_snapshot(db, prev_doc_id, new_doc_id):
         "reading_bookmarks",
         "reading_annotations",
         "document_covers",
-        "chapter_guides",
         "quick_lookup_cache",
         "passage_studies",
         "saved_passage_studies",
@@ -1100,8 +1099,6 @@ def _commit_subscription_snapshot(db, sub_row):
                     for dep_tbl in (
                         "document_chapters",
                         "reading_positions",
-                        "book_guide_settings",
-                        "chapter_guides",
                         "document_reference_links",
                         "document_reference_index_state",
                         "document_style_blocks",

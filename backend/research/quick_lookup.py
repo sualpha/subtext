@@ -149,36 +149,9 @@ def resolve_lookup_profile(db):
     }
 
 
-def _has_shared_guide_ai_grant(db, document_id, engine_profile):
-    """若本书已在「AI 导览」确认过完全相同的模型端点，划词点击「AI 语境」时免二次确认弹窗（严守 T15）。"""
-    if not engine_profile.get("ready"):
-        return False
-    try:
-        row = db.execute("""
-            SELECT enabled, granted_provider, granted_endpoint
-            FROM book_guide_settings WHERE document_id = ?
-        """, (document_id,)).fetchone()
-    except sqlite3.OperationalError:
-        return False
-    if not row or not row["enabled"]:
-        return False
-    if engine_profile.get("is_local"):
-        return True
-    cur_prov = engine_profile.get("provider") or ""
-    cur_ep = (engine_profile.get("compat_base_url") or "").strip()
-    old_prov = row["granted_provider"] or ""
-    old_ep = (row["granted_endpoint"] or "").strip()
-    if not old_prov or cur_prov != old_prov:
-        return False
-    if cur_prov == "openai_compat" and cur_ep != old_ep:
-        return False
-    return True
-
-
 def _ai_effectively_granted(db, document_id, settings, engine_profile):
-    if settings["allow_ai_summary"] and not _needs_ai_reconfirm(settings, engine_profile):
-        return True
-    return _has_shared_guide_ai_grant(db, document_id, engine_profile)
+    _ = (db, document_id)
+    return bool(settings["allow_ai_summary"] and not _needs_ai_reconfirm(settings, engine_profile))
 
 
 def _read_lookup_settings(db, document_id, snapshot_hash):
@@ -236,17 +209,10 @@ def get_lookup_state(db, document_id):
     snap = doc["text_hash"]
     settings = _read_lookup_settings(db, document_id, snap)
     engine_profile = resolve_lookup_profile(db)
-    shared_guide_grant = _has_shared_guide_ai_grant(db, document_id, engine_profile)
-    effective_settings = dict(settings)
-    if shared_guide_grant and not effective_settings["allow_ai_summary"]:
-        effective_settings["allow_ai_summary"] = True
-        effective_settings["granted_provider"] = engine_profile.get("provider")
-        effective_settings["granted_model"] = engine_profile.get("model")
-        effective_settings["granted_endpoint"] = engine_profile.get("compat_base_url") or ""
     return {
         "document_id": document_id,
         "snapshot_hash": snap,
-        "settings": effective_settings,
+        "settings": dict(settings),
         "engine": {
             "provider": engine_profile.get("provider"),
             "provider_label": engine_profile.get("provider_label"),
@@ -258,7 +224,7 @@ def get_lookup_state(db, document_id):
             "ready": bool(engine_profile.get("ready")),
             "error": engine_profile.get("error"),
         },
-        "needs_reconfirm": False if shared_guide_grant else _needs_ai_reconfirm(settings, engine_profile),
+        "needs_reconfirm": _needs_ai_reconfirm(settings, engine_profile),
     }
 
 

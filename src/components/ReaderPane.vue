@@ -5,10 +5,6 @@ import {
   MoreHorizontal, Sparkles, Type, X,
 } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import {
-  type ChapterGuideState, // 读取绑定当前正文页的缓存和设置。
-  type GuideWatchAnchor, type PartialChapterGuide,
-} from '../chapterGuide'
 import { mediaDisplayTitle, type EpubMediaItem } from '../epubMedia'
 import {
   ANNOTATION_COLORS, chapterAt, documentMeta, formatCharCount, saveReadingAnnotation,
@@ -22,7 +18,6 @@ import {
 import type { ReadingPreferences } from '../readingPreferences'
 import type { PageTextStyles, StyleBlockSpan, StyleContainerKind } from '../textStyles'
 import { PagedWheelGesture } from '../utils/wheelPaging'
-import ChapterGuideCard from './ChapterGuideCard.vue'
 import ReaderAnnotationPopover from './ReaderAnnotationPopover.vue'
 import ReaderInlineParts, { type ReaderTextPart } from './ReaderInlineParts.vue'
 import ReaderLookupPopover, {
@@ -52,10 +47,6 @@ const props = defineProps<{
   error: string
   progressError: string
   preferences: ReadingPreferences
-  guideState: ChapterGuideState | null
-  guideLoading: boolean // 当前页是否正在生成导览。
-  guidePartial: PartialChapterGuide | null // 当前页的流式预览。
-  guideError: string // 当前阅读页的设置、读取或生成错误。
 }>()
 
 const emit = defineEmits<{
@@ -72,12 +63,7 @@ const emit = defineEmits<{
   readingScroll: []
   analyzeSelection: [range: TextRange]
   attachToResearch: [selection: QuotedRange]
-  toggleGuideEnabled: []
-  regenerateGuide: [] // 重试始终针对卡片所在的当前正文页。
-  toggleGuideCollapsed: [collapsed: boolean]
-  locateGuideQuote: [anchor: GuideWatchAnchor]
-  reconfirmGuideEndpoint: []
-  activeChapterChange: [chapterIndex: number | null] // 在目录条目之外时清除当前导读目标。
+  activeChapterChange: [chapterIndex: number | null]
   jumpReference: [link: ReferenceLink]
   saveLookupAnnotation: [payload: { selection: QuotedRange; draftBody: string }]
   deepResearchLookup: [payload: { selection: QuotedRange; prompt: string }]
@@ -98,7 +84,6 @@ const prose = ref<HTMLElement | null>(null)
 const pagedCanvasHost = ref<HTMLElement | null>(null)
 const pagedViewport = ref<HTMLElement | null>(null)
 const pagedTrack = ref<HTMLElement | null>(null)
-const guideCardRef = ref<{ collapse: () => void } | null>(null)
 const selectionRange = shallowRef<QuotedRange | null>(null)
 const selectionAnchor = shallowRef<PopoverAnchorBox | null>(null)
 const popoverTarget = shallowRef<LookupPopoverTarget | null>(null)
@@ -176,7 +161,7 @@ const totalSegments = computed(() => (props.book && props.book.char_count > 0
   ? Math.max(1, Math.ceil(props.book.char_count / PAGE_SEGMENT_SIZE))
   : 1))
 
-// ---------- Koodo 风格仿真分页引擎（单页 / 双页，纯前端 CSS 多栏，零侵入后端坐标与 AI 导览） ----------
+// ---------- Koodo 风格仿真分页引擎（单页 / 双页，纯前端 CSS 多栏，零侵入后端坐标） ----------
 const isPaged = computed(() => props.preferences.reading_mode === 'paged-single' || props.preferences.reading_mode === 'paged-double')
 const requestedColumns = computed(() => (props.preferences.reading_mode === 'paged-double' ? 2 : 1))
 const pagedHostWidth = ref(0)
@@ -305,9 +290,6 @@ function setPagedSpread(target: number, animate = true, knownOffset?: number) {
   pagedAnimate.value = animate
   currentSpread.value = clamped
   resetViewportNativeScroll()
-  if (clamped !== prevSpread || animate) {
-    guideCardRef.value?.collapse()
-  }
   if (knownOffset !== undefined) {
     scrollVisibleOffset.value = knownOffset
   } else if (props.page) {
@@ -318,7 +300,6 @@ function setPagedSpread(target: number, animate = true, knownOffset?: number) {
 function turnVisualPage(dir: 'prev' | 'next') {
   if (props.loading || !props.page || !isPaged.value || pendingPagedRestoreOffset !== null) return
   clearSelectionAndPopover()
-  guideCardRef.value?.collapse()
   measurePagedColumns()
   if (dir === 'next') {
     if (currentSpread.value + 1 < totalPagedSpreads.value) {
@@ -474,17 +455,6 @@ watch(() => props.page, () => { // 换书和换页时重算目录高亮位置。
     })
   }
 })
-
-const guideEnabled = computed(() => Boolean(props.guideState?.settings.enabled))
-const guideDefaultCollapsed = computed(() => Boolean(props.guideState?.settings.default_collapsed))
-const guideNeedsReconfirm = computed(() => Boolean(props.guideState?.needs_reconfirm))
-const pageGuide = computed(() => { // 已缓存的导览只在完全相同的页范围显示。
-  const guide = props.guideState?.guide // 一页只读取一张所选模式的卡。
-  if (!guide || guide.document_id !== props.book?.document_id || guide.start_offset !== props.page?.start_offset
-    || guide.end_offset !== props.page?.end_offset) return null // 旧页结果不在翻页后的卡片显示。
-  return guide // 同页缓存可离线查看。
-})
-const showPageGuide = computed(() => Boolean(props.page?.text.trim() && (guideEnabled.value || pageGuide.value))) // 跳过无可读正文的空白页。
 
 type RenderSepUnit = {
   kind: 'sep'
@@ -1710,7 +1680,6 @@ watch(
     () => props.preferences.font_family,
     () => props.preferences.custom_font_name,
     () => props.preferences.page_width,
-    showPageGuide,
     () => props.mediaBlobUrls,
     () => props.pageStyles,
   ],
@@ -2232,7 +2201,7 @@ function handleReaderTouchStart(event: TouchEvent) {
   if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
 
   const target = event.target instanceof HTMLElement ? event.target : null
-  if (target?.closest('.mobile-sel-handle, .selection-toolbar, .lookup-popover, .ann-inline-popover, .chapter-guide-body, button, a, input, textarea')) {
+  if (target?.closest('.mobile-sel-handle, .selection-toolbar, .lookup-popover, .ann-inline-popover, button, a, input, textarea')) {
     return
   }
 
@@ -2425,9 +2394,6 @@ function handleReaderWheel(event: WheelEvent) {
   const blocked = !props.page || props.loading || pendingPagedRestoreOffset !== null
 
   if (isPaged.value) {
-    // 若指针位于可滚动的导览浮层详情内，允许其正常纵滚不触发翻页
-    const targetEl = event.target instanceof HTMLElement ? event.target : null
-    if (targetEl?.closest('.chapter-guide-body')) return
     if (absX < 0.5 && absY < 0.5) return
     event.preventDefault()
     const dir = pagedWheel.onWheel({
@@ -2602,17 +2568,6 @@ defineExpose({
           <span class="reader-chapter-label">
             {{ currentChapter?.title || (page?.start_offset === 0 ? '书籍开头' : '正文') }}
           </span>
-          <button
-            class="btn btn-sm guide-toggle-btn"
-            :class="guideEnabled ? 'btn-soft is-active' : 'btn-ghost'"
-            :aria-pressed="guideEnabled"
-            type="button"
-            :aria-label="guideEnabled ? '关闭 AI 本页导览' : '开启 AI 本页导览'"
-            :title="guideEnabled ? '已为本书开启 AI 本页导览，点击可关闭' : '为本书开启 AI 本页导览'"
-            @click="emit('toggleGuideEnabled')"
-          >
-            <Sparkles aria-hidden="true" /><span class="guide-toggle-text">{{ guideEnabled ? 'AI 导览 · 开' : 'AI 导览' }}</span>
-          </button>
           <span v-if="page" class="muted tabular" style="font-size: 11.5px;">
             {{ scrubPercentText }}
           </span>
@@ -2753,38 +2708,7 @@ defineExpose({
             <button v-if="!page" class="btn btn-sm btn-secondary" type="button" @click="emit('turnPage', 0)">重试</button>
           </div>
 
-          <!-- 导览设置读取失败时仍在正文上方给出反馈。 -->
-          <p v-if="guideError && !showPageGuide" class="callout callout-danger" role="alert">{{ guideError }}</p>
-
           <template v-if="page">
-            <!-- 恒高单行微导览条放在原文容器之前；分页模式下固定在书页视口上方并以浮层展开，绝不挤压书页高度或触发重排。 -->
-            <div
-              v-if="showPageGuide"
-              class="reader-guide-slot"
-              :style="isPaged ? { width: `${pagedGeometry.frameWidth}px` } : undefined"
-            >
-              <ChapterGuideCard
-                ref="guideCardRef"
-                :key="page.start_offset + ':' + page.end_offset"
-                :guide="pageGuide"
-                :streaming-guide="guidePartial"
-                :local-cast="guideState?.local_cast ?? []"
-                :genre-label="guideState?.genre_label"
-                :genre-lens-label="guideState?.genre_lens_label"
-                :route-role="guideState?.engine.route_role ?? 'primary'"
-                :default-collapsed="guideDefaultCollapsed"
-                :loading="guideLoading"
-                :enabled="guideEnabled"
-                :needs-reconfirm="guideNeedsReconfirm"
-                :error="guideError"
-                :paged-mode="isPaged"
-                @regenerate="emit('regenerateGuide')"
-                @toggle-default-collapsed="emit('toggleGuideCollapsed', $event)"
-                @locate-quote="emit('locateGuideQuote', $event)"
-                @reconfirm-endpoint="emit('reconfirmGuideEndpoint')"
-                @configure-fast-model="emit('openFastModelConfig')"
-              />
-            </div>
 
             <div
               ref="pagedCanvasHost"

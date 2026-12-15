@@ -20,7 +20,7 @@ const CACHE_LIMITS = new Map([
   ['list_documents', 1], ['load_book_covers', 18], ['catalog', 16],
   ['read_document', 80], ['ensure_and_list_epub_media', 65], ['read_epub_media_batch', 16],
   ['ensure_and_list_page_references', 65], ['list_reading_bookmarks', 24], ['list_reading_annotations', 24],
-  ['load_reading_position', 24], ['get_chapter_guide_state', 65], ['lookup_local_term', 60],
+  ['load_reading_position', 24], ['lookup_local_term', 60],
   ['get_quick_lookup_state', 16], ['load_engine_settings', 1], ['load_task_routing', 1],
   ['list_research_sessions', 16], ['get_research_session', 24], ['list_topic_maps', 16], ['get_topic_map', 24],
 ])
@@ -61,9 +61,6 @@ async function write(storeName: string, operation: (store: IDBObjectStore) => vo
 
 function cacheKey(command: string, args: RpcArgs) {
   if (command === 'read_document') return JSON.stringify([command, args.documentId, args.startOffset])
-  if (command === 'get_chapter_guide_state') {
-    return JSON.stringify([command, args.documentId, args.pageStart ?? null, args.pageEnd ?? null, args.guideMode ?? null])
-  }
   return JSON.stringify([command, Object.fromEntries(Object.entries(args).sort(([a], [b]) => a.localeCompare(b)))])
 }
 

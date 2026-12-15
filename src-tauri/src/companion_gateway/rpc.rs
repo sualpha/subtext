@@ -149,11 +149,6 @@ async fn dispatch(app: &AppHandle, device: Arc<Session>, request: &Request) -> R
         "save_reading_annotation" => run!(crate::reading::save_reading_annotation(app.clone(), "documentId", "range", "quote", "body", "color").await),
         "remove_reading_annotation" => run!(crate::reading::remove_reading_annotation(app.clone(), "documentId", "range").await),
         // 伴读与研究
-        "get_chapter_guide_state" => run!(crate::chapter_guide::get_chapter_guide_state(app.clone(), "documentId", "guideMode", "pageStart", "pageEnd").await),
-        "save_chapter_guide_settings" => run!(crate::chapter_guide::save_chapter_guide_settings(app.clone(), "documentId", "enabled", "guideMode", "defaultCollapsed", "confirmEndpoint", "pageStart", "pageEnd").await),
-        "start_chapter_guide_job" => run!(crate::chapter_guide::start_chapter_guide_job(app.clone(), "documentId", "pageStart", "pageEnd", "prewarmFrom", "requestId", "guideMode", "forceRegenerate")),
-        "cancel_chapter_guide_job" => run!(crate::chapter_guide::cancel_chapter_guide_job(app.state::<crate::chapter_guide::ChapterGuideJobs>(), "jobId")),
-        "cancel_book_chapter_guide" => run!(crate::chapter_guide::cancel_book_chapter_guide(app.clone(), "documentId", "requestId")),
         "get_quick_lookup_state" => run!(crate::quick_lookup::get_quick_lookup_state(app.clone(), "documentId").await),
         "start_contextual_lookup" => run!(crate::quick_lookup::start_contextual_lookup(app.clone(), "documentId", "startOffset", "endOffset", "fetchEncyclopedia", "runAiSummary", "forceRefresh", "confirmEncyclopedia", "confirmAi", "lexiconHint")),
         "cancel_contextual_lookup" => run!(crate::quick_lookup::cancel_contextual_lookup(app.state::<crate::quick_lookup::QuickLookupJobs>(), "jobId")),

@@ -396,7 +396,7 @@ class QuickLookupAndReferencesTests(unittest.TestCase):
         self.assertEqual(reply2["status"], "success")
         self.assertFalse(reply2["data"]["settings"]["allow_encyclopedia"])
 
-    def test_quick_lookup_uses_companion_fast_route_and_shares_guide_endpoint_grant(self):
+    def test_quick_lookup_uses_companion_fast_route_and_reconfirms_endpoint(self):
         text = "第一回 庭雪\n\n案头摆着一枚冷香丸，隐隐透出异香。\n"
         with closing(corpus.open_library(self.library)) as db:
             doc_id = self._import_text(db, "shared_consent.txt", text)
@@ -411,21 +411,20 @@ class QuickLookupAndReferencesTests(unittest.TestCase):
             self.assertEqual(prof["model"], "mini-fast")
             self.assertEqual(prof["effective_effort"], "low")
 
-            # 未开启导览且未授权 AI 语境时，必须拦截
+            # 未授权 AI 语境时，必须拦截
             st0 = quick_lookup.get_lookup_state(db, doc_id)
             self.assertFalse(st0["settings"]["allow_ai_summary"])
 
-            # 在同书开启 AI 导览并确认同一外部端点后，划词 AI 语境直接继承同书同端点授权
-            import chapter_guide
-            chapter_guide.save_guide_settings(db, doc_id, enabled=True, confirm_endpoint=True)
+            # 在同书确认外部端点后，允许划词 AI 语境
+            quick_lookup.save_lookup_settings(db, doc_id, allow_ai_summary=True, confirm_endpoint=True)
             st1 = quick_lookup.get_lookup_state(db, doc_id)
             self.assertTrue(st1["settings"]["allow_ai_summary"])
             self.assertFalse(st1["needs_reconfirm"])
 
-            # 若外部端点发生变化，则必须撤销免确认并要求重确认（T15）
+            # 若外部端点发生变化，则必须要求重确认（T15）
             engine_settings.save_compat_config(db, "https://changed.example.invalid/v1", "新外部端点")
             st2 = quick_lookup.get_lookup_state(db, doc_id)
-            self.assertFalse(st2["settings"]["allow_ai_summary"])
+            self.assertTrue(st2["needs_reconfirm"])
 
 
 if __name__ == "__main__":

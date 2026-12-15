@@ -3,7 +3,6 @@
 mod backup;
 mod book_covers;
 mod book_sources;
-mod chapter_guide;
 mod companion_gateway;
 mod epub_media;
 mod exports;
@@ -38,7 +37,6 @@ fn main() {
         .manage(task_bridge::TaskBridge::default())
         .manage(backup::BackupDrafts::default())
         .manage(book_sources::BookSyncJobs::default())
-        .manage(chapter_guide::ChapterGuideJobs::default())
         .manage(companion_gateway::CompanionGateway::default())
         .manage(reading::PositionWrites::default())
         .manage(global_research::CrossWorkJobs::default())
@@ -54,6 +52,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             companion_gateway::companion_gateway_status,
+            companion_gateway::cloud_connect_capacity,
             companion_gateway::configure_companion_gateway,
             companion_gateway::renew_companion_pairing,
             library::list_documents,
@@ -78,11 +77,6 @@ fn main() {
             reading::save_reading_annotation,
             reading::remove_reading_annotation,
             reading::export_reading_annotations,
-            chapter_guide::get_chapter_guide_state,
-            chapter_guide::save_chapter_guide_settings,
-            chapter_guide::start_chapter_guide_job,
-            chapter_guide::cancel_chapter_guide_job,
-            chapter_guide::cancel_book_chapter_guide,
             quick_lookup::ensure_and_list_page_references,
             text_styles::ensure_and_list_page_styles,
             epub_media::ensure_and_list_epub_media,

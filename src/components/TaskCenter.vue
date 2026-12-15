@@ -42,7 +42,6 @@ const icons = {
   topic_map: Compass,
   wiki_compile: BookOpen,
   passage: Activity,
-  chapter_guide: Sparkles,
   book_sync: Compass,
   semantic_index: Search,
 }

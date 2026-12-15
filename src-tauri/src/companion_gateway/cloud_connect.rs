@@ -37,11 +37,60 @@ pub(crate) struct CloudConnectParams {
     pub(crate) invite_code: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CloudCapacity {
+    pub(crate) active_tunnels: u64,
+    pub(crate) max_active_tunnels: u64,
+    pub(crate) remaining_tunnels: u64,
+    pub(crate) idle_reclaim_days: u64,
+}
+
+#[derive(Deserialize)]
+struct HealthData {
+    active_tunnels: u64,
+    max_active_tunnels: u64,
+    idle_reclaim_days: Option<u64>,
+}
 #[derive(Deserialize)]
 struct ApiEnvelope<T> {
     status: String,
     data: Option<T>,
     error: Option<String>,
+}
+
+pub(crate) fn fetch_capacity(control_url: &str) -> Result<CloudCapacity, String> {
+    let base = normalize_control_url(control_url)?;
+    if base.is_empty() {
+        return Err("未配置云端伴读服务地址。".into());
+    }
+    let url = format!("{base}/api/v1/health");
+    let agent = http_agent(Duration::from_secs(8), &url);
+    let mut response = agent
+        .get(&url)
+        .header("User-Agent", "Subtext-Desktop/1.0")
+        .call()
+        .map_err(|err| format!("无法获取云端槽位状态：{err}"))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("读取云端槽位响应失败：{err}"))?;
+    let parsed: ApiEnvelope<HealthData> = serde_json::from_str(&text)
+        .map_err(|_| format!("云端槽位状态返回格式异常（HTTP {status}）。"))?;
+    if status >= 400 || parsed.status != "success" {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| format!("获取云端槽位状态失败（HTTP {status}）。")));
+    }
+    let data = parsed
+        .data
+        .ok_or_else(|| "云端槽位响应缺少数据。".to_owned())?;
+    Ok(CloudCapacity {
+        active_tunnels: data.active_tunnels,
+        max_active_tunnels: data.max_active_tunnels,
+        remaining_tunnels: data.max_active_tunnels.saturating_sub(data.active_tunnels),
+        idle_reclaim_days: data.idle_reclaim_days.unwrap_or(3),
+    })
 }
 
 #[derive(Deserialize)]
@@ -655,6 +704,19 @@ fn run_supervisor_loop<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_capacity_computes_saturating_remaining_slots() {
+        let ok_json = r#"{"status":"success","data":{"active_tunnels":180,"max_active_tunnels":180,"idle_reclaim_days":3}}"#;
+        let parsed: ApiEnvelope<HealthData> = serde_json::from_str(ok_json).unwrap();
+        let data = parsed.data.unwrap();
+        assert_eq!(data.max_active_tunnels.saturating_sub(data.active_tunnels), 0);
+
+        let over_json = r#"{"status":"success","data":{"active_tunnels":185,"max_active_tunnels":180}}"#;
+        let parsed: ApiEnvelope<HealthData> = serde_json::from_str(over_json).unwrap();
+        let data = parsed.data.unwrap();
+        assert_eq!(data.max_active_tunnels.saturating_sub(data.active_tunnels), 0);
+    }
 
     #[test]
     fn http_agent_uses_native_tls_without_panicking() {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Cloud, Copy, Globe, RefreshCw, Wifi } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import DialogFrame from './DialogFrame.vue'
 import { errorMessage } from '../library'
 import { invoke } from '../utils/transport'
@@ -15,6 +15,13 @@ interface CloudRuntimeStatus {
   max_active_tunnels?: number | null
   idle_reclaim_days?: number | null
   binary_path?: string | null
+}
+
+interface CloudCapacity {
+  active_tunnels: number
+  max_active_tunnels: number
+  remaining_tunnels: number
+  idle_reclaim_days: number
 }
 
 interface GatewayStatus {
@@ -44,6 +51,9 @@ const pairingDays = ref<number | ''>(30)
 const busy = ref(false)
 const error = ref('')
 const copied = ref(false)
+const cloudCapacity = ref<CloudCapacity | null>(null)
+const capacityLoading = ref(false)
+const capacityError = ref('')
 let timer: number | undefined
 
 const modeOptions: Array<{ id: GatewayMode; label: string; hint: string }> = [
@@ -60,6 +70,32 @@ const modeDescription = computed(() => {
     return '无需注册、无需买域名：点击开启后自动下载官方 cloudflared 并领取专属固定 HTTPS 伴读链接；超过 3 天闲置自动释放槽位，下次开机沿用原网址秒级恢复。'
   }
   return '填写你自己配置的 HTTPS 伴读域名（如自建 Cloudflare Tunnel + Access、Tailscale Funnel、Caddy 或 frp），本机仅监听回环地址。'
+})
+
+const effectiveCloudCapacity = computed<CloudCapacity | null>(() => {
+  if (cloudCapacity.value) return cloudCapacity.value
+  const cs = status.value?.cloud_status
+  if (cs && cs.active_tunnels != null && cs.max_active_tunnels != null) {
+    return {
+      active_tunnels: cs.active_tunnels,
+      max_active_tunnels: cs.max_active_tunnels,
+      remaining_tunnels: Math.max(0, cs.max_active_tunnels - cs.active_tunnels),
+      idle_reclaim_days: cs.idle_reclaim_days ?? 3,
+    }
+  }
+  return null
+})
+
+const hasActiveCloudOrigin = computed(() => Boolean(
+  status.value?.enabled && status.value.mode === 'cloud' && status.value.origin,
+))
+
+const cloudSlotsExhausted = computed(() => {
+  if (mode.value !== 'cloud') return false
+  if (hasActiveCloudOrigin.value) return false
+  const cap = effectiveCloudCapacity.value
+  if (cap && cap.remaining_tunnels === 0) return true
+  return Boolean(status.value?.cloud_status?.message?.includes('槽位已满'))
 })
 
 const cloudStatusClass = computed(() => {
@@ -81,8 +117,9 @@ const previewLanUrl = computed(() => {
 
 const showPairingCard = computed(() => {
   if (!status.value?.enabled || !status.value.pairing_code) return false
-  if (status.value.mode === 'cloud' && status.value.cloud_status?.state === 'error' && !status.value.pairing_url) {
-    return false
+  if (status.value.mode === 'cloud') {
+    if (cloudSlotsExhausted.value) return false
+    if (status.value.cloud_status?.state === 'error' && !status.value.pairing_url) return false
   }
   return true
 })
@@ -94,6 +131,19 @@ const primaryEndpoint = computed(() => {
   return status.value.origin || status.value.local_url
 })
 
+async function refreshCloudCapacity() {
+  if (capacityLoading.value) return
+  capacityLoading.value = true
+  capacityError.value = ''
+  try {
+    cloudCapacity.value = await invoke<CloudCapacity>('cloud_connect_capacity')
+  } catch (cause) {
+    capacityError.value = errorMessage(cause)
+  } finally {
+    capacityLoading.value = false
+  }
+}
+
 async function refresh(initialize = false) {
   try {
     const next = await invoke<GatewayStatus>('companion_gateway_status')
@@ -103,6 +153,15 @@ async function refresh(initialize = false) {
       port.value = next.port
       origin.value = next.mode === 'custom' ? next.origin : ''
       pairingDays.value = next.pairing_days
+      if (next.mode === 'cloud') void refreshCloudCapacity()
+    }
+    if (next.cloud_status?.active_tunnels != null && next.cloud_status.max_active_tunnels != null) {
+      cloudCapacity.value = {
+        active_tunnels: next.cloud_status.active_tunnels,
+        max_active_tunnels: next.cloud_status.max_active_tunnels,
+        remaining_tunnels: Math.max(0, next.cloud_status.max_active_tunnels - next.cloud_status.active_tunnels),
+        idle_reclaim_days: next.cloud_status.idle_reclaim_days ?? 3,
+      }
     }
   } catch (cause) {
     error.value = errorMessage(cause)
@@ -111,6 +170,10 @@ async function refresh(initialize = false) {
 
 async function update(enabled: boolean) {
   if (busy.value) return
+  if (enabled && cloudSlotsExhausted.value) {
+    error.value = '当前云端伴读槽位已满（剩余 0 个），暂不可开启配对，请稍后刷新重试。'
+    return
+  }
   busy.value = true
   error.value = ''
   copied.value = false
@@ -126,15 +189,18 @@ async function update(enabled: boolean) {
     mode.value = next.mode
     if (next.mode === 'custom') origin.value = next.origin
     pairingDays.value = next.pairing_days
+    if (next.mode === 'cloud') void refreshCloudCapacity()
   } catch (cause) {
     error.value = errorMessage(cause)
     await refresh()
+    if (mode.value === 'cloud') void refreshCloudCapacity()
   } finally {
     busy.value = false
   }
 }
 
 async function renew(revoke = false) {
+  if (cloudSlotsExhausted.value) return
   busy.value = true
   error.value = ''
   copied.value = false
@@ -156,6 +222,12 @@ async function copyLink() {
     error.value = '无法写入剪贴板，可直接选择配对链接复制。'
   }
 }
+
+watch(mode, next => {
+  if (next === 'cloud' && !cloudCapacity.value) {
+    void refreshCloudCapacity()
+  }
+})
 
 onMounted(() => {
   void refresh(true)
@@ -234,7 +306,42 @@ onBeforeUnmount(() => window.clearInterval(timer))
         </div>
       </template>
 
-      <template v-else-if="mode === 'custom'">
+      <template v-else-if="mode === 'cloud'">
+        <div class="callout companion-capacity-bar" :class="cloudSlotsExhausted ? 'callout-danger' : 'callout-info'">
+          <div class="companion-capacity-text">
+            <template v-if="effectiveCloudCapacity">
+              <span>
+                云端剩余槽位：<strong class="mono">{{ effectiveCloudCapacity.remaining_tunnels }}</strong> / {{ effectiveCloudCapacity.max_active_tunnels }}
+              </span>
+              <span v-if="cloudSlotsExhausted" class="companion-subhint">
+                当前云端槽位已满，暂不可开启新配对。请稍后刷新重试，或改用「局域网直连」/「自定义域名」。
+              </span>
+              <span v-else class="companion-subhint">
+                已用 {{ effectiveCloudCapacity.active_tunnels }} 个 · 闲置 {{ effectiveCloudCapacity.idle_reclaim_days }} 天自动释放
+              </span>
+            </template>
+            <template v-else-if="capacityLoading">
+              <span>正在查询云端剩余槽位…</span>
+            </template>
+            <template v-else-if="capacityError">
+              <span>暂无法获取云端槽位状态：{{ capacityError }}</span>
+            </template>
+            <template v-else>
+              <span>点击右侧刷新查看当前云端剩余槽位。</span>
+            </template>
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm companion-capacity-refresh"
+            :disabled="capacityLoading"
+            @click="refreshCloudCapacity"
+          >
+            <RefreshCw :class="{ spin: capacityLoading }" aria-hidden="true" />刷新
+          </button>
+        </div>
+      </template>
+
+      <template v-else>
         <label class="field">
           <span class="field-label">自定义伴读 HTTPS 地址（可选）</span>
           <input
@@ -255,7 +362,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <div v-if="status.cloud_status.origin" class="companion-subhint">
           专属固定地址：<span class="mono">{{ status.cloud_status.origin }}</span>
           <template v-if="status.cloud_status.active_tunnels != null && status.cloud_status.max_active_tunnels != null">
-            · 槽位 {{ status.cloud_status.active_tunnels }}/{{ status.cloud_status.max_active_tunnels }}
+            · 剩余槽位 {{ Math.max(0, status.cloud_status.max_active_tunnels - status.cloud_status.active_tunnels) }}/{{ status.cloud_status.max_active_tunnels }}
           </template>
           <template v-if="status.cloud_status.idle_reclaim_days">
             · 闲置 {{ status.cloud_status.idle_reclaim_days }} 天自动回收
@@ -289,10 +396,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <template v-if="status?.enabled">
           <button class="btn btn-secondary" type="button" :disabled="busy" @click="update(false)">关闭网关</button>
           <button class="btn btn-secondary" type="button" :disabled="busy || !status.paired_devices" @click="renew(true)">撤销所有设备</button>
-          <button class="btn btn-primary" type="button" :disabled="busy" @click="renew()"><RefreshCw aria-hidden="true" />生成新配对码</button>
+          <button class="btn btn-primary" type="button" :disabled="busy || cloudSlotsExhausted" @click="renew()">
+            <RefreshCw aria-hidden="true" />生成新配对码
+          </button>
         </template>
-        <button v-else class="btn btn-primary" type="submit" :disabled="busy || !status">
-          {{ mode === 'lan' ? '开启局域网伴读' : mode === 'cloud' ? '开启云端伴读' : '开启自定义网关' }}
+        <button v-else class="btn btn-primary" type="submit" :disabled="busy || !status || cloudSlotsExhausted">
+          {{ mode === 'lan' ? '开启局域网伴读' : mode === 'cloud' ? (cloudSlotsExhausted ? '槽位已满，暂不可配对' : '开启云端伴读') : '开启自定义网关' }}
         </button>
       </div>
     </form>

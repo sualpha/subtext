@@ -9,7 +9,6 @@ ENGINE_ENTRYPOINTS = {
     "book_covers": ("book_covers", "book_covers_main"),
     "book_sources": ("book_sources", "book_sources_main"),
     "broker": ("workbuddy_lite", "serve_workbuddy_lite"),
-    "chapter_guide": ("chapter_guide", "chapter_guide_main"),
     "corpus": ("corpus", "corpus_main"),
     "epub_media": ("epub_media", "epub_media_main"),
     "global_research": ("global_research", "global_main"),

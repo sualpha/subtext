@@ -1,6 +1,5 @@
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -10,7 +9,7 @@ use tauri::{AppHandle, Manager};
 
 pub(crate) const LEXICON_DB_FILENAME: &str = "subtext_lexicon_zh.sqlite3";
 pub(crate) const REFERENCE_PARSER_VERSION: i64 = 2;
-const GUIDE_PAGE_LENGTH: i64 = 6_000;
+const READER_PAGE_LENGTH: i64 = 6_000;
 const MAX_CUSTOM_LEXICON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CUSTOM_LEXICON_ENTRIES: usize = 50_000;
 
@@ -1077,505 +1076,6 @@ fn is_valid_provider(provider: &str) -> bool {
     matches!(provider, "codex" | "workbuddy" | "openai_compat")
 }
 
-fn sha256_hex_str(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
-}
-
-fn verify_watch_points_fast(page_text: &str, page_start: i64, watch_points: Value) -> Vec<Value> {
-    let Some(items) = watch_points.as_array() else {
-        return Vec::new();
-    };
-    let chars: Vec<char> = page_text.chars().collect();
-    let page_len = chars.len() as i64;
-    let mut verified = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else { continue };
-        let tip = obj
-            .get("tip")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        if tip.is_empty() {
-            continue;
-        }
-        let mut checked_anchor = Value::Null;
-        if let Some(anchor) = obj.get("anchor").and_then(|v| v.as_object()) {
-            let s = anchor.get("start_offset").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let e = anchor.get("end_offset").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let qh = anchor
-                .get("quote_hash")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if s >= page_start && s < e && e <= page_start + page_len {
-                let rel_s = (s - page_start) as usize;
-                let rel_e = (e - page_start) as usize;
-                let live: String = chars[rel_s..rel_e].iter().collect();
-                if sha256_hex_str(&live) == qh {
-                    checked_anchor = json!({
-                        "start_offset": s,
-                        "end_offset": e,
-                        "quote_hash": qh,
-                        "quote": live,
-                        "verified_against_snapshot": true,
-                    });
-                } else {
-                    checked_anchor = json!({
-                        "start_offset": s,
-                        "end_offset": e,
-                        "quote_hash": qh,
-                        "quote": null,
-                        "verified_against_snapshot": false,
-                    });
-                }
-            }
-        }
-        verified.push(json!({
-            "tip": tip,
-            "anchor": checked_anchor,
-        }));
-    }
-    verified
-}
-
-fn local_page_cast_fast(
-    conn: &Connection,
-    document_id: &str,
-    snap: &str,
-    page_text: &str,
-    page_end: i64,
-    limit: usize,
-) -> Vec<Value> {
-    if page_text.trim().is_empty() {
-        return Vec::new();
-    }
-    let max_chapter: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM document_chapters WHERE document_id = ? AND start_offset < ?",
-            params![document_id, page_end],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(1)
-        .max(1);
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT name, aliases_json, entity_kind, role_summary, alias_reveals_json
-         FROM knowledge_entities
-         WHERE document_id = ? AND snapshot_hash = ? AND lifecycle = 'active'
-         LIMIT 400",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(params![document_id, snap], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1).unwrap_or_else(|_| "[]".into()),
-            row.get::<_, String>(2).unwrap_or_default(),
-            row.get::<_, String>(3).unwrap_or_default(),
-            row.get::<_, String>(4).unwrap_or_else(|_| "[]".into()),
-        ))
-    }) else {
-        return Vec::new();
-    };
-
-    let mut found: Vec<(usize, Value)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for item in rows.flatten() {
-        let (canonical_raw, aliases_raw, kind, summary_raw, reveals_raw) = item;
-        let canonical = canonical_raw.trim().to_string();
-        if canonical.is_empty() {
-            continue;
-        }
-        let aliases: Vec<String> = serde_json::from_str(&aliases_raw).unwrap_or_default();
-        let reveals: Vec<Value> = serde_json::from_str(&reveals_raw).unwrap_or_default();
-
-        let mut visible_names: Vec<String> = Vec::new();
-        let mut masked_name: Option<String> = None;
-        let mut earliest_ch: Option<i64> = None;
-        if !reveals.is_empty() {
-            let mut revealed_any = false;
-            for rv in &reveals {
-                let nm = rv
-                    .get("alias")
-                    .or_else(|| rv.get("name"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let first_ch = rv
-                    .get("first_chapter_index")
-                    .or_else(|| rv.get("first_chapter"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(1);
-                let rev_ch = rv
-                    .get("reveal_chapter_index")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(first_ch);
-                if !nm.is_empty() && first_ch <= max_chapter && rev_ch <= max_chapter {
-                    visible_names.push(nm.to_string());
-                    revealed_any = true;
-                    if earliest_ch.is_none_or(|cur| first_ch < cur) {
-                        earliest_ch = Some(first_ch);
-                        masked_name = Some(nm.to_string());
-                    }
-                }
-            }
-            if !revealed_any {
-                continue;
-            }
-        } else {
-            visible_names.push(canonical.clone());
-            for al in aliases {
-                let s = al.trim().to_string();
-                if !s.is_empty() && !visible_names.contains(&s) {
-                    visible_names.push(s);
-                }
-            }
-        }
-
-        let display_name = masked_name.unwrap_or(canonical);
-        if seen.contains(&display_name) {
-            continue;
-        }
-        let mut matched_pos: Option<usize> = None;
-        for cand in &visible_names {
-            if cand.chars().count() < 2 {
-                continue;
-            }
-            if let Some(pos) = page_text.find(cand.as_str()) {
-                matched_pos = Some(matched_pos.map_or(pos, |prev| prev.min(pos)));
-            }
-        }
-        let Some(pos) = matched_pos else { continue };
-        seen.insert(display_name.clone());
-        let tag = match kind.as_str() {
-            "person" => "人物",
-            "concept" => "概念",
-            "item_rule" => "器物",
-            "org_place" => "地点/组织",
-            _ => "登场",
-        };
-        let short_name: String = display_name.chars().take(32).collect();
-        let short_note: String = summary_raw.trim().chars().take(60).collect();
-        found.push((
-            pos,
-            json!({
-                "name": short_name,
-                "tag": tag,
-                "note": short_note,
-                "source": "local",
-            }),
-        ));
-    }
-    found.sort_by_key(|(pos, _)| *pos);
-    found.into_iter().take(limit).map(|(_, v)| v).collect()
-}
-
-fn guide_genre_labels(genre: &str) -> (&'static str, &'static str) {
-    match genre {
-        "philosophy_psychology" => ("思想专著", "命题思考"),
-        "biography_nonfiction" => ("传记纪实", "处境与抉择"),
-        "mixed_literary" => ("随笔文集", "场景与笔意"),
-        _ => ("小说叙事", "悬念追问"),
-    }
-}
-
-/// 在 Rust 侧纯本机 `< 2ms` 只读直查本页导览状态、缓存与防剧透登场人物；缺表或异常时返回 None 自动回退 Python。
-pub(crate) fn read_chapter_guide_state_fast(
-    library_path: &Path,
-    document_id: &str,
-    _guide_mode: Option<&str>,
-    page_start: Option<u32>,
-    page_end: Option<u32>,
-) -> Option<Value> {
-    let conn = open_readonly_db(library_path).ok()?;
-    let (snap, char_count): (String, i64) = conn
-        .query_row(
-            "SELECT text_hash, char_count FROM source_documents WHERE document_id = ?",
-            params![document_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .ok()?;
-
-    let genre: String = conn
-        .query_row(
-            "SELECT primary_genre FROM book_profiles WHERE document_id = ? AND snapshot_hash = ?",
-            params![document_id, snap],
-            |row| row.get(0),
-        )
-        .unwrap_or_else(|_| "fiction_narrative".to_string());
-    let (genre_label, genre_lens_label) = guide_genre_labels(&genre);
-
-    let (enabled, default_collapsed, granted_provider, granted_model, granted_endpoint, updated_at): (
-        bool,
-        bool,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = match conn.query_row(
-        "SELECT enabled, default_collapsed, granted_provider, granted_model, granted_endpoint, updated_at
-         FROM book_guide_settings WHERE document_id = ?",
-        params![document_id],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)? != 0,
-                row.get::<_, i64>(1)? != 0,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
-        },
-    ) {
-        Ok(vals) => vals,
-        Err(rusqlite::Error::QueryReturnedNoRows) => (false, true, None, None, None, None),
-        Err(_) => return None,
-    };
-
-    let setting_mode = "inquiry";
-    let active_mode = "inquiry";
-
-    // 解析伴读极速通道：companion -> subagent -> research -> 首选引擎
-    let read_route = |role: &str| -> Option<(String, Option<String>, Option<String>)> {
-        conn.query_row(
-            "SELECT provider, model, effort FROM ai_task_routing WHERE role = ?",
-            params![role],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .ok()
-        .and_then(|(p, m, e)| p.filter(|s| !s.is_empty()).map(|prov| (prov, m, e)))
-    };
-
-    let (provider, model, effort, route_role): (Option<String>, Option<String>, Option<String>, &str) =
-        if let Some((p, m, e)) = read_route("companion") {
-            if p == "openai_compat" && m.as_deref().unwrap_or("").is_empty() {
-                return None; // 交由 Python 抛出与 T20 一致的显式路由错误
-            }
-            (Some(p), m, e, "companion")
-        } else if let Some((p, m, e)) = read_route("subagent") {
-            if p == "openai_compat" && m.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            (Some(p), m, e, "subagent")
-        } else if let Some((p, m, e)) = read_route("research") {
-            if p == "openai_compat" && m.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            (Some(p), m, e, "primary")
-        } else {
-            let pref = conn
-                .query_row(
-                    "SELECT provider, model, effort FROM ai_engine_preferences WHERE selected = 1 LIMIT 1",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    },
-                )
-                .ok();
-            match pref {
-                Some((p, m, e)) => (Some(p), m, e, "primary"),
-                None => (None, None, None, "primary"),
-            }
-        };
-
-    let (compat_base_url, is_local): (Option<String>, bool) = if provider.as_deref() == Some("openai_compat") {
-        conn.query_row(
-            "SELECT base_url, is_local FROM ai_compat_endpoints WHERE id = 1",
-            [],
-            |row| Ok((Some(row.get::<_, String>(0)?), row.get::<_, i64>(1)? != 0)),
-        )
-        .unwrap_or_else(|_| (Some("http://127.0.0.1:11434/v1".to_string()), true))
-    } else {
-        (None, false)
-    };
-
-    let engine_error: Option<&str> = match provider.as_deref() {
-        Some(p) if is_valid_provider(p) => {
-            if p == "openai_compat" && model.as_deref().unwrap_or("").is_empty() {
-                Some("请在「AI 引擎」填写并保存 OpenAI 兼容模型标识。")
-            } else {
-                None
-            }
-        }
-        _ => Some("请先在「AI 引擎」选择并保存首选引擎。"),
-    };
-    let engine_ready = engine_error.is_none();
-
-    let effective_effort: Option<String> = match effort.as_deref() {
-        Some("medium" | "high" | "xhigh" | "max") => {
-            if provider.as_deref() == Some("workbuddy") {
-                None
-            } else {
-                Some("low".to_string())
-            }
-        }
-        Some(other) => Some(other.to_string()),
-        None => None,
-    };
-
-    let cur_prov = provider.as_deref().unwrap_or("");
-    let cur_ep = compat_base_url.as_deref().unwrap_or("");
-    let needs_reconfirm = if !enabled || !engine_ready || (cur_prov == "openai_compat" && is_local) {
-        false
-    } else {
-        let gp = granted_provider.as_deref().unwrap_or("");
-        let ge = granted_endpoint.as_deref().unwrap_or("");
-        gp.is_empty() || cur_prov != gp || (cur_prov == "openai_compat" && cur_ep != ge)
-    };
-
-    let endpoint_already_granted = if !engine_ready {
-        false
-    } else if cur_prov == "openai_compat" && is_local {
-        true
-    } else {
-        conn.query_row(
-            "SELECT allow_ai_summary, granted_provider, granted_endpoint
-             FROM book_lookup_settings WHERE document_id = ?",
-            params![document_id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)? != 0,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .ok()
-        .is_some_and(|(allowed, gp, ge)| {
-            if !allowed {
-                return false;
-            }
-            let old_p = gp.as_deref().unwrap_or("");
-            let old_e = ge.as_deref().unwrap_or("").trim();
-            !old_p.is_empty() && cur_prov == old_p && (cur_prov != "openai_compat" || cur_ep.trim() == old_e)
-        })
-    };
-
-    let mut guide = Value::Null;
-    let mut next_page = Value::Null;
-    let mut local_cast: Vec<Value> = Vec::new();
-
-    if page_start.is_some() || page_end.is_some() {
-        let (Some(ps), Some(pe)) = (page_start, page_end) else {
-            return None;
-        };
-        let ps_i = ps as i64;
-        let pe_i = pe as i64;
-        if ps_i < 0 || ps_i >= char_count || pe_i != (ps_i + GUIDE_PAGE_LENGTH).min(char_count) {
-            return None;
-        }
-        let page_text: String = conn
-            .query_row(
-                "SELECT substr(normalized_text, ?, ?) FROM source_documents WHERE document_id = ?",
-                params![ps_i + 1, pe_i - ps_i, document_id],
-                |row| row.get(0),
-            )
-            .ok()?;
-
-        let mode_key = format!("page:{active_mode}");
-        if let Ok(row_val) = conn.query_row(
-            "SELECT hook_or_bridge, cast_reminders_json, watch_points_json, verification_tier,
-                    provider, model, created_at, updated_at
-             FROM chapter_guides
-             WHERE document_id = ? AND snapshot_hash = ? AND start_offset = ? AND end_offset = ? AND guide_mode = ?",
-            params![document_id, snap, ps_i, pe_i, mode_key],
-            |row| {
-                let hook: String = row.get(0)?;
-                let cast_raw: String = row.get(1)?;
-                let watch_raw: String = row.get(2)?;
-                let tier: String = row.get::<_, Option<String>>(3)?.unwrap_or_else(|| "navigational_guide".into());
-                let g_prov: Option<String> = row.get(4)?;
-                let g_model: Option<String> = row.get(5)?;
-                let created_at: String = row.get(6)?;
-                let g_updated_at: String = row.get(7)?;
-                let cast_reminders: Value = serde_json::from_str(&cast_raw).unwrap_or_else(|_| json!([]));
-                let watch_raw_val: Value = serde_json::from_str(&watch_raw).unwrap_or_else(|_| json!([]));
-                let watch_points = verify_watch_points_fast(&page_text, ps_i, watch_raw_val);
-                Ok(json!({
-                    "document_id": document_id,
-                    "snapshot_hash": snap,
-                    "start_offset": ps_i,
-                    "end_offset": pe_i,
-                    "guide_mode": active_mode,
-                    "hook_or_bridge": hook,
-                    "cast_reminders": if cast_reminders.is_array() { cast_reminders } else { json!([]) },
-                    "watch_points": watch_points,
-                    "verification_tier": if tier.is_empty() { "navigational_guide".to_string() } else { tier },
-                    "provider": g_prov,
-                    "model": g_model,
-                    "created_at": created_at,
-                    "updated_at": g_updated_at,
-                }))
-            },
-        ) {
-            guide = row_val;
-        }
-
-        local_cast = local_page_cast_fast(&conn, document_id, &snap, &page_text, pe_i, 5);
-
-        if pe_i < char_count {
-            let next_end = (pe_i + GUIDE_PAGE_LENGTH).min(char_count);
-            let cached: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chapter_guides
-                     WHERE document_id = ? AND snapshot_hash = ? AND start_offset = ? AND end_offset = ? AND guide_mode = ?)",
-                    params![document_id, snap, pe_i, next_end, mode_key],
-                    |row| Ok(row.get::<_, i64>(0)? != 0),
-                )
-                .unwrap_or(false);
-            next_page = json!({
-                "start_offset": pe_i,
-                "end_offset": next_end,
-                "cached": cached,
-            });
-        }
-    }
-
-    Some(json!({
-        "document_id": document_id,
-        "snapshot_hash": snap,
-        "genre": genre,
-        "genre_label": genre_label,
-        "genre_lens_label": genre_lens_label,
-        "settings": {
-            "document_id": document_id,
-            "snapshot_hash": snap,
-            "enabled": enabled,
-            "guide_mode": setting_mode,
-            "default_collapsed": default_collapsed,
-            "granted_provider": granted_provider,
-            "granted_model": granted_model,
-            "granted_endpoint": granted_endpoint,
-            "updated_at": updated_at,
-        },
-        "active_mode": active_mode,
-        "engine": {
-            "provider": provider,
-            "provider_label": guide_provider_label(provider.as_deref()),
-            "model": model,
-            "effort": effective_effort,
-            "compat_base_url": compat_base_url,
-            "is_local": is_local,
-            "route_role": route_role,
-            "ready": engine_ready,
-            "error": engine_error,
-        },
-        "needs_reconfirm": needs_reconfirm,
-        "endpoint_already_granted": endpoint_already_granted,
-        "guide": guide,
-        "local_cast": local_cast,
-        "next_page": next_page,
-    }))
-}
-
 /// 在 Rust 侧纯本机 `< 1ms` 只读直查分页正文（`include_catalog = false` 翻页主路径）；异常或越界回退 Python。
 pub(crate) fn read_document_page_fast(
     library_path: &Path,
@@ -1587,7 +1087,7 @@ pub(crate) fn read_document_page_fast(
     let (char_count, text): (i64, String) = conn
         .query_row(
             "SELECT char_count, substr(normalized_text, ?, ?) FROM source_documents WHERE document_id = ?",
-            params![start + 1, GUIDE_PAGE_LENGTH, document_id],
+            params![start + 1, READER_PAGE_LENGTH, document_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()?;
@@ -1596,7 +1096,7 @@ pub(crate) fn read_document_page_fast(
     }
     let end_offset = start + text.chars().count() as i64;
     let previous_offset: Option<i64> = if start > 0 {
-        Some((start - GUIDE_PAGE_LENGTH).max(0))
+        Some((start - READER_PAGE_LENGTH).max(0))
     } else {
         None
     };
@@ -1614,7 +1114,7 @@ pub(crate) fn read_document_page_fast(
     }))
 }
 
-/// 在 Rust 侧纯本机 `< 2ms` 只读直查伴读气泡授权与伴读极速引擎状态（含与本页导览的同书端点共享）。
+/// 在 Rust 侧纯本机 `< 2ms` 只读直查伴读气泡授权与伴读极速引擎状态。
 pub(crate) fn read_quick_lookup_state_fast(
     library_path: &Path,
     document_id: &str,
@@ -1747,47 +1247,7 @@ pub(crate) fn read_quick_lookup_state_fast(
 
     let cur_prov = provider.as_deref().unwrap_or("");
     let cur_ep = compat_base_url.trim();
-    let shared_guide_grant = if !engine_ready {
-        false
-    } else {
-        conn.query_row(
-            "SELECT enabled, granted_provider, granted_endpoint
-             FROM book_guide_settings WHERE document_id = ?",
-            params![document_id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)? != 0,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .ok()
-        .is_some_and(|(enabled, gp, ge)| {
-            if !enabled {
-                return false;
-            }
-            if is_local {
-                return true;
-            }
-            let old_p = gp.as_deref().unwrap_or("");
-            let old_e = ge.as_deref().unwrap_or("").trim();
-            !old_p.is_empty() && cur_prov == old_p && (cur_prov != "openai_compat" || cur_ep == old_e)
-        })
-    };
-
-    let mut eff_allow_ai = allow_ai;
-    let mut eff_gp = granted_provider.clone();
-    let mut eff_gm = granted_model.clone();
-    let mut eff_ge = granted_endpoint.clone();
-    if shared_guide_grant && !eff_allow_ai {
-        eff_allow_ai = true;
-        eff_gp = provider.clone();
-        eff_gm = model.clone();
-        eff_ge = Some(compat_base_url.clone());
-    }
-
-    let needs_reconfirm = if shared_guide_grant || !allow_ai || !engine_ready || is_local {
+    let needs_reconfirm = if !allow_ai || !engine_ready || is_local {
         false
     } else {
         let old_p = granted_provider.as_deref().unwrap_or("");
@@ -1800,11 +1260,11 @@ pub(crate) fn read_quick_lookup_state_fast(
         "snapshot_hash": snap,
         "settings": {
             "allow_encyclopedia": allow_enc,
-            "allow_ai_summary": eff_allow_ai,
+            "allow_ai_summary": allow_ai,
             "auto_expand_context": auto_expand,
-            "granted_provider": eff_gp,
-            "granted_model": eff_gm,
-            "granted_endpoint": eff_ge,
+            "granted_provider": granted_provider,
+            "granted_model": granted_model,
+            "granted_endpoint": granted_endpoint,
             "updated_at": updated_at,
         },
         "engine": {
@@ -1827,11 +1287,10 @@ mod tests {
     use super::{
         clean_lookup_term, clear_custom_lexicon, get_custom_lexicon_status,
         import_custom_lexicon_file, load_lexicon_inner, lookup_with_conn,
-        parse_custom_lexicon_bytes, read_chapter_guide_state_fast, read_document_page_fast,
-        read_local_book_context_fast, read_quick_lookup_state_fast, sha256_hex_str,
+        parse_custom_lexicon_bytes, read_document_page_fast,
+        read_local_book_context_fast, read_quick_lookup_state_fast,
     };
     use rusqlite::{params, Connection};
-    use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1958,21 +1417,14 @@ mod tests {
     }
 
     #[test]
-    fn fast_chapter_guide_state_matches_python_contract_and_verifies_quotes() {
+    fn fast_reader_page_and_quick_lookup_state_match_python_contract() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let lib_path = std::env::temp_dir().join(format!("subtext-guide-fast-{stamp}.sqlite3"));
+        let lib_path = std::env::temp_dir().join(format!("subtext-fast-read-{stamp}.sqlite3"));
         let page_text = "第一章 寒夜\n林青推开木门，风雪扑面而来。";
         let char_count = page_text.chars().count() as i64;
-        let quote = "林青推开木门";
-        let q_start = page_text
-            .char_indices()
-            .position(|(b, _)| b == page_text.find(quote).unwrap())
-            .unwrap() as i64;
-        let q_end = q_start + quote.chars().count() as i64;
-        let q_hash = sha256_hex_str(quote);
 
         let conn = Connection::open(&lib_path).unwrap();
         conn.execute_batch(
@@ -1988,39 +1440,6 @@ mod tests {
                 start_offset INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 level INTEGER NOT NULL
-            );
-            CREATE TABLE book_profiles (
-                document_id TEXT NOT NULL,
-                snapshot_hash TEXT NOT NULL,
-                primary_genre TEXT NOT NULL
-            );
-            CREATE TABLE book_guide_settings (
-                document_id TEXT PRIMARY KEY,
-                snapshot_hash TEXT NOT NULL,
-                enabled INTEGER NOT NULL,
-                guide_mode TEXT NOT NULL,
-                default_collapsed INTEGER NOT NULL,
-                granted_provider TEXT,
-                granted_model TEXT,
-                granted_endpoint TEXT,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE chapter_guides (
-                document_id TEXT NOT NULL,
-                snapshot_hash TEXT NOT NULL,
-                start_offset INTEGER NOT NULL,
-                end_offset INTEGER NOT NULL,
-                guide_mode TEXT NOT NULL,
-                chapter_index INTEGER NOT NULL,
-                chapter_title TEXT NOT NULL,
-                hook_or_bridge TEXT NOT NULL,
-                cast_reminders_json TEXT NOT NULL,
-                watch_points_json TEXT NOT NULL,
-                verification_tier TEXT NOT NULL,
-                provider TEXT,
-                model TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
             );
             CREATE TABLE ai_engine_preferences (
                 provider TEXT PRIMARY KEY,
@@ -2051,6 +1470,17 @@ mod tests {
                 role_summary TEXT NOT NULL,
                 lifecycle TEXT NOT NULL,
                 alias_reveals_json TEXT NOT NULL
+            );
+            CREATE TABLE book_lookup_settings (
+                document_id TEXT PRIMARY KEY,
+                snapshot_hash TEXT NOT NULL,
+                allow_encyclopedia INTEGER NOT NULL,
+                allow_ai_summary INTEGER NOT NULL,
+                auto_expand_context INTEGER NOT NULL,
+                granted_provider TEXT,
+                granted_model TEXT,
+                granted_endpoint TEXT,
+                updated_at TEXT NOT NULL
             );",
         )
         .unwrap();
@@ -2072,37 +1502,13 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO book_guide_settings VALUES ('d1', 'snap1', 1, 'inquiry', 1, 'openai_compat', 'qwen-fast', 'http://127.0.0.1:11434/v1', '2026-01-01')",
+            "INSERT INTO book_lookup_settings VALUES ('d1', 'snap1', 0, 1, 0, 'openai_compat', 'qwen-fast', 'http://127.0.0.1:11434/v1', '2026-01-01')",
             [],
-        )
-        .unwrap();
-        let watch_json = json!([{
-            "tip": "留意推门动作。",
-            "anchor": { "start_offset": q_start, "end_offset": q_end, "quote_hash": q_hash }
-        }])
-        .to_string();
-        conn.execute(
-            "INSERT INTO chapter_guides VALUES ('d1', 'snap1', 0, ?, 'page:inquiry', 0, '本页导览', '风雪夜推门时，谁在暗中留意这道门缝？', '[]', ?, 'navigational_guide', 'openai_compat', 'qwen-fast', '2026-01-01', '2026-01-01')",
-            params![char_count, watch_json],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO knowledge_entities VALUES ('e1', 'd1', 'snap1', '陆尘', '[\"林青\"]', 'person', '主角', 'active', '[{\"alias\":\"林青\",\"first_chapter_index\":1,\"reveal_chapter_index\":1},{\"alias\":\"陆尘\",\"first_chapter_index\":2,\"reveal_chapter_index\":2}]')",
             [],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "CREATE TABLE book_lookup_settings (
-                document_id TEXT PRIMARY KEY,
-                snapshot_hash TEXT NOT NULL,
-                allow_encyclopedia INTEGER NOT NULL,
-                allow_ai_summary INTEGER NOT NULL,
-                auto_expand_context INTEGER NOT NULL,
-                granted_provider TEXT,
-                granted_model TEXT,
-                granted_endpoint TEXT,
-                updated_at TEXT NOT NULL
-            );",
         )
         .unwrap();
         drop(conn);
@@ -2123,21 +1529,6 @@ mod tests {
         let local_ctx = read_local_book_context_fast(&lib_path, "d1", "林青", "林青", 6, 8, 1);
         assert_eq!(local_ctx["book_entities"].as_array().unwrap().len(), 1);
         assert_eq!(local_ctx["book_entities"][0]["display_name"], "林青");
-
-        let st = read_chapter_guide_state_fast(&lib_path, "d1", None, Some(0), Some(char_count as u32))
-            .expect("fast guide state should succeed");
-        assert_eq!(st["engine"]["route_role"], "companion");
-        assert_eq!(st["engine"]["model"], "qwen-fast");
-        assert_eq!(st["engine"]["effort"], "low");
-        assert_eq!(st["genre_label"], "小说叙事");
-        assert_eq!(st["genre_lens_label"], "悬念追问");
-        assert_eq!(st["active_mode"], "inquiry");
-        assert_eq!(st["endpoint_already_granted"], true);
-        assert_eq!(st["guide"]["hook_or_bridge"], "风雪夜推门时，谁在暗中留意这道门缝？");
-        assert_eq!(st["guide"]["watch_points"][0]["anchor"]["verified_against_snapshot"], true);
-        assert_eq!(st["guide"]["watch_points"][0]["anchor"]["quote"], quote);
-        assert_eq!(st["local_cast"].as_array().unwrap().len(), 1);
-        assert_eq!(st["local_cast"][0]["name"], "林青");
 
         let _ = std::fs::remove_file(lib_path);
     }

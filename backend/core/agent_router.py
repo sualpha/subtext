@@ -19,10 +19,10 @@ from pathlib import Path
 
 ROUTER_KINDS = {
     "research_turn": 600, "cross_work": 600, "knowledge_build": 900,
-    "wiki_compile": 900, "passage": 600, "chapter_guide": 180,
+    "wiki_compile": 900, "passage": 600,
     "book_sync": 300, "semantic_index": 600, "precompute": 600,
 }
-MODEL_TASKS = {"research_turn", "cross_work", "knowledge_build", "wiki_compile", "passage", "chapter_guide"}
+MODEL_TASKS = {"research_turn", "cross_work", "knowledge_build", "wiki_compile", "passage"}
 ROUTER_PREFIX = b"\x1eSUBTEXT_CTL "
 from agent_task_schema import ROUTER_SCHEMA
 

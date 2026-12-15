@@ -28,7 +28,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::{imports::ImportDrafts, python::PROCESS_ERROR};
-use cloud_connect::{CloudConnectParams, CloudRuntimeStatus};
+use cloud_connect::{CloudCapacity, CloudConnectParams, CloudRuntimeStatus};
 
 const DEFAULT_PORT: u16 = 17890;
 const MAX_UPLOAD: usize = 256 * 1024 * 1024;
@@ -510,6 +510,14 @@ pub(crate) fn companion_gateway_status(app: AppHandle) -> Result<GatewayStatus, 
     read_status(&app)
 }
 
+#[tauri::command]
+pub(crate) async fn cloud_connect_capacity() -> Result<CloudCapacity, String> {
+    let url = cloud_connect::default_control_url();
+    tauri::async_runtime::spawn_blocking(move || cloud_connect::fetch_capacity(&url))
+        .await
+        .map_err(|_| PROCESS_ERROR.to_owned())?
+}
+
 fn start_gateway(app: &AppHandle, settings: Settings, manual_enable: bool) -> Result<Running, String> {
     let Settings { mut config, devices, pairing_days } = settings;
     let mode = config.effective_mode();
@@ -714,6 +722,27 @@ pub(crate) async fn configure_companion_gateway(
     }
 
     let pairing_days = pairing_days.map(PairingDays::try_from).transpose()?;
+    // 准备开启云端伴读前先核查云端剩余槽位；若已满（剩余为 0），直接阻止开启与配对。
+    if enabled && mode == GatewayMode::Cloud {
+        let already_running = app
+            .state::<CompanionGateway>()
+            .0
+            .lock()
+            .map_err(|_| PROCESS_ERROR)?
+            .running
+            .is_some();
+        if !already_running {
+            let check_url = config.cloud_control_url.clone();
+            if let Ok(Ok(cap)) = tauri::async_runtime::spawn_blocking(move || cloud_connect::fetch_capacity(&check_url)).await {
+                if cap.remaining_tunnels == 0 {
+                    return Err(format!(
+                        "当前云端伴读槽位已满（剩余 0 / {}），暂不可开启配对；请稍后刷新重试，或改用局域网直连 / 自定义域名。",
+                        cap.max_active_tunnels
+                    ));
+                }
+            }
+        }
+    }
     let gateway = app.state::<CompanionGateway>();
     let mut release_cloud_params: Option<CloudConnectParams> = None;
     {
@@ -776,6 +805,23 @@ pub(crate) fn renew_companion_pairing(app: AppHandle, revoke: bool) -> Result<Ga
         let gateway = app.state::<CompanionGateway>();
         let gateway = gateway.0.lock().map_err(|_| PROCESS_ERROR)?;
         let server = &gateway.running.as_ref().ok_or("请先启用伴读网关。")?.state;
+        if server.mode == GatewayMode::Cloud {
+            let has_origin = server.active_origin.lock().map_err(|_| PROCESS_ERROR).map(|o| !o.is_empty())?;
+            if !has_origin {
+                let is_full = server
+                    .cloud_status
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| {
+                        s.max_active_tunnels.is_some_and(|max| {
+                            max > 0 && s.active_tunnels.unwrap_or(0) >= max
+                        }) || s.message.contains("槽位已满")
+                    });
+                if is_full {
+                    return Err("当前云端伴读槽位已满（剩余 0 个），暂不可生成配对码，请稍后刷新重试。".into());
+                }
+            }
+        }
         let current_cfg = server.config.lock().map_err(|_| PROCESS_ERROR)?.clone();
         let mut auth = server.auth.lock().map_err(|_| PROCESS_ERROR)?;
         let pairing = Pairing::fresh(&app)?;
@@ -803,7 +849,7 @@ pub(crate) fn emit_all<T: Serialize + Clone>(app: &AppHandle, name: &'static str
     if let (Some(gateway), Ok(value)) = (app.try_state::<CompanionGateway>(), serde_json::to_value(payload)) {
         if let Ok(gateway) = gateway.0.lock() {
             if let Some(running) = gateway.running.as_ref() {
-                if matches!(name, "chapter-guide-finished" | "quick-lookup-finished") {
+                if name == "quick-lookup-finished" {
                     if let Ok(mut results) = running.state.recent_results.lock() {
                         if results.len() == 16 { results.pop_front(); }
                         results.push_back((name, value.clone()));

@@ -74,7 +74,7 @@ const factSearchKeyInput = ref('')
 const factSearchTesting = ref(false)
 const factSearchTestResult = ref<FactSearchTestResult | null>(null)
 const roleLabels: { role: TaskRole; label: string; desc: string }[] = [
-  { role: 'companion', label: '伴读极速通道（AI 导览 · 划词语境）', desc: '建议指定轻量快速模型（Flash / Mini / 本地小模型），实现翻页与划词秒级响应' },
+  { role: 'companion', label: '伴读极速通道（划词语境）', desc: '建议指定轻量快速模型（Flash / Mini / 本地小模型），实现划词 AI 语境秒级响应' },
   { role: 'research', label: '文学研究与主题导图', desc: '用于随行侧栏跨章分析、综合论述与主题导图两阶段生成' },
   { role: 'extraction', label: '结构化抽取', desc: '用于后台按需抽取文本实体与结构化笔记' },
   { role: 'verification', label: '独立证据复核', desc: '用于独立审查候选观点的原文支持与归属' },

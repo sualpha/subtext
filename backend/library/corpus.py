@@ -772,8 +772,6 @@ def delete_document(db, document_id):
         "reading_positions",
         "reading_bookmarks",
         "reading_annotations",
-        "book_guide_settings",
-        "chapter_guides",
         "document_reference_links",
         "document_reference_index_state",
         "document_media_anchors",

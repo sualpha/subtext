@@ -1,6 +1,6 @@
 import { invoke } from './utils/transport'
 
-export type AgentTaskKind = 'research_turn' | 'cross_work' | 'knowledge_build' | 'topic_map' | 'wiki_compile' | 'passage' | 'chapter_guide' | 'book_sync' | 'semantic_index'
+export type AgentTaskKind = 'research_turn' | 'cross_work' | 'knowledge_build' | 'topic_map' | 'wiki_compile' | 'passage' | 'book_sync' | 'semantic_index'
 export type AgentTaskState = 'queued' | 'running' | 'paused' | 'partial' | 'done' | 'failed' | 'cancelled' | 'interrupted'
 
 export interface AgentTask {
@@ -59,7 +59,7 @@ export interface AgentResume {
 
 export const agentTaskLabels: Record<AgentTaskKind, string> = {
   research_turn: '文学研究', cross_work: '多书研究', knowledge_build: '知识抽取', topic_map: '主题导图',
-  wiki_compile: 'Wiki 预编译', passage: '片段解读', chapter_guide: '本页导览', book_sync: '书源下载', semantic_index: '检索索引构建', // 沿用任务类型与历史记录，界面显示当前导览范围。
+  wiki_compile: 'Wiki 预编译', passage: '片段解读', book_sync: '书源下载', semantic_index: '检索索引构建',
 }
 
 export const agentRouterEnabled = () => invoke<boolean>('agent_router_enabled')

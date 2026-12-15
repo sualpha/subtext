@@ -14,11 +14,6 @@ import { startBookSync } from './bookSources'
 import { useBookSync } from './composables/useBookSync'
 import { useWikiCompile } from './composables/useWikiCompile'
 import {
-  cancelBookChapterGuide, getChapterGuideState, guideBoundsKey, saveChapterGuideSettings, // 使用正文页的实际码点范围。
-  startChapterGuideJob, type ChapterGuideFinishedEvent, type ChapterGuideState, // 每项任务只处理一页。
-  type ChapterGuideUpdateEvent, type GuideWatchAnchor, type PartialChapterGuide,
-} from './chapterGuide'
-import {
   ensureAndListPageReferences, type LocalQuoteMatch, type ReferenceLink,
 } from './quickLookup'
 import { ensureAndListPageStyles, type PageTextStyles } from './textStyles'
@@ -344,7 +339,7 @@ function handleWorkspaceDblClick(event: MouseEvent) {
 
   // 2) 正文与卡片文字区保留原有双击选词查词体验；双击阅读页左右留白或画布空白边距 → 切换双侧栏
   if (target.closest(
-    '.reading-prose-container, .chapter-guide-card, .return-banner, .banner-strip, .callout, '
+    '.reading-prose-container, .return-banner, .banner-strip, .callout, '
     + '.point-card, .pillar-card, .shelf-card, .shelf-row, .wiki-page-body, '
     + 'p, li, h1, h2, h3, h4, h5, h6, code, pre, blockquote, mark, table, img, svg',
   )) {
@@ -370,7 +365,7 @@ function isMobileFocusTarget(target: EventTarget | null) {
   return !target.closest(
     'button, a, input, select, textarea, label, [contenteditable], [role="button"], [role="dialog"], '
     + '.reading-prose-container, .selection-toolbar, .ann-inline-popover, .lookup-popover, '
-    + '.chapter-guide-card, .callout, .return-banner, p, li, h1, h2, h3, h4, h5, h6, img, svg',
+    + '.callout, .return-banner, p, li, h1, h2, h3, h4, h5, h6, img, svg',
   ) && (window.getSelection()?.isCollapsed ?? true)
 }
 
@@ -395,7 +390,7 @@ function isMobileScreenTapTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element) || !target.closest('.reader-pane')) return false
   if (target.closest(
     'button, a, input, select, textarea, label, mark, [contenteditable], [role="button"], [role="dialog"], '
-    + '.corpus-ref-link, .reader-media-figure, .chapter-guide-card, .selection-toolbar, .mobile-sel-handle, '
+    + '.corpus-ref-link, .reader-media-figure, .selection-toolbar, .mobile-sel-handle, '
     + '.ann-inline-popover, .lookup-popover, .toc-drawer, .mobile-toc-shade, .return-banner, .reader-pager, '
     + '.reader-paged-nav-zone, .reader-paged-footer',
   )) {
@@ -648,250 +643,10 @@ const pendingResearchPrompt = ref<{ id: number; title: string; question: string;
 const activeBookProfile = ref<BookProfile | null>(null)
 let promptCounter = 0
 
-// 本页导览按当前正文页与模式绑定加载、生成和取消状态。
-const guideState = ref<ChapterGuideState | null>(null) // 记录作品设置和本页缓存。
-const guidePartial = ref<PartialChapterGuide | null>(null) // 保存当前页的流式预览。
-const guideError = ref('') // 页面切换时清除上一页的错误。
-const guideJob = ref<{ requestId: number; docId: string; pageKey: string } | null>(null) // 同书只运行当前页或它的下一页任务。
-const guideConfirmOpen = ref(false)
-const guideConfirmBusy = ref(false)
-const guideConfirmError = ref('')
-const guideConfirmIsReconfirm = ref(false)
-const guideSaving = ref(false) // 保存模式与授权时暂停自动生成。
-const guidePageKey = computed(() => page.value ? guideBoundsKey(page.value.start_offset, page.value.end_offset) : null) // 页范围采用读取结果。
-const guideLoading = computed(() => !!guideJob.value && guideJob.value.pageKey === guidePageKey.value) // 后台预备不改变当前页的卡片。
-let guideLoadedPageKey: string | null = null // 未读取本页缓存前不发送请求。
-let guidePrewarmAttempt: string | null = null // 停留同页时不反复重试失败或空白的下一页。
-let guideLoadSeq = 0 // 区分并发的页状态查询。
-let guideRequestId = crypto.getRandomValues(new Uint32Array(1))[0]! * 1_000_000 // 区分同页重试与已经离开的请求。
-let guideTimer: number | undefined // 翻页防抖，避免快速浏览时重复请求。
-let stopGuideUpdate: UnlistenFn | undefined
-let stopGuideFinished: UnlistenFn | undefined
-
-function clearGuideTimer() { // 清除尚未开始的本页任务。
-  if (guideTimer !== undefined) window.clearTimeout(guideTimer) // 取消等待中的回调。
-  guideTimer = undefined // 下一页按新范围调度。
-}
-
-function stopPageGuide() { // 取消离开页面的导览生成。
-  clearGuideTimer() // 同时取消尚未发起的请求。
-  const job = guideJob.value // 只取消目前跟踪的请求。
-  guideJob.value = null // 立即停止显示旧页进度。
-  guidePartial.value = null // 不把流式内容带到后续页。
-  if (job) void cancelBookChapterGuide(job.docId, job.requestId).catch(() => {}) // 只影响这次请求。
-}
-
-function launchPageGuide(force = false, prewarm = false) { // 同一套请求既生成当前页，也可预备相邻页。
-  clearGuideTimer() // 手动重试接管已安排的自动请求。
-  if (companionWeb && !companionOnline.value) {
-    if (force) guideError.value = '连接桌面端后可生成本页导览。'
-    return
-  }
-  const docId = book.value?.document_id // 将请求绑定到正在阅读的快照。
-  const state = guideState.value // 检查用户已确认的配置。
-  const current = page.value // 绑定实际正在阅读的页。
-  const range = prewarm ? state?.next_page : current // 背景任务只使用后端返回的相邻页。
-  if (!docId || !state || state.document_id !== docId || !current?.text.trim() || !range || !state.settings.enabled
-    || guideLoadedPageKey !== guidePageKey.value || guideSaving.value || guideConfirmBusy.value || guideJob.value) return // 等待本页数据与设置就绪。
-  if (state.needs_reconfirm) { // 未确认新的模型端点时暂停发送正文。
-    if (force) void openGuideConfirmDialog(true) // 手动操作可以打开确认入口。
-    return // 自动请求保持暂停。
-  }
-  if (!state.engine.ready) { // 已缓存导览在模型不可用时仍可查看。
-    if (force) guideError.value = state.engine.error || '请先配置 AI 引擎。' // 手动生成时显示具体状态。
-    return // 等待模型可用。
-  }
-  if (!force && (guideError.value || returnPosition.value || activeTab.value !== 'reader' || reading.value)) return // 临时跳转不自动请求正文。
-  const pageKey = guideBoundsKey(range.start_offset, range.end_offset) // 给结果和取消操作绑定目标页。
-  if (prewarm) { // 当前页准备好后，才安排下一页。
-    if (!state.guide || state.next_page?.cached || guidePrewarmAttempt === pageKey) return // 复用现有作品授权，缓存命中时无需预备。
-    guidePrewarmAttempt = pageKey // 在当前页停留期间最多预备一次。
-  } else if (!force && state.guide) return // 同页同模式已命中缓存。
-  const requestId = ++guideRequestId // 每次生成分配唯一的界面请求标识。
-  guideError.value = '' // 新请求清理当前页的错误。
-  guideJob.value = { docId, requestId, pageKey } // 标记在途请求的实际目标页。
-  void startChapterGuideJob({ documentId: docId, range, requestId, guideMode: 'inquiry',
-    forceRegenerate: force, prewarmFrom: prewarm ? current.start_offset : undefined }).then(() => { // 预备时让后端核对前后两页相邻。
-    if (guideJob.value?.requestId !== requestId) void cancelBookChapterGuide(docId, requestId).catch(() => {}) // 覆盖任务登记前已切页的情况。
-  }).catch(err => {
-    if (guideJob.value?.requestId !== requestId) return // 忽略已经离开页面的启动结果。
-    stopPageGuide() // 清空失败请求的等待状态。
-    if (pageKey === guidePageKey.value) guideError.value = errorMessage(err) // 背景失败不打断正在阅读的页。
-  })
-}
-
-function schedulePageGuide() { // 当前页优先，闲下来立刻预备紧邻下一页。
-  clearGuideTimer() // 只保留最后一次打开页面的请求。
-  if (activeTab.value !== 'reader' || !page.value || reading.value || returnPosition.value || guideJob.value) return // 正常阅读时才自动排队。
-  if (guideLoadedPageKey !== guidePageKey.value) return // 等当前页状态读取完成。
-  const prewarm = Boolean(guideState.value?.guide) // 当前页命中缓存或已生成，即可预备紧邻下一页。
-  guideTimer = window.setTimeout(() => launchPageGuide(false, prewarm), prewarm ? 80 : 120) // 极短防抖跳过连续快速翻页，减少盲等。
-}
-
-async function refreshChapterGuideState(docId: string, autoKick = true) { // 加载精确页的已有导览与独立开关。
-  const seq = ++guideLoadSeq // 页变化后丢弃旧查询。
-  const range = page.value // 发送实际打开的页范围。
-  const key = guidePageKey.value // 用于确认异步结果属于当前页。
-  try {
-    const state = await getChapterGuideState(docId, range) // 命中缓存时只做本地读取。
-    if (unmounting || seq !== guideLoadSeq || book.value?.document_id !== docId || key !== guidePageKey.value) return // 不覆盖其他页的状态。
-    const completed = guideState.value?.guide // 翻页读取缓存时，在途的下一页导览可能刚好完成。
-    if (!state.guide && completed?.document_id === docId && completed.guide_mode === state.active_mode
-      && guideBoundsKey(completed.start_offset, completed.end_offset) === key) state.guide = completed // 保留已经到达的本页结果。
-    guideLoadedPageKey = key // 现在可以根据本页缓存决定是否生成。
-    guideState.value = state // 更新当前页及已确认的设置。
-    if (autoKick) schedulePageGuide() // 阅读状态允许时自动生成。
-  } catch (err) {
-    if (isCompanionConnectionError(err)) return
-    if (seq === guideLoadSeq && book.value?.document_id === docId) guideError.value = errorMessage(err) // 在当前阅读页提示读取失败。
-  }
-}
-
-watch([() => book.value?.document_id, guidePageKey], ([docId, pageKey], [previousDoc]) => { // 目录跳转和翻页统一通过正文页变化触发。
-  guideLoadSeq += 1 // 旧页未完成的状态查询失效。
-  guideLoadedPageKey = null // 等本页缓存读取完成才开始生成。
-  const running = guideJob.value // 翻到正在预备的页时保留原任务及已到达的流式内容。
-  clearGuideTimer() // 丢弃原阅读页尚未开始的定时请求。
-  if (running && (running.docId !== docId || running.pageKey !== pageKey)) stopPageGuide() // 跳过目标页时才取消。
-  guidePrewarmAttempt = null // 新页可以预备它自己的下一页。
-  guideError.value = '' // 清除上一页的加载或生成错误。
-  if (docId !== previousDoc) { // 换书时重新加载独立的授权。
-    guideState.value = null // 不复用另一作品的缓存。
-    guideConfirmOpen.value = false // 旧书的确认弹窗不能用于新书。
-  } // 同书翻页保留开关与显示偏好。
-  if (docId && page.value) void refreshChapterGuideState(docId) // 打开一页时读取其缓存。
-})
-
-watch([activeTab, reading, returnPosition], () => { // 等正常阅读视图可见且页定位完成后调度。
-  if (activeTab.value !== 'reader' || returnPosition.value) { // 离开阅读页或临时跳转时停止旧任务。
-    if (guideJob.value && !guideLoading.value) guidePrewarmAttempt = null // 返回同一页时允许继续尚未完成的预备。
-    stopPageGuide() // 暂停当前阅读之外的请求。
-  }
-  schedulePageGuide() // 进入正文或返回原阅读位置时继续。
-})
-
-async function updateGuideSettings(input: { enabled?: boolean; confirmEndpoint?: boolean }) { // 应用按书保存的开关与端点授权。
-  const documentId = book.value?.document_id // 将设置绑定到当前作品。
-  if (!documentId || guideSaving.value) return // 避免并发覆盖同一书的设置。
-  guideSaving.value = true // 保存过程中暂停新模型调用。
-  guideLoadSeq += 1 // 不采用保存前发出的旧设置查询。
-  stopPageGuide() // 正在运行的请求使用的是旧设置。
-  guidePrewarmAttempt = null // 重新允许预备紧邻下一页。
-  guideError.value = '' // 清除旧配置下的报错。
-  try {
-    const key = guidePageKey.value // 记录本次设置请求发起的页。
-    const updated = await saveChapterGuideSettings({ documentId, range: page.value, ...input }) // 保存并读取本页缓存。
-    if (book.value?.document_id !== documentId) return // 不把设置应用到已切换的书。
-    if (key === guidePageKey.value) { // 只直接采用当前页的缓存结果。
-      guideLoadSeq += 1 // 让更早发出的状态读取失效。
-      guideLoadedPageKey = key // 当前页的缓存已经随设置返回。
-      guideState.value = updated // 更新导览开关状态。
-    } else {
-      await refreshChapterGuideState(documentId, false) // 设置保存过程中翻页时重新读取新页。
-    }
-  } finally {
-    guideSaving.value = false // 本书的新设置可以用于后续导览。
-    schedulePageGuide() // 成功后自动补齐当前页导览。
-  }
-}
-
-async function handleToggleGuideEnabled() { // 为当前书打开确认或关闭自动导览。
-  if (guideState.value?.settings.enabled) {
-    try {
-      await updateGuideSettings({ enabled: false }) // 保留离线缓存并停止模型调用。
-    } catch (err) {
-      guideError.value = errorMessage(err) // 在阅读页提示关闭失败。
-    }
-    return
-  }
-  const docId = book.value?.document_id
-  if (docId) {
-    try {
-      const fresh = await getChapterGuideState(docId, page.value)
-      if (book.value?.document_id === docId) {
-        guideState.value = fresh
-        guideLoadedPageKey = guidePageKey.value
-        if (fresh.engine.ready && fresh.endpoint_already_granted) {
-          // 同书已在「AI 语境」确认过同一端点，或为本机模型：一键直开免重复打断弹窗
-          await updateGuideSettings({ enabled: true, confirmEndpoint: true })
-          return
-        }
-      }
-    } catch {
-      // 读取失败则回退到常规确认窗提示
-    }
-  }
-  await openGuideConfirmDialog(false) // 首次外部端点开启前显示页范围与模型端点。
-}
-
-async function openGuideConfirmDialog(isReconfirm: boolean) {
-  const docId = book.value?.document_id
-  if (!docId) return
-  guideConfirmError.value = ''
-  guideConfirmIsReconfirm.value = isReconfirm
-  try {
-    const key = guidePageKey.value // 将设置预览绑定到发起时的页。
-    const fresh = await getChapterGuideState(docId, page.value) // 显示最新模型与本页范围。
-    if (book.value?.document_id !== docId || guidePageKey.value !== key) return // 不弹出已离开页面的确认。
-    guideLoadedPageKey = key // 同时更新当前页的缓存状态。
-    guideState.value = fresh
-    if (!fresh.engine.ready) {
-      guideConfirmError.value = fresh.engine.error || '请先在「AI 引擎」完成模型配置。'
-    }
-    guideConfirmOpen.value = true
-  } catch (err) {
-    if (book.value?.document_id === docId) guideError.value = errorMessage(err) // 只在当前作品提示配置读取错误。
-  }
-}
-
-async function confirmEnableGuide() {
-  if (!book.value || guideConfirmBusy.value) return // 防止重复提交授权。
-  guideConfirmBusy.value = true
-  guideConfirmError.value = ''
-  try {
-    await updateGuideSettings({ enabled: true, confirmEndpoint: true }) // 明确确认页范围及目标引擎。
-    guideConfirmOpen.value = false
-  } catch (err) {
-    guideConfirmError.value = errorMessage(err)
-  } finally {
-    guideConfirmBusy.value = false
-    schedulePageGuide() // 确认结束后生成当前实际打开的一页。
-  }
-}
-
-async function handleToggleGuideCollapsed(collapsed: boolean) {
-  const docId = book.value?.document_id
-  if (!docId || !guideState.value) return
-  guideState.value = {
-    ...guideState.value,
-    settings: { ...guideState.value.settings, default_collapsed: collapsed },
-  }
-  await saveChapterGuideSettings({ documentId: docId, defaultCollapsed: collapsed }).catch(() => {})
-}
-
-function handleRegenerateGuide() { // 卡片只允许重试或重生成其所在的一页。
-  if (guideJob.value && !guideLoading.value) { // 用户手动操作优先于背景请求。
-    stopPageGuide() // 先取消正在预备的下一页。
-    guidePrewarmAttempt = null // 重新生成当前页后可继续预备。
-  } // 正在生成本页时不会重复提交。
-  launchPageGuide(true) // 跳过该页当前模式的已有缓存。
-}
-
-function handleLocateGuideQuote(anchor: GuideWatchAnchor) {
-  if (!book.value || !anchor.quote) return
-  void goToMatch({
-    start_offset: anchor.start_offset,
-    end_offset: anchor.end_offset,
-    match: anchor.quote,
-    before: '',
-    after: '',
-  })
-}
-
 function handleCatalogRebuilt(nextCatalog: Catalog) {
   catalog.value = nextCatalog
   const docId = book.value?.document_id // 目录重建只刷新与目录相关的引用。
-  if (docId && page.value) void refreshPageReferences(docId, page.value.start_offset, page.value.end_offset, true) // 当前页导览继续按已打开的正文范围展示。
+  if (docId && page.value) void refreshPageReferences(docId, page.value.start_offset, page.value.end_offset, true)
 }
 
 watch(() => book.value?.document_id, async docId => {
@@ -1037,7 +792,6 @@ async function refreshCompanionReading() {
   if (!id) return
   void refreshAnnotations()
   void refreshBookmarks()
-  void refreshChapterGuideState(id, false)
   // 先把手机本地尚未落盘或队列中的阅读位置推完，再检查桌面端是否真的有新进度，
   // 避免刚切页/亮屏重连时把本机未同步前的旧服务端位置误报成「桌面端已读至新位置」
   if (positionDirty) storeReadingPosition()
@@ -1588,9 +1342,6 @@ function configurePassage() {
 function closeEngineSettings() {
   dialog.value = resumeRecheckAfterSettings.value ? 'passage' : null
   resumeRecheckAfterSettings.value = false
-  if (book.value?.document_id) {
-    void refreshChapterGuideState(book.value.document_id, false)
-  }
 }
 
 function openStudies(studyId?: string) {
@@ -2242,7 +1993,6 @@ async function viewAgentTask(task: AgentTask) {
   const docId = task.document_id ?? Object.keys(task.snapshots ?? {})[0]
   if (docId) await openBookById(docId)
   if (task.kind === 'topic_map' || task.kind === 'knowledge_build') openTopicMapsSidebar()
-  else if (task.kind === 'chapter_guide') activeTab.value = 'reader'
   else if (task.kind === 'research_turn' || task.kind === 'cross_work') {
     companionMode.value = 'ai'
     companionCollapsed.value = false
@@ -2375,7 +2125,6 @@ function handleRestoredBackup() {
   notice.value = '研究空间已从备份恢复，已重新载入本地书库与快照。'
   void loadLibrary().then(() => {
     if (book.value?.document_id) {
-      void refreshChapterGuideState(book.value.document_id, false)
       void refreshBookmarks()
     }
   })
@@ -2427,39 +2176,6 @@ onMounted(() => {
     if (unmounting) unlisten()
     else stopIndexUpdates = unlisten
   }).catch(() => {})
-  void listen<ChapterGuideUpdateEvent>('chapter-guide-update', ({ payload }) => {
-    const job = guideJob.value // 只从当前请求接收流式预览。
-    if (!job || payload.document_id !== job.docId || payload.request_id !== job.requestId) return // 忽略旧页或上一次生成。
-    const progress = payload.progress // 其范围由后端绑定到同一正文页。
-    if (progress.phase === 'streaming' && progress.partial) guidePartial.value = progress.partial // 更新本页卡片的预览文本。
-  }).then(unlisten => {
-    if (unmounting) unlisten()
-    else stopGuideUpdate = unlisten
-  }).catch(() => {})
-  void listen<ChapterGuideFinishedEvent>('chapter-guide-finished', ({ payload }) => {
-    const job = guideJob.value // 匹配实际在途的当前页或预备任务。
-    if (!job || payload.document_id !== job.docId || payload.request_id !== job.requestId) return // 请求标识必须一致。
-    guideJob.value = null // 结束当前页的等待状态。
-    guidePartial.value = null // 完成后仅展示已核验结果。
-    const isCurrent = job.pageKey === guidePageKey.value // 翻到目标页后同一任务成为本页导览。
-    if (payload.state === 'finished' && payload.data && guideState.value) { // 应用本页任务的最终状态。
-      if (payload.data.needs_reconfirm && isCurrent) guideState.value = { ...guideState.value, needs_reconfirm: true } // 只有当前页的模型操作反馈端点变化。
-      else if (payload.data.guide && isCurrent) guideState.value = { ...guideState.value, guide: payload.data.guide } // 正在阅读时直接展示已完成结果。
-      else if (payload.data.guide && guideState.value.next_page) { // 后台完成时保留本页卡片并记录下一页已缓存。
-        guideState.value = { ...guideState.value, next_page: { ...guideState.value.next_page, cached: true } } // 翻页后按精确范围读取本地结果。
-      } // 没有内容的页不会产生结果缓存。
-      bookUsageRevision.value += 1 // 刷新作品 Token 用量。
-    } else if (isCurrent && payload.state === 'failed' && payload.error) { // 背景失败可以在实际翻到该页后重试。
-      guideError.value = payload.error // 错误只属于仍在阅读的页。
-    }
-    if (isCurrent && payload.data?.guide) {
-      if (companionWeb && book.value) void getChapterGuideState(book.value.document_id, page.value).catch(() => {})
-      schedulePageGuide()
-    } // 当前页完成后继续预备它的下一页。
-  }).then(unlisten => {
-    if (unmounting) unlisten()
-    else stopGuideFinished = unlisten
-  }).catch(() => {})
   void loadLibrary()
   void agentRouterEnabled().then(enabled => {
     if (unmounting || !enabled) return
@@ -2486,9 +2202,6 @@ onBeforeUnmount(() => {
   extraUnlisteners.forEach(stop => stop())
   if (taskTimer !== undefined) clearTimeout(taskTimer)
   stopIndexUpdates?.()
-  stopGuideUpdate?.()
-  stopGuideFinished?.()
-  stopPageGuide() // 卸载时取消本页生成和等待中的计时器。
   clearImmersiveHideTimer()
   if (bookmarkToastTimer !== undefined) window.clearTimeout(bookmarkToastTimer)
   document.removeEventListener('visibilitychange', saveWhenHidden)
@@ -2914,10 +2627,6 @@ onBeforeUnmount(() => {
             :error="readerError"
             :progress-error="progressError"
             :preferences="readingPreferences"
-            :guide-state="guideState"
-            :guide-loading="guideLoading"
-            :guide-partial="guideLoading ? guidePartial : null"
-            :guide-error="guideError"
             @turn-page="turnPage"
             @jump-chapter="jumpToChapter"
             @jump-to-offset="jumpToOffset"
@@ -2931,11 +2640,6 @@ onBeforeUnmount(() => {
             @reading-scroll="handleReaderScroll"
             @analyze-selection="openPassage($event, true)"
             @attach-to-research="attachToResearch"
-            @toggle-guide-enabled="handleToggleGuideEnabled"
-            @regenerate-guide="handleRegenerateGuide"
-            @toggle-guide-collapsed="handleToggleGuideCollapsed"
-            @locate-guide-quote="handleLocateGuideQuote"
-            @reconfirm-guide-endpoint="openGuideConfirmDialog(true)"
             @jump-reference="handleJumpReference"
             @save-lookup-annotation="handleSaveLookupAnnotation"
             @deep-research-lookup="handleDeepResearchLookup"
@@ -3114,7 +2818,7 @@ onBeforeUnmount(() => {
       v-if="dialog === 'engines'"
       :initial-tab="engineInitialTab"
       @close="closeEngineSettings"
-      @updated="engineSettings = $event; semanticRevision += 1; if (book?.document_id) void refreshChapterGuideState(book.document_id, false)"
+      @updated="engineSettings = $event; semanticRevision += 1"
     />
     <WorkspaceBackup
       v-if="dialog === 'backup'"
@@ -3165,59 +2869,6 @@ onBeforeUnmount(() => {
       @open-bg-sync="dialog = 'discovery'"
       @pause-bg-sync="pauseBackgroundSync"
     />
-    <DialogFrame
-      v-if="guideConfirmOpen && book && guideState"
-      :title="guideConfirmIsReconfirm ? '确认 AI 导览模型端点' : `为《${book.title}》开启 AI 导览`"
-      :busy="guideConfirmBusy"
-      @close="guideConfirmOpen = false"
-    >
-      <p style="margin-top: 0;">
-        开启后页首以单行启发微导览（约 24–46 字）抛出一句阅读思考或文本内处境，不做概括剧透、不推挤正文；当前页就绪后在后台静默预备紧邻下一页。确认一次本书端点后，书内划词「AI 语境」也将免重复弹窗。
-      </p>
-      <div class="callout callout-info" style="margin: 12px 0;">
-        <div class="callout-body" style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px;">
-          <div>
-            <strong>体裁自适应视角：</strong>
-            {{ guideState.genre_label || '小说叙事' }} · {{ guideState.genre_lens_label || '悬念追问' }}
-          </div>
-          <div>
-            <strong>当前模型路由：</strong>
-            {{ guideState.engine.provider_label }}
-            <template v-if="guideState.engine.model"> · <span class="mono">{{ guideState.engine.model }}</span></template>
-            <template v-if="guideState.engine.route_role === 'companion'">（伴读极速通道）</template>
-            <template v-else-if="guideState.engine.effort">（推理强度自动压低至 {{ guideState.engine.effort }}）</template>
-          </div>
-          <div v-if="guideState.engine.compat_base_url">
-            <strong>目标端点：</strong><span class="mono">{{ guideState.engine.compat_base_url }}</span>
-            （{{ guideState.engine.is_local ? '本机服务' : '外部 HTTPS 端点' }}）
-          </div>
-          <div>
-            <strong>发送范围：</strong>按作品体裁仅发送当前页及紧邻下一页的页首片段（1,200–1,800 码点，防剧透页尾），每次最多附带 360 个码点页前衔接。
-          </div>
-        </div>
-      </div>
-      <p v-if="guideConfirmError" class="callout callout-danger" role="alert">{{ guideConfirmError }}</p>
-      <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; flex-wrap: wrap;">
-        <button
-          type="button"
-          class="btn btn-secondary"
-          @click="guideConfirmOpen = false; openEnginesDialog(guideState.engine.ready ? 'routing' : 'engine')"
-        >
-          {{ guideState.engine.ready ? '配置伴读极速模型' : '去配置 AI 引擎' }}
-        </button>
-        <button type="button" class="btn btn-ghost" :disabled="guideConfirmBusy" @click="guideConfirmOpen = false">
-          暂不开启
-        </button>
-        <button
-          type="button"
-          class="btn btn-primary"
-          :disabled="guideConfirmBusy || !guideState.engine.ready"
-          @click="confirmEnableGuide"
-        >
-          {{ guideConfirmIsReconfirm ? '确认并继续' : '确认开启本页导览' }}
-        </button>
-      </div>
-    </DialogFrame>
 
     <DialogFrame v-if="wikiCompilePreview" title="确认 Wiki 预编译" :busy="!!wikiCompile"
       @close="wikiCompilePreview = undefined">
