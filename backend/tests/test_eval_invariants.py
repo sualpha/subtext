@@ -143,17 +143,17 @@ class EvalInvariantsAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([s["session_id"] for s in rs.list_sessions(db, self.doc_a)], [s_a["session_id"]])
             self.assertEqual([s["session_id"] for s in rs.list_sessions(db, self.doc_b)], [s_b["session_id"]])
 
-            # T20: 按任务路由至 openai_compat 但未填模型时，严禁静默回退到首选的 codex 云端引擎！
+            # T20: 统一使用首选引擎，忽略旧版 ai_task_routing 残留；首选为 openai_compat 但未填模型时明确报错、绝不静默回退！
             engine.save_preferences(db, "codex", "demo-codex", "medium")
-            engine.save_task_routing(db, {
-                "research": {"provider": "openai_compat", "model": None, "effort": None},
-                "extraction": {"provider": None, "model": None, "effort": None},
-                "verification": {"provider": "workbuddy", "model": "wb-check", "effort": None},
-            })
-            with self.assertRaisesRegex(engine.EngineError, "不会静默回退"):
-                engine.resolve_task_profile(db, "research")
+            db.execute(
+                "INSERT INTO ai_task_routing (role, provider, model, effort) VALUES ('verification', 'workbuddy', 'wb-check', NULL)"
+            )
+            db.commit()
+            self.assertEqual(engine.resolve_task_profile(db, "research")["provider"], "codex")
             self.assertEqual(engine.resolve_task_profile(db, "extraction")["provider"], "codex")
-            self.assertEqual(engine.resolve_task_profile(db, "verification")["provider"], "workbuddy")
+            self.assertEqual(engine.resolve_task_profile(db, "verification")["provider"], "codex")
+            engine.save_preferences(db, "openai_compat", None, None)
+            self.assertIsNotNone(engine.task_model_error(engine.resolve_task_profile(db, "research")))
 
     def test_T15_T23_backup_excludes_keys_and_preserves_new_tables(self):
         """T15 / T23：备份排除凭据并完整保留知识库/Wiki/专题/外部考据，恢复后可访问。"""
@@ -179,21 +179,16 @@ class EvalInvariantsAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(gr.list_external_references(db, self.doc_a)), 1)
             self.assertEqual(sem.semantic_status(db, self.doc_a)["status"], "ready")
 
-    async def test_T02_T03_T09_counterfactual_attribution_output_boundary_and_separate_verifier_routing(self):
-        """T02 / T03 / T09 / T20 / INV-17 / INV-18：反事实/无依据拦截、言说与事实分离、超边界摘要撤回及独立复核模型分工。"""
+    async def test_T02_T03_T09_counterfactual_attribution_output_boundary_and_independent_verifier(self):
+        """T02 / T03 / T09 / T20 / INV-17 / INV-18：反事实/无依据拦截、言说与事实分离、超边界摘要撤回及独立证据复核。"""
         with closing(corpus.open_library(self.db_path)) as db:
             engine.save_preferences(db, "codex", "research-m", "medium")
-            engine.save_task_routing(db, {
-                "research": {"provider": "codex", "model": "research-m", "effort": "high"},
-                "extraction": {"provider": "codex", "model": "extract-m", "effort": None},
-                "verification": {"provider": "workbuddy", "model": "verify-m", "effort": None},
-            })
             session = rs.create_session(db, self.doc_a, title="反事实与边界测试")
             preview = rs.prepare_turn_preview(db, self.doc_a, session["session_id"], "林知远是否去过江南？")
             self.assertEqual(preview["provider"], "codex")
             self.assertEqual(preview["model"], "research-m")
-            self.assertEqual(preview["verify_provider"], "workbuddy")
-            self.assertEqual(preview["verify_model"], "verify-m")
+            self.assertEqual(preview["verify_provider"], "codex")
+            self.assertEqual(preview["verify_model"], "research-m")
 
             class FakePrimary:
                 def __init__(self, reply):

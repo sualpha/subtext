@@ -126,21 +126,6 @@ pub async fn save_compat_config(
     .await
 }
 
-#[tauri::command]
-pub async fn load_task_routing(app: AppHandle) -> Result<Value, String> {
-    call_python(app, SETTINGS_ENGINE, json!({ "command": "read_task_routing" })).await
-}
-
-#[tauri::command]
-pub async fn save_task_routing(app: AppHandle, routing: Value) -> Result<Value, String> {
-    call_python(
-        app,
-        SETTINGS_ENGINE,
-        json!({ "command": "save_task_routing", "routing": routing }),
-    )
-    .await
-}
-
 #[derive(Deserialize)]
 pub struct FactSearchConfigInput {
     provider: String,

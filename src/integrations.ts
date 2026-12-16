@@ -42,9 +42,11 @@ export interface AiUsageRecord {
 export interface AiUsageSummary {
   today_calls: number
   total_calls: number
+  unknown_calls: number
   tokens_status: 'reported' | 'unknown' | string
   reported_prompt_tokens?: number
   reported_completion_tokens?: number
+  providers: (Omit<DocumentAiUsage, 'document_id'> & { provider: string })[]
   recent: AiUsageRecord[]
 }
 
@@ -72,16 +74,6 @@ export const saveCompatConfig = (config: {
 export const loadAiUsage = () => invoke<AiUsageSummary>('load_ai_usage')
 export const loadDocumentAiUsage = (documentId: string) =>
   invoke<DocumentAiUsage>('load_document_ai_usage', { documentId })
-
-export type TaskRole = 'companion' | 'research' | 'extraction' | 'verification' | 'subagent'
-
-export interface TaskRouteEntry {
-  provider: Provider | null
-  model: string | null
-  effort: string | null
-}
-
-export type TaskRouting = Record<TaskRole, TaskRouteEntry>
 
 export interface EmbeddingConfig {
   backend: 'local_bge' | 'openai_compat' | 'local_tfidf'
@@ -153,8 +145,6 @@ export interface SemanticSearchResult {
   results: SemanticHit[]
 }
 
-export const loadTaskRouting = () => invoke<TaskRouting>('load_task_routing')
-export const saveTaskRouting = (routing: TaskRouting) => invoke<TaskRouting>('save_task_routing', { routing })
 export const loadEmbeddingConfig = () => invoke<EmbeddingConfig>('load_embedding_config')
 export const saveEmbeddingConfig = (backend: EmbeddingConfig['backend'], model?: string | null) =>
   invoke<EmbeddingConfig>('save_embedding_config', { backend, model: model || null })

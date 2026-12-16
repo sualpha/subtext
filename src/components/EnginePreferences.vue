@@ -1,24 +1,24 @@
 <script setup lang="ts">
-import { Activity, AlertTriangle, Cpu, Globe, KeyRound, Layers, RefreshCw, Trash2 } from '@lucide/vue'
+import { Activity, AlertTriangle, Cpu, Globe, KeyRound, RefreshCw, Search, Trash2 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   loadAiUsage, loadCompatConfig, loadEmbeddingConfig, loadFactSearchConfig,
-  endWorkBuddyLogin, loadEngineSettings, loadTaskRouting, probeEngine, saveCompatConfig,
-  saveEmbeddingConfig, saveEngineSettings, saveFactSearchConfig, saveTaskRouting, startWorkBuddyLogin,
+  endWorkBuddyLogin, loadEngineSettings, probeEngine, saveCompatConfig,
+  saveEmbeddingConfig, saveEngineSettings, saveFactSearchConfig, startWorkBuddyLogin,
   testFactSearchConfig,
   type AiUsageSummary, type CompatConfig, type EmbeddingConfig,
   type EngineSettings, type EngineStatus, type FactSearchConfig, type FactSearchProvider,
-  type FactSearchTestResult, type Provider, type TaskRole, type TaskRouting,
+  type FactSearchTestResult, type Provider,
 } from '../integrations'
 import { errorMessage } from '../library'
 import DialogFrame from './DialogFrame.vue'
 
 const props = defineProps<{
-  initialTab?: 'engine' | 'routing' | 'usage'
+  initialTab?: 'engine' | 'retrieval' | 'usage'
 }>()
 const emit = defineEmits<{ close: []; updated: [settings: EngineSettings] }>()
 
-const tab = ref<'engine' | 'routing' | 'usage'>(props.initialTab ?? 'engine')
+const tab = ref<'engine' | 'retrieval' | 'usage'>(props.initialTab ?? 'engine')
 const provider = ref<Provider>('codex')
 const settings = ref<EngineSettings>({ active: null, profiles: {} })
 const statuses = ref<Partial<Record<Provider, EngineStatus>>>({})
@@ -48,17 +48,10 @@ const usage = ref<AiUsageSummary | null>(null)
 const usageLoading = ref(false)
 const usageError = ref('')
 
-// Task routing (D07)
-const taskRouting = ref<TaskRouting>({
-  companion: { provider: null, model: null, effort: null },
-  research: { provider: null, model: null, effort: null },
-  extraction: { provider: null, model: null, effort: null },
-  verification: { provider: null, model: null, effort: null },
-  subagent: { provider: null, model: null, effort: null },
-})
-const routingSaving = ref(false)
-const routingError = ref('')
-const routingNotice = ref('')
+// Retrieval & fact search settings
+const retrievalSaving = ref(false)
+const retrievalError = ref('')
+const retrievalNotice = ref('')
 const embedConfig = ref<EmbeddingConfig>({
   backend: 'local_bge',
   model: 'bge-small-zh-v1.5-int8',
@@ -73,13 +66,6 @@ const factSearch = ref<FactSearchConfig>({
 const factSearchKeyInput = ref('')
 const factSearchTesting = ref(false)
 const factSearchTestResult = ref<FactSearchTestResult | null>(null)
-const roleLabels: { role: TaskRole; label: string; desc: string }[] = [
-  { role: 'companion', label: '伴读极速通道（划词语境）', desc: '建议指定轻量快速模型（Flash / Mini / 本地小模型），实现划词 AI 语境秒级响应' },
-  { role: 'research', label: '文学研究与主题导图', desc: '用于随行侧栏跨章分析、综合论述与主题导图两阶段生成' },
-  { role: 'extraction', label: '结构化抽取', desc: '用于后台按需抽取文本实体与结构化笔记' },
-  { role: 'verification', label: '独立证据复核', desc: '用于独立审查候选观点的原文支持与归属' },
-  { role: 'subagent', label: 'RLM 扫章与 Wiki 预编译子智能体', desc: '可选指定高速模型负责并发逐章精读与骨架编译' },
-]
 
 const names: Record<Provider, string> = {
   codex: 'Codex CLI',
@@ -131,21 +117,20 @@ async function refreshUsage() {
   }
 }
 
+function formatTokens(value?: number | null) {
+  return value == null ? '未知' : value.toLocaleString('zh-CN')
+}
+
 onMounted(async () => {
   try {
-    const [loadedSettings, loadedCompat, loadedRouting, loadedEmbed, loadedFactSearch] = await Promise.all([
+    const [loadedSettings, loadedCompat, loadedEmbed, loadedFactSearch] = await Promise.all([
       loadEngineSettings(),
       loadCompatConfig(),
-      loadTaskRouting(),
       loadEmbeddingConfig(),
       loadFactSearchConfig(),
     ])
     settings.value = loadedSettings
     compat.value = loadedCompat
-    taskRouting.value = {
-      ...taskRouting.value,
-      ...loadedRouting,
-    }
     embedConfig.value = loadedEmbed
     factSearch.value = loadedFactSearch
     embedModelInput.value = loadedEmbed.backend === 'openai_compat' ? loadedEmbed.model : ''
@@ -159,13 +144,12 @@ onMounted(async () => {
   void refreshUsage()
 })
 
-async function saveRouting() {
-  if (routingSaving.value) return
-  routingSaving.value = true
-  routingError.value = ''
-  routingNotice.value = ''
+async function saveRetrieval() {
+  if (retrievalSaving.value) return
+  retrievalSaving.value = true
+  retrievalError.value = ''
+  retrievalNotice.value = ''
   try {
-    taskRouting.value = await saveTaskRouting(taskRouting.value)
     const targetBackend = embedConfig.value.backend === 'openai_compat' ? 'openai_compat' : 'local_bge'
     embedConfig.value = await saveEmbeddingConfig(
       targetBackend,
@@ -178,20 +162,20 @@ async function saveRouting() {
       clear_key: false,
     })
     factSearchKeyInput.value = ''
-    routingNotice.value = '已保存按任务模型分工、向量索引与史实考据搜索源配置。'
+    retrievalNotice.value = '已保存向量索引与史实考据搜索源配置。'
     emit('updated', { ...settings.value })
   } catch (err) {
-    routingError.value = errorMessage(err)
+    retrievalError.value = errorMessage(err)
   } finally {
-    routingSaving.value = false
+    retrievalSaving.value = false
   }
 }
 
 async function clearFactSearchKey() {
-  if (routingSaving.value) return
-  routingSaving.value = true
-  routingError.value = ''
-  routingNotice.value = ''
+  if (retrievalSaving.value) return
+  retrievalSaving.value = true
+  retrievalError.value = ''
+  retrievalNotice.value = ''
   try {
     factSearch.value = await saveFactSearchConfig({
       provider: factSearch.value.provider,
@@ -200,11 +184,11 @@ async function clearFactSearchKey() {
     })
     factSearchKeyInput.value = ''
     factSearchTestResult.value = null
-    routingNotice.value = '已从系统凭据存储移除考据搜索 API Key。'
+    retrievalNotice.value = '已从系统凭据存储移除考据搜索 API Key。'
   } catch (err) {
-    routingError.value = errorMessage(err)
+    retrievalError.value = errorMessage(err)
   } finally {
-    routingSaving.value = false
+    retrievalSaving.value = false
   }
 }
 
@@ -212,7 +196,7 @@ async function runFactSearchTest() {
   if (factSearchTesting.value) return
   factSearchTesting.value = true
   factSearchTestResult.value = null
-  routingError.value = ''
+  retrievalError.value = ''
   try {
     if (factSearchKeyInput.value.trim()) {
       factSearch.value = await saveFactSearchConfig({
@@ -355,8 +339,8 @@ async function saveEngine() {
       <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'engine'" @click="tab = 'engine'">
         <Cpu aria-hidden="true" />引擎与模型
       </button>
-      <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'routing'" @click="tab = 'routing'">
-        <Layers aria-hidden="true" />分工与考据
+      <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'retrieval'" @click="tab = 'retrieval'">
+        <Search aria-hidden="true" />检索与考据
       </button>
       <button type="button" class="segmented-btn" style="flex: 1; justify-content: center;" role="tab" :aria-selected="tab === 'usage'" @click="tab = 'usage'; void refreshUsage()">
         <Activity aria-hidden="true" />调用记录
@@ -491,46 +475,8 @@ async function saveEngine() {
       </div>
     </form>
 
-    <!-- Tab 2: Task Routing (D07) -->
-    <form v-else-if="tab === 'routing'" class="form-grid" @submit.prevent="saveRouting">
-      <p class="field-help">
-        默认所有任务共享首选引擎；也可按任务单独指定引擎与模型。若显式路由的配置失败，系统不会静默切换至其他云端模型（T20）。
-      </p>
-
-      <div v-for="item in roleLabels" :key="item.role" class="point-card">
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-          <strong style="font-size: 13px;">{{ item.label }}</strong>
-          <span class="field-help">{{ item.desc }}</span>
-        </div>
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-          <select
-            :value="taskRouting[item.role].provider ?? ''"
-            class="select"
-            :disabled="routingSaving"
-            @change="taskRouting[item.role].provider = (($event.target as HTMLSelectElement).value || null) as Provider | null; if (!taskRouting[item.role].provider) taskRouting[item.role].model = null"
-          >
-            <option value="">跟随首选引擎（共享）</option>
-            <option value="codex">Codex CLI</option>
-            <option value="workbuddy">WorkBuddy CLI</option>
-            <option value="openai_compat">OpenAI 兼容 / 本地模型</option>
-          </select>
-          <input
-            v-model="taskRouting[item.role].model"
-            class="input mono"
-            :list="taskRouting[item.role].provider ? `routing-models-${taskRouting[item.role].provider}` : undefined"
-            :disabled="routingSaving || !taskRouting[item.role].provider"
-            :placeholder="item.role === 'companion' ? '例如 flash / mini / haiku / 本地小模型' : '模型标识（CLI 可留空用默认）'"
-          />
-        </div>
-      </div>
-      <datalist
-        v-for="prov in (['codex', 'workbuddy', 'openai_compat'] as const)"
-        :id="`routing-models-${prov}`"
-        :key="prov"
-      >
-        <option v-for="m in (statuses[prov]?.models ?? [])" :key="m.id" :value="m.id">{{ m.label }}</option>
-      </datalist>
-
+    <!-- Tab 2: Retrieval & Fact Search -->
+    <form v-else-if="tab === 'retrieval'" class="form-grid" @submit.prevent="saveRetrieval">
       <div class="point-card">
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
           <strong style="font-size: 13px;">语义检索向量引擎</strong>
@@ -540,7 +486,7 @@ async function saveEngine() {
           <select
             :value="embedConfig.backend === 'openai_compat' ? 'openai_compat' : 'local_bge'"
             class="select"
-            :disabled="routingSaving"
+            :disabled="retrievalSaving"
             @change="embedConfig.backend = (($event.target as HTMLSelectElement).value as EmbeddingConfig['backend'])"
           >
             <option value="local_bge">内置 BGE-Small 中文向量（默认 · 纯离线）</option>
@@ -550,7 +496,7 @@ async function saveEngine() {
             v-if="embedConfig.backend === 'openai_compat'"
             v-model="embedModelInput"
             class="input mono"
-            :disabled="routingSaving"
+            :disabled="retrievalSaving"
             placeholder="例如 bge-m3 / nomic-embed-text"
           />
           <input
@@ -573,7 +519,7 @@ async function saveEngine() {
           <select
             :value="factSearch.provider"
             class="select"
-            :disabled="routingSaving || factSearchTesting"
+            :disabled="retrievalSaving || factSearchTesting"
             @change="factSearch.provider = (($event.target as HTMLSelectElement).value as FactSearchProvider); factSearchTestResult = null"
           >
             <option value="builtin_humanities">内置免费人文专库（CBDB + 百科 + 维基 + OpenAlex）</option>
@@ -587,14 +533,14 @@ async function saveEngine() {
             v-model="factSearchKeyInput"
             type="password"
             class="input mono"
-            :disabled="routingSaving || factSearchTesting || !factSearch.keychain_available"
+            :disabled="retrievalSaving || factSearchTesting || !factSearch.keychain_available"
             :placeholder="factSearch.has_api_key ? '已存系统钥匙串（留空保持不变）' : '输入搜索 API Key（存系统钥匙串）'"
           />
           <input
             v-else-if="factSearch.provider === 'searxng'"
             v-model="factSearch.base_url"
             class="input mono"
-            :disabled="routingSaving || factSearchTesting"
+            :disabled="retrievalSaving || factSearchTesting"
             placeholder="例如 http://127.0.0.1:8080"
           />
           <input
@@ -621,7 +567,7 @@ async function saveEngine() {
               v-if="factSearch.has_api_key && factSearch.provider !== 'builtin_humanities' && factSearch.provider !== 'searxng'"
               type="button"
               class="btn btn-sm btn-ghost"
-              :disabled="routingSaving || factSearchTesting"
+              :disabled="retrievalSaving || factSearchTesting"
               @click="clearFactSearchKey"
             >
               <Trash2 style="width: 12px; height: 12px;" aria-hidden="true" />清除 Key
@@ -629,7 +575,7 @@ async function saveEngine() {
             <button
               type="button"
               class="btn btn-sm btn-secondary"
-              :disabled="routingSaving || factSearchTesting"
+              :disabled="retrievalSaving || factSearchTesting"
               @click="runFactSearchTest"
             >
               <RefreshCw :class="{ spin: factSearchTesting }" style="width: 12px; height: 12px;" aria-hidden="true" />
@@ -647,12 +593,12 @@ async function saveEngine() {
         </p>
       </div>
 
-      <div v-if="routingError" class="callout callout-danger" role="alert">{{ routingError }}</div>
-      <div v-if="routingNotice" class="callout callout-success" role="status">{{ routingNotice }}</div>
+      <div v-if="retrievalError" class="callout callout-danger" role="alert">{{ retrievalError }}</div>
+      <div v-if="retrievalNotice" class="callout callout-success" role="status">{{ retrievalNotice }}</div>
 
       <div class="dialog-actions">
-        <button class="btn btn-primary" type="submit" :disabled="routingSaving">
-          {{ routingSaving ? '正在保存…' : '保存任务分工配置' }}
+        <button class="btn btn-primary" type="submit" :disabled="retrievalSaving">
+          {{ retrievalSaving ? '正在保存…' : '保存检索与考据配置' }}
         </button>
       </div>
     </form>
@@ -672,11 +618,7 @@ async function saveEngine() {
                 ? `${((usage.reported_prompt_tokens ?? 0) + (usage.reported_completion_tokens ?? 0)).toLocaleString('zh-CN')}`
                 : '未知' }}
             </span>
-            <span class="stat-label">
-              {{ usage.tokens_status === 'reported'
-                ? `已上报 Token（输入 ${usage.reported_prompt_tokens} / 输出 ${usage.reported_completion_tokens}）`
-                : 'CLI 未上报 Token 时明确标为未知' }}
-            </span>
+            <span class="stat-label">已上报 Token</span>
           </div>
           <div class="stat-tile">
             <span class="stat-value tabular">{{ usage.total_calls }}</span>
@@ -684,9 +626,22 @@ async function saveEngine() {
           </div>
         </div>
 
-        <p class="field-help">
-          本地任务日志仅记录时间、引擎、模型、调用次数、已上报 Token 与结果状态，不记录密钥、私有原文或私人问题。
-        </p>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <p class="field-help" style="margin: 0;">
+            <template v-if="usage.unknown_calls">{{ usage.unknown_calls }} 次调用未完整上报 · </template>仅统计 Subtext 发起的模型调用
+          </p>
+          <button class="btn btn-sm btn-ghost" type="button" :disabled="usageLoading" @click="refreshUsage">刷新</button>
+        </div>
+
+        <div v-if="usage.providers.length" style="display: grid; gap: 6px;">
+          <div v-for="item in usage.providers" :key="item.provider" class="point-card">
+            <strong>{{ names[item.provider as Provider] || item.provider }}</strong>
+            <p class="field-help">
+              {{ item.calls }} 次 · 输入 {{ formatTokens(item.prompt_tokens) }} / 输出 {{ formatTokens(item.completion_tokens) }} Token
+              <template v-if="item.unknown_calls"> · {{ item.unknown_calls }} 次未完整上报</template>
+            </p>
+          </div>
+        </div>
 
         <div v-if="!usage.recent.length" class="rail-empty">暂无已记录的模型调用。</div>
         <div v-else style="display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto;">
@@ -702,7 +657,7 @@ async function saveEngine() {
               </strong>
               <p class="field-help">
                 {{ item.recorded_at }} · {{ item.task_kind }}
-                <template v-if="item.prompt_tokens != null"> · {{ item.prompt_tokens + (item.completion_tokens ?? 0) }} tok</template>
+                · 输入 {{ formatTokens(item.prompt_tokens) }} / 输出 {{ formatTokens(item.completion_tokens) }} Token
               </p>
             </div>
             <div style="display: flex; align-items: center; gap: 6px;">

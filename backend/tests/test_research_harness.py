@@ -484,6 +484,14 @@ class ResearchHarnessTests(unittest.IsolatedAsyncioTestCase):
         cites = outcome["points"][0]["citations"]
         self.assertEqual({c["document_id"] for c in cites}, {self.doc1, self.doc2})
         with closing(corpus.open_library(self.db_path)) as db:
+            usage = engine.usage_summary(db)
+            native = [item for item in usage["recent"] if item["task_kind"] == "group_research_qa"]
+            self.assertEqual(
+                [(item["prompt_tokens"], item["completion_tokens"]) for item in native],
+                [(110, 50), (90, 30)],
+            )
+            self.assertEqual(engine.document_usage_summary(db, self.doc1)["calls"], 0)
+            self.assertEqual(engine.document_usage_summary(db, self.doc2)["calls"], 0)
             saved = gr.persist_cross_work_report(db, ctx, outcome)
             self.assertEqual(len(saved["trace"]), len(outcome["trace"]))
             self.assertEqual(saved["points"][0]["citations"][0]["quote"], "我从未去过江南，只怕今年江面要封冻。")

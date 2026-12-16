@@ -1158,56 +1158,23 @@ pub(crate) fn read_quick_lookup_state_fast(
         Err(_) => return None,
     };
 
-    let read_route = |role: &str| -> Option<(String, Option<String>, Option<String>)> {
-        conn.query_row(
-            "SELECT provider, model, effort FROM ai_task_routing WHERE role = ?",
-            params![role],
+    let pref = conn
+        .query_row(
+            "SELECT provider, model, effort FROM ai_engine_preferences WHERE selected = 1 LIMIT 1",
+            [],
             |row| {
                 Ok((
-                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                 ))
             },
         )
-        .ok()
-        .and_then(|(p, m, e)| p.filter(|s| !s.is_empty()).map(|prov| (prov, m, e)))
-    };
-
+        .ok();
     let (provider, model, effort, route_role): (Option<String>, Option<String>, Option<String>, &str) =
-        if let Some((p, m, e)) = read_route("companion") {
-            if p == "openai_compat" && m.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            (Some(p), m, e, "companion")
-        } else if let Some((p, m, e)) = read_route("subagent") {
-            if p == "openai_compat" && m.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            (Some(p), m, e, "subagent")
-        } else if let Some((p, m, e)) = read_route("research") {
-            if p == "openai_compat" && m.as_deref().unwrap_or("").is_empty() {
-                return None;
-            }
-            (Some(p), m, e, "primary")
-        } else {
-            let pref = conn
-                .query_row(
-                    "SELECT provider, model, effort FROM ai_engine_preferences WHERE selected = 1 LIMIT 1",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    },
-                )
-                .ok();
-            match pref {
-                Some((p, m, e)) => (Some(p), m, e, "primary"),
-                None => (None, None, None, "primary"),
-            }
+        match pref {
+            Some((p, m, e)) => (Some(p), m, e, "primary"),
+            None => (None, None, None, "primary"),
         };
 
     let (compat_base_url, is_local): (String, bool) = if provider.as_deref() == Some("openai_compat") {
@@ -1497,12 +1464,17 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO ai_task_routing VALUES ('companion', 'openai_compat', 'qwen-fast', 'high')",
+            "INSERT INTO ai_engine_preferences VALUES ('openai_compat', 'qwen-primary', 'high', 1)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO book_lookup_settings VALUES ('d1', 'snap1', 0, 1, 0, 'openai_compat', 'qwen-fast', 'http://127.0.0.1:11434/v1', '2026-01-01')",
+            "INSERT INTO ai_task_routing VALUES ('companion', 'codex', 'legacy-ignored', 'high')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_lookup_settings VALUES ('d1', 'snap1', 0, 1, 0, 'openai_compat', 'qwen-primary', 'http://127.0.0.1:11434/v1', '2026-01-01')",
             [],
         )
         .unwrap();
@@ -1521,8 +1493,9 @@ mod tests {
         assert!(page_fast["next_offset"].is_null());
 
         let ql_fast = read_quick_lookup_state_fast(&lib_path, "d1").expect("fast lookup state");
-        assert_eq!(ql_fast["engine"]["route_role"], "companion");
-        assert_eq!(ql_fast["engine"]["model"], "qwen-fast");
+        assert_eq!(ql_fast["engine"]["route_role"], "primary");
+        assert_eq!(ql_fast["engine"]["model"], "qwen-primary");
+        assert_eq!(ql_fast["engine"]["effort"], "low");
         assert_eq!(ql_fast["settings"]["allow_ai_summary"], true);
         assert_eq!(ql_fast["needs_reconfirm"], false);
 

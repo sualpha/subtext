@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing, nullcontext  # 模拟可用 with 打开的 Windows 注册表句柄。
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch  # 使用 Mock 隔离注册表数据，避免依赖实际安装。
 
@@ -94,6 +95,28 @@ class EnginePreferencesTests(unittest.TestCase):
             self.assertEqual(summary["tokens_status"], "unknown")
             self.assertEqual(len(summary["recent"]), 1)
 
+    def test_compatible_stream_keeps_usage_when_stream_callback_interrupts(self):
+        usage = {"input_tokens": 20, "output_tokens": 5,
+                 "input_tokens_details": {"cached_tokens": 12},
+                 "output_tokens_details": {"reasoning_tokens": 2}}
+        events = [
+            {"usage": usage},
+            {"usage": {}, "choices": [{"delta": {"content": "{}"}}]},
+        ]
+        response = BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events))
+        response.headers = {"Content-Type": "text/event-stream"}
+        chunks = Mock(side_effect=asyncio.CancelledError)
+        captured = []
+        with patch.object(engine, "_use_keepalive_pool", return_value=False), \
+             patch.object(engine.urllib.request, "urlopen", return_value=response) as opener:
+            with self.assertRaises(asyncio.CancelledError):
+                engine.openai_compat_chat_json(
+                    "http://127.0.0.1:11434/v1", None, "demo", "测试", {},
+                    on_chunk=chunks, on_usage=captured.append,
+                )
+        self.assertTrue(json.loads(opener.call_args.args[0].data)["stream_options"]["include_usage"])
+        self.assertEqual(captured, [{"prompt_tokens": 20, "completion_tokens": 5}])
+
     def test_openai_compat_validates_https_and_stores_keys_outside_sqlite(self):
         with closing(sqlite3.connect(":memory:")) as db:
             with self.assertRaisesRegex(engine.EngineError, "HTTPS"):
@@ -155,6 +178,15 @@ class EnginePreferencesTests(unittest.TestCase):
                 self.assertEqual(global_usage["reported_prompt_tokens"], 268)
                 self.assertEqual(global_usage["reported_completion_tokens"], 40)
                 self.assertEqual(global_usage["today_calls"], 5)
+                self.assertEqual(global_usage["unknown_calls"], 1)
+                self.assertEqual(global_usage["providers"], [
+                    {"provider": "codex", "calls": 5, "prompt_tokens": 260,
+                     "completion_tokens": 40, "unknown_calls": 0},
+                    {"provider": "openai_compat", "calls": 1, "prompt_tokens": 8,
+                     "completion_tokens": 0, "unknown_calls": 0},
+                    {"provider": "workbuddy", "calls": 1, "prompt_tokens": None,
+                     "completion_tokens": None, "unknown_calls": 1},
+                ])
 
             def read_usage(document_id):
                 response = subprocess.run(
@@ -206,31 +238,27 @@ class WorkBuddyDiscoveryTests(unittest.TestCase):  # 覆盖桌面版安装到自
             ):  # 使用正常的自动发现入口进行验证。
                 self.assertEqual(engine.find_workbuddy().argv, (str(binary),))  # 应定位到自定义目录下的 CLI。
 
-    def test_companion_route_precedence_and_in_memory_key_cache_invalidation(self):
+    def test_companion_primary_profile_and_in_memory_key_cache_invalidation(self):
         with closing(sqlite3.connect(":memory:")) as db:
             engine.save_compat_config(db, "http://127.0.0.1:11434/v1", "本机")
             engine.save_preferences(db, "openai_compat", "main-70b", "high")
-            # 未设 companion 但设了 subagent 时，伴读优先复用 subagent
-            engine.save_task_routing(db, {
-                "subagent": {"provider": "openai_compat", "model": "sub-7b", "effort": "medium"},
-            })
+            # 即使旧版数据库存在 ai_task_routing 残留，也不得劫持当前首选引擎
+            db.execute(
+                "INSERT INTO ai_task_routing (role, provider, model, effort) VALUES ('companion', 'codex', 'old-route', 'high')"
+            )
+            db.commit()
             p1 = engine.resolve_companion_profile(db)
-            self.assertEqual(p1["route_role"], "subagent")
-            self.assertEqual(p1["model"], "sub-7b")
+            self.assertEqual(p1["route_role"], "primary")
+            self.assertEqual(p1["provider"], "openai_compat")
+            self.assertEqual(p1["model"], "main-70b")
             self.assertEqual(p1["effective_effort"], "low")
-            # 显式设置 companion 后优先于 subagent
-            engine.save_task_routing(db, {
-                "companion": {"provider": "openai_compat", "model": "flash-3b", "effort": "high"},
-                "subagent": {"provider": "openai_compat", "model": "sub-7b", "effort": "medium"},
-            })
+            self.assertTrue(p1["ready"])
+            # 重新保存首选引擎偏好会清理旧版 ai_task_routing 残留
+            engine.save_preferences(db, "openai_compat", None, None)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ai_task_routing").fetchone()[0], 0)
             p2 = engine.resolve_companion_profile(db)
-            self.assertEqual(p2["route_role"], "companion")
-            self.assertEqual(p2["model"], "flash-3b")
-            self.assertEqual(p2["effective_effort"], "low")
-            # 显式路由到 openai_compat 但缺失模型标识时严禁静默回退（T20）
-            engine.save_task_routing(db, {"companion": {"provider": "openai_compat", "model": None, "effort": None}})
-            with self.assertRaises(engine.EngineError):
-                engine.resolve_companion_profile(db)
+            self.assertFalse(p2["ready"])
+            self.assertIn("模型标识", p2["error"])
 
         # 验证进程内短期凭据缓存命中与清除失效，绝不落盘
         engine.clear_api_key_cache()

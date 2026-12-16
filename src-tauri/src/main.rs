@@ -98,8 +98,6 @@ fn main() {
             integrations::save_engine_settings,
             integrations::load_compat_config,
             integrations::save_compat_config,
-            integrations::load_task_routing,
-            integrations::save_task_routing,
             integrations::load_fact_search_config,
             integrations::save_fact_search_config,
             integrations::test_fact_search_config,

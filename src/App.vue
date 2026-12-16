@@ -45,7 +45,7 @@ import ResearchSidebar from './components/ResearchSidebar.vue'
 import SearchPane from './components/SearchPane.vue'
 import WorkspaceBackup from './components/WorkspaceBackup.vue'
 import {
-  loadCompatConfig, loadEngineSettings, loadTaskRouting, retryLocalSemanticIndex, type EngineSettings,
+  loadCompatConfig, loadEngineSettings, retryLocalSemanticIndex, type EngineSettings,
 } from './integrations'
 import {
   chapterAt, errorMessage, formatCharCount, listBookmarks, listDocuments, listReadingAnnotations,
@@ -629,9 +629,9 @@ const onboardingEngineLabel = computed(() => {
   const base = names[s.active] || s.active
   return model ? `${base} · ${model}` : base
 })
-const engineInitialTab = ref<'engine' | 'routing' | 'usage'>('engine')
+const engineInitialTab = ref<'engine' | 'retrieval' | 'usage'>('engine')
 
-function openEnginesDialog(initialTab: 'engine' | 'routing' | 'usage' = 'engine') {
+function openEnginesDialog(initialTab: 'engine' | 'retrieval' | 'usage' = 'engine') {
   if (companionWeb) {
     notice.value = '请在桌面端打开「AI 引擎」修改模型设置。'
     return
@@ -2058,17 +2058,14 @@ async function reviewAgentTask(draft: AgentResume) {
     taskReviewError.value = preview.engine_error ?? ''
     taskReviewEngines.value = [[preview.provider, preview.model, preview.endpoint].filter(Boolean).join(' · ')].filter(Boolean)
   } else if (draft.kind === 'research_turn' || draft.kind === 'cross_work') {
-    const [settings, routing] = await Promise.all([loadEngineSettings(), loadTaskRouting()])
-    const roles = ['research', 'verification', 'subagent'] as const
-    const compatible = roles.some(role => (routing[role]?.provider ?? settings.active) === 'openai_compat')
-      ? await loadCompatConfig() : null
-    taskReviewEngines.value = roles.map(role => {
-      const route = routing[role]
-      const provider = route?.provider ?? settings.active
-      const profile = provider !== null ? settings.profiles[provider] : undefined
-      return [provider ?? '未配置', route?.model ?? profile?.model, provider === 'openai_compat' ? compatible?.base_url : null]
-        .filter(Boolean).join(' · ')
-    }).filter((value, index, values) => values.indexOf(value) === index)
+    const settings = await loadEngineSettings()
+    const provider = settings.active
+    const compatible = provider === 'openai_compat' ? await loadCompatConfig() : null
+    const profile = provider !== null ? settings.profiles[provider] : undefined
+    taskReviewEngines.value = [
+      [provider ?? '未配置', profile?.model, provider === 'openai_compat' ? compatible?.base_url : null]
+        .filter(Boolean).join(' · '),
+    ]
   }
   taskReview.value = draft
 }
@@ -2701,7 +2698,6 @@ onBeforeUnmount(() => {
             @open-world-entity="openTopicMapsSidebar"
             @jump-book-quote="handleJumpBookQuote"
             @open-engines="openEnginesDialog('engine')"
-            @open-fast-model-config="openEnginesDialog('routing')"
             @lookup-usage-changed="bookUsageRevision += 1"
             @open-media-lightbox="openMediaLightbox"
             @request-media-load="loadMediaBatch"

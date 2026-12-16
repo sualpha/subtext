@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 
 from agent_runtime import agent_model_slot, ctl
@@ -1459,6 +1460,45 @@ async def _run_openai_native_tools_loop(runtime, question, history, attached_con
     tokens_reported = False
     final_raw = None
 
+    async def call_model(request_messages, request_tools):
+        nonlocal calls, prompt_tokens, completion_tokens, tokens_reported
+        usage = None
+        status = "failed"
+
+        def capture_usage(tokens):
+            nonlocal usage
+            usage = tokens
+
+        try:
+            message, _ = await asyncio.to_thread(
+                openai_compat_chat_tools,
+                compat_base_url, api_key, model_name, request_messages, request_tools, 180,
+                on_usage=capture_usage,
+            )
+            status = "completed"
+            return message
+        except ToolsUnsupportedError:
+            status = "fallback"
+            raise
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        finally:
+            if status != "fallback":
+                calls += 1
+                p_tok = (usage or {}).get("prompt_tokens")
+                c_tok = (usage or {}).get("completion_tokens")
+                if p_tok is not None or c_tok is not None:
+                    tokens_reported = True
+                    prompt_tokens += p_tok or 0
+                    completion_tokens += c_tok or 0
+                if db_path:
+                    with closing(sqlite3.connect(db_path, timeout=30)) as udb:
+                        record_usage(udb, "openai_compat", model_name, task_kind, 1, status,
+                                     p_tok, c_tok, document_id=document_id_for_usage)
+                if status != "cancelled":
+                    ctl.emit("usage", prompt_tokens=p_tok, completion_tokens=c_tok)
+
     for _step in range(step_limit):
         if report_phase:
             report_phase("exploring" if runtime.tool_calls_used == 0 or _step < step_limit - 1 else "generating")
@@ -1472,12 +1512,6 @@ async def _run_openai_native_tools_loop(runtime, question, history, attached_con
                 runtime.clarifications.append({"question": "用户实时补充", "answer": steer_msg})
                 runtime._emit_trace("user_steer", f"收到你的实时补充：{steer_msg[:140]}")
                 messages.append({"role": "user", "content": f"【用户实时补充线索】{steer_msg}"})
-
-        usage_box = {}
-
-        def _capture_usage(tok):
-            if tok:
-                usage_box.update(tok)
 
         # DeepSeek-Harness 双层抗上下文腐烂：零模型损耗裁剪历史大段原文 + 超 70% 窗口结构化压缩
         send_messages = (
@@ -1501,51 +1535,18 @@ async def _run_openai_native_tools_loop(runtime, question, history, attached_con
         first = {**json.loads(send_messages[1]["content"]), **state}
         send_messages = [send_messages[0], {"role": "user", "content": json.dumps(first, ensure_ascii=False)},
                          *send_messages[2:]]
-        status = "failed"
-        try:
-            async with agent_model_slot(profile):
-                try:
-                    msg, _ = await asyncio.to_thread(
-                        openai_compat_chat_tools,
-                        compat_base_url, api_key, model_name, send_messages, tools, 180,
-                        on_usage=_capture_usage,
-                    )
-                except Exception as exc:
-                    if not is_context_overflow_error(exc):
-                        raise
-                    runtime._emit_trace("context_compact", "上下文超出模型窗口上限，已自动压缩历史并保留已核实证据重试")
-                    retry_messages, _ = compact_openai_messages_if_needed(
-                        send_messages, runtime, effective_context_chars=effective_chars, force=True, keep_tail=2,
-                    )
-                    messages = retry_messages
-                    msg, _ = await asyncio.to_thread(
-                        openai_compat_chat_tools,
-                        compat_base_url, api_key, model_name, retry_messages, tools, 180,
-                        on_usage=_capture_usage,
-                    )
-            status = "completed"
-        except ToolsUnsupportedError:
-            status = "fallback"
-            raise
-        except asyncio.CancelledError:
-            status = "cancelled"
-            raise
-        finally:
-            if status != "fallback":
-                calls += 1
-                p_tok = usage_box.get("prompt_tokens")
-                c_tok = usage_box.get("completion_tokens")
-                if p_tok is not None or c_tok is not None:
-                    tokens_reported = True
-                    prompt_tokens += p_tok or 0
-                    completion_tokens += c_tok or 0
-                ctl.emit("usage", prompt_tokens=p_tok, completion_tokens=c_tok)
-                if db_path:
-                    import sqlite3
-                    from contextlib import closing
-                    with closing(sqlite3.connect(db_path, timeout=30)) as udb:
-                        record_usage(udb, "openai_compat", model_name, task_kind, 1, status,
-                                     p_tok, c_tok, document_id=document_id_for_usage)
+        async with agent_model_slot(profile):
+            try:
+                msg = await call_model(send_messages, tools)
+            except Exception as exc:
+                if not is_context_overflow_error(exc):
+                    raise
+                runtime._emit_trace("context_compact", "上下文超出模型窗口上限，已自动压缩历史并保留已核实证据重试")
+                retry_messages, _ = compact_openai_messages_if_needed(
+                    send_messages, runtime, effective_context_chars=effective_chars, force=True, keep_tail=2,
+                )
+                messages = retry_messages
+                msg = await call_model(retry_messages, tools)
 
         tool_calls = (msg.get("tool_calls") or [])[:8]
         if tool_calls and runtime.tool_calls_used < runtime.manifest.max_tool_calls:
@@ -1625,7 +1626,6 @@ async def _run_openai_native_tools_loop(runtime, question, history, attached_con
                 f"document_id、start_hint、proposition、claim_type 放入 inline_evidences，新增引文从 E{len(runtime.pinned)+1} 依序核验。"
             ),
         })
-        usage_box = {}
         final_send = (
             prune_openai_tool_messages(messages, list(runtime.pinned.values()), keep_recent_reads=4)
             if prune_openai_tool_messages is not None
@@ -1636,11 +1636,7 @@ async def _run_openai_native_tools_loop(runtime, question, history, attached_con
         )
         async with agent_model_slot(profile):
             try:
-                msg, _ = await asyncio.to_thread(
-                    openai_compat_chat_tools,
-                    compat_base_url, api_key, model_name, final_send, None, 180,
-                    on_usage=lambda tok: usage_box.update(tok or {}),
-                )
+                msg = await call_model(final_send, None)
             except Exception as exc:
                 if not is_context_overflow_error(exc):
                     raise
@@ -1648,24 +1644,7 @@ async def _run_openai_native_tools_loop(runtime, question, history, attached_con
                 retry_final, _ = compact_openai_messages_if_needed(
                     final_send, runtime, effective_context_chars=effective_chars, force=True, keep_tail=2,
                 )
-                msg, _ = await asyncio.to_thread(
-                    openai_compat_chat_tools,
-                    compat_base_url, api_key, model_name, retry_final, None, 180,
-                    on_usage=lambda tok: usage_box.update(tok or {}),
-                )
-        ctl.emit("usage", **usage_box)
-        calls += 1
-        if usage_box:
-            tokens_reported = True
-            prompt_tokens += usage_box.get("prompt_tokens") or 0
-            completion_tokens += usage_box.get("completion_tokens") or 0
-        if db_path:
-            import sqlite3
-            from contextlib import closing
-            with closing(sqlite3.connect(db_path, timeout=30)) as udb:
-                record_usage(udb, "openai_compat", model_name, task_kind, 1, "completed",
-                             usage_box.get("prompt_tokens"), usage_box.get("completion_tokens"),
-                             document_id=document_id_for_usage)
+                msg = await call_model(retry_final, None)
         content_str = msg.get("content") or ""
         messages.append({"role": "assistant", "content": content_str})
         try:

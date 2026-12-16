@@ -775,8 +775,7 @@ def _wiki_compile_preview(db, document_id, chapter_indices, focus_aspect):
     source = db.execute("SELECT text_hash,char_count FROM source_documents WHERE document_id=?", (document_id,)).fetchone()
     if source is None:
         raise WikiTopicError("找不到 Wiki 预编译对应的作品快照。")
-    sub_routed = resolve_task_profile(db, "subagent")
-    routed = sub_routed if sub_routed.get("routed") else resolve_task_profile(db, "extraction")
+    routed = resolve_task_profile(db, "primary")
     if chapter_indices is None:  # 自动选章仅用于未显式指定范围的请求。
         prepare_llm_wiki_tables(db)  # 首次预编译时也能查询覆盖状态。
         count = _lw_chapter_count(db, document_id, source["char_count"])  # 与执行使用同一章节口径。

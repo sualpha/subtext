@@ -2,9 +2,11 @@ import asyncio
 import json
 import os
 import select
+import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -86,17 +88,33 @@ for line in sys.stdin:
                     }}), flush=True)
                     continue
                 text = params["prompt"][0]["text"]
+                def update(event, sid=session_id):
+                    print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                                      "params": {"sessionId": sid, "update": event}}), flush=True)
+
+                def usage(message_id, counts, sid=session_id):
+                    update({"sessionUpdate": "usage_update", "used": 8000, "size": 64000,
+                            "_meta": {"codebuddy.ai/messageId": message_id, "usage": counts}}, sid)
+
+                if current["model"] != "fixture-default" or "模拟超时" in text:
+                    update({"sessionUpdate": "usage_update", "used": 8000, "size": 64000})
+                    usage("other", {"inputTokens": 900, "outputTokens": 900}, "another-session")
+                    usage("first", {"inputTokens": 28, "outputTokens": 2})
+                    usage("first", {"inputTokens": 28, "outputTokens": 6, "totalTokens": 34,
+                                    "cacheReadInputTokens": 12})
+                    usage("second", {"prompt_tokens": 4, "completion_tokens": 2})
                 if "模拟超时" in text:
                     current["pending_id"] = message["id"]
                     continue
                 assert "输出结构" in text and "窗外落雪" in text
                 event = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
                          "text": json.dumps(current)}}
-                print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
-                                  "params": {"sessionId": session_id, "update": event}}), flush=True)
+                update(event)
                 current["prompted"] = True
                 last_prompt_session_id = session_id
-                reply = {"stopReason": "end_turn", "usage": {"input_tokens": 32, "output_tokens": 8}}
+                reply = {"stopReason": "end_turn"}
+                if current["model"] == "fixture-default":
+                    reply["usage"] = {"input_tokens": 32, "output_tokens": 8}
     print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": reply}), flush=True)
 '''
 
@@ -182,6 +200,7 @@ class WorkBuddyLiteTests(unittest.IsolatedAsyncioTestCase):
                     default = engine.StructuredModel({**preview, "model": None, "effort": None})
                     result = await default.request("检查默认模型。", {"text": "窗外落雪"}, {"type": "object"})
                     self.assertEqual(result["model"], "fixture-default")
+                    self.assertEqual(default.last_usage, {"prompt_tokens": 32, "completion_tokens": 8})
                     # 连续步进复用会话。交错运行其他任务后，续用的会话已从 CLI 内存淘汰。
                     research = ResearchModel(preview, reuse_session=True)
                     await research.request("第一步。", {"text": "窗外落雪"}, {"type": "object"})
@@ -198,15 +217,25 @@ class WorkBuddyLiteTests(unittest.IsolatedAsyncioTestCase):
                     slow = engine.StructuredModel({**preview, "model": "fixture-default", "effort": None}, timeout=1)
                     with self.assertRaisesRegex(engine.EngineError, "登录状态已保留"):
                         await slow.request("模拟超时", {"text": "窗外落雪"}, {"type": "object"})
+                    self.assertEqual(slow.last_usage, {"prompt_tokens": 32, "completion_tokens": 8})
                     self.assertEqual((await engine.probe("workbuddy"))["login_state"], "ready")
                     # 外部取消保留登录态
+                    raw = engine.StructuredModel({**preview, "model": "fixture-default", "effort": None}, timeout=30)
+                    usage_db = root / "usage.sqlite3"
+                    metered = engine.MeteredModel(raw, usage_db, "research_turn")
                     cancellable = asyncio.create_task(
-                        engine.StructuredModel({**preview, "model": "fixture-default", "effort": None}, timeout=30)
-                        .request("模拟超时", {"text": "窗外落雪"}, {"type": "object"})
+                        metered.request("模拟超时", {"text": "窗外落雪"}, {"type": "object"})
                     )
-                    await asyncio.sleep(0.15)
+                    for _ in range(100):
+                        if raw.last_usage == {"prompt_tokens": 32, "completion_tokens": 8}:
+                            break
+                        await asyncio.sleep(0.01)
                     cancellable.cancel()
                     await asyncio.gather(cancellable, return_exceptions=True)
+                    with closing(sqlite3.connect(usage_db)) as db:
+                        row, = engine.usage_summary(db)["recent"]
+                    self.assertEqual((row["status"], row["prompt_tokens"], row["completion_tokens"]),
+                                     ("cancelled", 32, 8))
                     self.assertEqual((await engine.probe("workbuddy"))["login_state"], "ready")
             finally:
                 self._stop_broker(process, endpoint)

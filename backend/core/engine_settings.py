@@ -92,6 +92,7 @@ def save_preferences(db, provider, model, effort):
     if effort is not None and model is None:
         raise EngineError("请先选择模型。")
     read_preferences(db)
+    prepare_engine_tables(db)
     with db:
         db.execute("UPDATE ai_engine_preferences SET selected = 0 WHERE selected = 1")
         db.execute("""
@@ -100,6 +101,8 @@ def save_preferences(db, provider, model, effort):
             ON CONFLICT (provider) DO UPDATE SET model = excluded.model,
                 effort = excluded.effort, selected = excluded.selected
         """, (provider, model, effort))
+        # 清理旧版按任务覆盖残留，确保所有任务统一使用当前首选引擎。
+        db.execute("DELETE FROM ai_task_routing")
         return read_preferences(db)
 
 
@@ -154,68 +157,10 @@ def prepare_engine_tables(db):
     """)
 
 
-def read_task_routing(db):
-    prepare_engine_tables(db)
-    routing = {role: {"provider": None, "model": None, "effort": None} for role in TASK_ROLES}
-    for role, provider, model, effort in db.execute(
-        "SELECT role, provider, model, effort FROM ai_task_routing"
-    ):
-        if role in routing:
-            routing[role] = {"provider": provider, "model": model, "effort": effort}
-    return routing
-
-
-def save_task_routing(db, routing):
-    if not isinstance(routing, dict):
-        raise EngineError("按任务模型路由配置无效。")
-    prepare_engine_tables(db)
-    validated = {}
-    for role in TASK_ROLES:
-        entry = routing.get(role) or {}
-        if not isinstance(entry, dict):
-            raise EngineError("按任务模型路由配置无效。")
-        prov = entry.get("provider") or None
-        if prov is not None and prov not in PROVIDERS:
-            raise EngineError(f"任务 {role} 指定了不支持的引擎。")
-        model = token_or_none(entry.get("model") or None)
-        effort = token_or_none(entry.get("effort") or None)
-        if effort is not None and model is None:
-            raise EngineError("指定推理强度前请先选择模型。")
-        if prov is None and (model is not None or effort is not None):
-            raise EngineError("若要为任务单独指定模型，请同时选择对应引擎。")
-        validated[role] = (prov, model, effort)
-    with db:
-        for role, (prov, model, effort) in validated.items():
-            db.execute("""
-                INSERT INTO ai_task_routing (role, provider, model, effort)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (role) DO UPDATE SET
-                    provider = excluded.provider, model = excluded.model, effort = excluded.effort
-            """, (role, prov, model, effort))
-    return read_task_routing(db)
-
-
-def resolve_task_profile(db, role):
-    """按任务解析引擎配置（D07 / T20）：显式配置失败时绝不静默回退到其他云端模型。"""
-    if role not in TASK_ROLES:
+def resolve_task_profile(db, role="primary"):
+    """统一解析当前首选引擎配置（忽略旧版 ai_task_routing 残留，避免静默切换或隐式回退）。"""
+    if role != "primary" and role not in TASK_ROLES:
         raise EngineError("不支持的任务模型角色。")
-    routing = read_task_routing(db)
-    override = routing.get(role, {})
-    if override.get("provider"):
-        provider = override["provider"]
-        model = override.get("model")
-        effort = override.get("effort")
-        if provider == "openai_compat" and not model:
-            raise EngineError(f"任务「{role}」已路由至 OpenAI 兼容端点，但未指定模型标识；系统不会静默回退至其他模型。")
-        compat_cfg = read_compat_config(db) if provider == "openai_compat" else None
-        return {
-            "provider": provider,
-            "model": model,
-            "effort": effort,
-            "compat_base_url": compat_cfg["base_url"] if compat_cfg else None,
-            "is_local": bool(compat_cfg and compat_cfg["is_local"]),
-            "routed": True,
-        }
     prefs = read_preferences(db)
     provider = prefs["active"]
     profile = prefs["profiles"].get(provider, {}) if provider else {}
@@ -231,20 +176,10 @@ def resolve_task_profile(db, role):
 
 
 def resolve_companion_profile(db):
-    """解析伴读极速通道配置：优先 companion，其次 subagent，再次主引擎；自动压低高推理强度以保障秒级响应。"""
+    """解析伴读语境点拨配置：统一使用首选引擎，并自动压低高推理强度以保障快速响应。"""
     prepare_engine_tables(db)
-    comp_profile = resolve_task_profile(db, "companion")
-    if comp_profile.get("routed"):
-        profile = dict(comp_profile)
-        route_role = "companion"
-    else:
-        sub_profile = resolve_task_profile(db, "subagent")
-        if sub_profile.get("routed"):
-            profile = dict(sub_profile)
-            route_role = "subagent"
-        else:
-            profile = dict(resolve_task_profile(db, "research"))
-            route_role = "primary"
+    profile = dict(resolve_task_profile(db, "primary"))
+    route_role = "primary"
     err = task_model_error(profile)
     effort = profile.get("effort")
     if effort in {"medium", "high", "xhigh", "max"}:
@@ -260,13 +195,9 @@ def resolve_companion_profile(db):
 
 
 def task_model_error(primary, reviewer=None, subagent=None):
-    if primary["provider"] not in PROVIDERS:
-        return "请先在「AI 引擎」选择并保存首选引擎。"
-    if reviewer is not None and reviewer["provider"] not in PROVIDERS:
-        return "独立复核模型尚未配置，请在「AI 引擎」检查任务分工。"
-    if subagent is not None and subagent["provider"] not in PROVIDERS:
-        return "子智能体模型尚未配置，请在「AI 引擎」检查任务分工。"
     profiles = [p for p in (primary, reviewer, subagent) if p is not None]
+    if any(profile["provider"] not in PROVIDERS for profile in profiles):
+        return "请先在「AI 引擎」选择并保存首选引擎。"
     if any(profile["provider"] == "openai_compat" and not profile["model"] for profile in profiles):
         return "请在「AI 引擎」填写并保存 OpenAI 兼容模型标识。"
     return None
@@ -290,8 +221,7 @@ def openai_compat_embed(base_url, api_key, model, texts, timeout=60, *, on_usage
         raise EngineError("无法连接向量服务端点，请检查服务是否启动。") from error
     usage = payload.get("usage") if isinstance(payload, dict) else None
     if on_usage is not None and isinstance(usage, dict):
-        prompt = usage_count(usage.get("prompt_tokens"))
-        on_usage(prompt if prompt is not None else usage_count(usage.get("total_tokens")))
+        on_usage(first_token_count(usage, "prompt_tokens", "input_tokens", "inputTokens", "total_tokens", "totalTokens"))
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, list) or len(data) != len(texts):
         raise EngineError("向量服务端点返回维度或条数不匹配。")
@@ -997,12 +927,11 @@ def openai_compat_chat_json(
                             continue
                         if not isinstance(event, dict):
                             continue
-                        ev_usage = event.get("usage")
-                        if isinstance(ev_usage, dict):
-                            tokens = {
-                                "prompt_tokens": usage_count(ev_usage.get("prompt_tokens")),
-                                "completion_tokens": usage_count(ev_usage.get("completion_tokens")),
-                            }
+                        reported = api_token_usage(event)
+                        if reported is not None:
+                            tokens = overlay_token_usage(tokens, reported)
+                            if on_usage is not None:
+                                on_usage(tokens)
                         choices_list = event.get("choices")
                         if isinstance(choices_list, list) and choices_list:
                             delta = choices_list[0].get("delta") if isinstance(choices_list[0], dict) else None
@@ -1010,8 +939,6 @@ def openai_compat_chat_json(
                             if isinstance(piece, str) and piece:
                                 parts.append(piece)
                                 on_chunk(piece)
-                    if on_usage is not None:
-                        on_usage(tokens)
                     content = "".join(parts)
                     if not content.strip():
                         raise EngineError("模型端点返回了空内容。")
@@ -1053,11 +980,7 @@ def openai_compat_chat_json(
         except (urllib.error.URLError, OSError, ValueError) as error:
             raise EngineError("无法连接模型端点，请检查服务地址与网络。") from error
 
-    usage = reply.get("usage") if isinstance(reply, dict) else None
-    tokens = None
-    if isinstance(usage, dict):
-        tokens = {"prompt_tokens": usage_count(usage.get("prompt_tokens")),
-                  "completion_tokens": usage_count(usage.get("completion_tokens"))}
+    tokens = api_token_usage(reply)
     if on_usage is not None:
         on_usage(tokens)
 
@@ -1117,13 +1040,7 @@ def openai_compat_chat_tools(base_url, api_key, model, messages, tools, timeout=
     except (urllib.error.URLError, OSError, ValueError) as error:
         raise EngineError("无法连接模型端点，请检查服务地址与网络。") from error
 
-    usage = reply.get("usage") if isinstance(reply, dict) else None
-    tokens = None
-    if isinstance(usage, dict):
-        tokens = {
-            "prompt_tokens": usage_count(usage.get("prompt_tokens")),
-            "completion_tokens": usage_count(usage.get("completion_tokens")),
-        }
+    tokens = api_token_usage(reply)
     if on_usage is not None:
         on_usage(tokens)
 
@@ -1197,15 +1114,23 @@ class StructuredModel:
         self.use_workbuddy_lite = self.provider == "workbuddy" and workbuddy_lite(self.cli)
 
     async def request(self, instructions, payload, schema, *, on_chunk=None):
+        self.last_usage = None
         if self.use_workbuddy_lite:
             parsed, self.last_usage = await workbuddy_lite_json(
                 self.model, self.effort, instructions, payload, schema, self.timeout, self.max_response,
                 session_box=self._wb_session_box, priority=self.priority, on_chunk=on_chunk,
+                on_usage=lambda tokens: setattr(self, "last_usage", tokens),
             )
             return parsed
         if self.provider == "openai_compat":
             api_key = load_api_key()
-            compat_kwargs = {"on_usage": lambda tokens: setattr(self, "last_usage", tokens)}
+            usage = None
+
+            def capture_usage(tokens):
+                nonlocal usage
+                usage = tokens
+
+            compat_kwargs = {"on_usage": capture_usage}
             if self._pass_schema_to_compat:
                 compat_kwargs["schema"] = schema
             if on_chunk is not None:
@@ -1214,11 +1139,14 @@ class StructuredModel:
                 compat_kwargs["max_tokens"] = self._max_tokens
             if self._fast_mode:
                 compat_kwargs["fast_mode"] = True
-            parsed, _ = await asyncio.to_thread(
-                openai_compat_chat_json,
-                self.compat_base_url, api_key, self.model, instructions, payload, self.timeout,
-                **compat_kwargs,
-            )
+            try:
+                parsed, _ = await asyncio.to_thread(
+                    openai_compat_chat_json,
+                    self.compat_base_url, api_key, self.model, instructions, payload, self.timeout,
+                    **compat_kwargs,
+                )
+            finally:
+                self.last_usage = usage
             return parsed
         content = json.dumps(payload, ensure_ascii=False)
         with TemporaryDirectory(prefix=self._temp_prefix) as cwd:
@@ -1277,6 +1205,7 @@ class StructuredModel:
         result = None
         complete = False
         streamed_len = 0
+        assistant_usage = {}
         for _ in range(8_000):
             line = await process.stdout.readline()
             if not line:
@@ -1288,6 +1217,8 @@ class StructuredModel:
             if not isinstance(event, dict):
                 continue
             event_type = event.get("type")
+            if self.provider == "codex" and event_type in {"turn.completed", "turn.failed"}:
+                self.last_usage = normalize_token_usage(event.get("usage"))
             if event_type in {"error", "turn.failed"}:
                 raise EngineError("引擎调用失败，请检查登录、模型权限或额度。")
             if self.provider == "codex":
@@ -1313,11 +1244,12 @@ class StructuredModel:
                         on_chunk(result[streamed_len:])
                         streamed_len = len(result)
                 if event_type == "turn.completed":
-                    self.last_usage = cli_token_usage(event)
                     complete = True
                     break
             elif event_type == "result":
-                self.last_usage = cli_token_usage(event)
+                self.last_usage = overlay_token_usage(
+                    self.last_usage, normalize_token_usage(event.get("usage"), workbuddy=True),
+                )
                 if event.get("is_error") or event.get("subtype") != "success":
                     raise EngineError("WorkBuddy 调用失败，请检查登录、模型权限或额度。")
                 result = event.get("result")
@@ -1334,8 +1266,19 @@ class StructuredModel:
                     streamed_len += len(piece)
                     on_chunk(piece)
             elif event_type == "assistant":
-                blocks = event.get("message", {}).get("content", [])
-                if any(block.get("type") in {"tool_use", "server_tool_use"} for block in blocks):
+                message = event.get("message")
+                if not isinstance(message, dict):
+                    continue
+                usage = normalize_token_usage(message.get("usage"), workbuddy=True)
+                if usage is not None:
+                    key = message.get("id")
+                    key = key if isinstance(key, str) and key else None
+                    assistant_usage[key] = overlay_token_usage(assistant_usage.get(key), usage)
+                    self.last_usage = sum_response_usage(assistant_usage)
+                blocks = message.get("content", [])
+                if not isinstance(blocks, list):
+                    continue
+                if any(isinstance(block, dict) and block.get("type") in {"tool_use", "server_tool_use"} for block in blocks):
                     raise EngineError(f"WorkBuddy 请求触发了{self._scope_error_label}范围以外的操作，任务已停止。")
                 if on_chunk is not None:
                     text_acc = "".join(
@@ -1371,12 +1314,95 @@ def usage_count(value):
     return value if type(value) is int and 0 <= value < 2**53 else None
 
 
-def cli_token_usage(event):
-    usage = event.get("usage")
-    if isinstance(usage, dict):
-        return {"prompt_tokens": usage_count(usage.get("input_tokens")),
-                "completion_tokens": usage_count(usage.get("output_tokens"))}
+TOKEN_FIELDS = ("prompt_tokens", "completion_tokens")
+
+
+def first_token_count(usage, *fields):
+    for field in fields:
+        count = usage_count(usage.get(field))
+        if count is not None:
+            return count
     return None
+
+
+def first_positive_token_count(usage, *fields):
+    for field in fields:
+        count = usage_count(usage.get(field))
+        if count:
+            return count
+    return 0
+
+
+def normalize_token_usage(usage, *, workbuddy=False):
+    if not isinstance(usage, dict):
+        return None
+    prompt = first_token_count(usage, "input_tokens", "inputTokens", "prompt_tokens", "promptTokens")
+    completion = first_token_count(usage, "output_tokens", "outputTokens", "completion_tokens", "completionTokens")
+    if workbuddy:
+        # WorkBuddy's cache-miss count is disjoint from reads. When its reported
+        # total matches input + output, reads are already included in input.
+        miss = first_token_count(usage, "cachedMissTokens", "cacheMissTokens")
+        reads = first_positive_token_count(
+            usage, "cache_read_input_tokens", "cacheReadInputTokens", "cacheTokens",
+            "prompt_cache_hit_tokens", "cached_tokens",
+        )
+        writes = first_positive_token_count(
+            usage, "cache_creation_input_tokens", "cacheCreationInputTokens",
+            "cachedWriteTokens", "prompt_cache_write_tokens",
+        )
+        total = first_token_count(usage, "total_tokens", "totalTokens")
+        if miss is not None:
+            prompt = usage_count(miss + reads + writes)
+        elif prompt is not None:
+            reads_included = completion is not None and total == prompt + completion
+            prompt = usage_count(prompt + writes + (0 if reads_included else reads))
+        # These WorkBuddy fields report thinking separately from generated text.
+        if completion is not None:
+            thinking = first_token_count(
+                usage, "completion_thinking_tokens", "completionThinkingTokens", "reasoningTokens",
+            ) or 0
+            completion = usage_count(completion + thinking)
+    if prompt is None and completion is None:
+        return None
+    return {"prompt_tokens": prompt, "completion_tokens": completion}
+
+
+def api_token_usage(reply):
+    if not isinstance(reply, dict):
+        return None
+    tokens = normalize_token_usage(reply.get("usage"))
+    if tokens is not None:
+        return tokens
+    # Some Ollama-compatible gateways forward the native counters.
+    return normalize_token_usage({
+        "input_tokens": reply.get("prompt_eval_count"),
+        "output_tokens": reply.get("eval_count"),
+    })
+
+
+def overlay_token_usage(previous, latest):
+    if previous is None or latest is None:
+        return latest if previous is None else previous
+    return {field: latest[field] if latest[field] is not None else previous[field] for field in TOKEN_FIELDS}
+
+
+def add_token_usage(first, second):
+    if first is None or second is None:
+        return second if first is None else first
+    return {
+        field: usage_count((first[field] or 0) + (second[field] or 0))
+        if first[field] is not None or second[field] is not None else None
+        for field in TOKEN_FIELDS
+    }
+
+
+def sum_response_usage(responses):
+    # An unidentified snapshot can duplicate an identified response.
+    total = None
+    for response_id, tokens in responses.items():
+        if response_id is not None or len(responses) == 1:
+            total = add_token_usage(total, tokens)
+    return total
 
 
 class MeteredModel:
@@ -1419,11 +1445,11 @@ class MeteredModel:
                 self.tokens_reported = True
                 self.prompt_tokens += prompt or 0
                 self.completion_tokens += completion or 0
-            if status != "cancelled":
-                ctl.emit("usage", prompt_tokens=prompt, completion_tokens=completion)
             with closing(sqlite3.connect(self.db_path, timeout=15.0)) as db:
                 record_usage(db, self.model.provider, self.model.model, self.task_kind, 1, status,
                              prompt, completion, document_id=self.document_id)
+            if status != "cancelled":
+                ctl.emit("usage", prompt_tokens=prompt, completion_tokens=completion)
 
 
 def document_usage_summary(db, document_id):
@@ -1447,17 +1473,17 @@ def document_usage_summary(db, document_id):
 def usage_summary(db):
     prepare_engine_tables(db)
     today_prefix = datetime.now(timezone.utc).date().isoformat()
-    today_calls = db.execute(
-        "SELECT COALESCE(SUM(calls), 0) FROM ai_usage_records WHERE recorded_at LIKE ?",
-        (today_prefix + "%",),
-    ).fetchone()[0]
-    total_calls = db.execute("SELECT COALESCE(SUM(calls), 0) FROM ai_usage_records").fetchone()[0]
-    tok_row = db.execute("""
-        SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
-               COUNT(COALESCE(prompt_tokens, completion_tokens))
-        FROM ai_usage_records
-    """).fetchone()
-    reported_prompt, reported_completion, reported_count = int(tok_row[0]), int(tok_row[1]), int(tok_row[2])
+    rows = db.execute("""
+        SELECT provider, SUM(calls), SUM(prompt_tokens), SUM(completion_tokens),
+               SUM(CASE WHEN prompt_tokens IS NULL OR completion_tokens IS NULL THEN calls ELSE 0 END),
+               SUM(CASE WHEN recorded_at LIKE ? THEN calls ELSE 0 END)
+        FROM ai_usage_records GROUP BY provider ORDER BY provider
+    """, (today_prefix + "%",)).fetchall()
+    providers = [
+        {"provider": provider, "calls": calls, "prompt_tokens": prompt,
+         "completion_tokens": completion, "unknown_calls": incomplete}
+        for provider, calls, prompt, completion, incomplete, _ in rows
+    ]
     recent = [
         {
             "recorded_at": row[0],
@@ -1475,11 +1501,13 @@ def usage_summary(db):
         """)
     ]
     return {
-        "today_calls": int(today_calls),
-        "total_calls": int(total_calls),
-        "tokens_status": "reported" if reported_count else "unknown",
-        "reported_prompt_tokens": reported_prompt,
-        "reported_completion_tokens": reported_completion,
+        "today_calls": sum(row[5] for row in rows),
+        "total_calls": sum(row[1] for row in rows),
+        "unknown_calls": sum(row[4] for row in rows),
+        "tokens_status": "reported" if any(row[2] is not None or row[3] is not None for row in rows) else "unknown",
+        "reported_prompt_tokens": sum(row[2] or 0 for row in rows),
+        "reported_completion_tokens": sum(row[3] or 0 for row in rows),
+        "providers": providers,
         "recent": recent,
     }
 
@@ -1764,7 +1792,7 @@ async def _open_workbuddy_broker_connection(socket_path):
     return await asyncio.open_unix_connection(socket_path, limit=1024 * 1024)
 
 
-async def workbuddy_broker_request(command, *, on_chunk=None, **payload):
+async def workbuddy_broker_request(command, *, on_chunk=None, on_usage=None, **payload):
     socket_path, token = (os.environ.get(name) for name in WORKBUDDY_BROKER_ENV)
     if not socket_path or not token:
         raise EngineError("请先在「AI 引擎」登录 WorkBuddy。")
@@ -1774,6 +1802,8 @@ async def workbuddy_broker_request(command, *, on_chunk=None, **payload):
         req_body = {"token": token, "command": command, **payload}
         if on_chunk is not None:
             req_body["stream"] = True
+        if on_usage is not None:
+            req_body["stream_usage"] = True
         writer.write((json.dumps(req_body) + "\n").encode())
         await asyncio.wait_for(writer.drain(), 5)
         timeout = payload["timeout"] + 100 if command == "prompt" else 40
@@ -1793,6 +1823,12 @@ async def workbuddy_broker_request(command, *, on_chunk=None, **payload):
                     if isinstance(piece, str) and piece:
                         on_chunk(piece)
                 continue
+            if status == "usage":
+                if on_usage is not None:
+                    tokens = normalize_token_usage(reply.get("usage"))
+                    if tokens is not None:
+                        on_usage(tokens)
+                continue
             if status != "success":
                 raise EngineError(reply["error"])
             return reply["data"]
@@ -1803,23 +1839,9 @@ async def workbuddy_broker_request(command, *, on_chunk=None, **payload):
             writer.close()
 
 
-def _merge_usage_dicts(first, second):
-    if not isinstance(first, dict):
-        return second
-    if not isinstance(second, dict):
-        return first
-    merged = dict(first)
-    for k, v in second.items():
-        if isinstance(v, (int, float)) and isinstance(merged.get(k), (int, float)):
-            merged[k] = merged[k] + v
-        elif k not in merged:
-            merged[k] = v
-    return merged
-
-
 async def workbuddy_lite_json(
     model, effort, instructions, payload, schema, timeout, max_response,
-    *, session_box=None, priority="normal", on_chunk=None,
+    *, session_box=None, priority="normal", on_chunk=None, on_usage=None,
 ):
     req_kwargs = dict(
         model=model, effort=effort, instructions=instructions,
@@ -1827,12 +1849,14 @@ async def workbuddy_lite_json(
     )
     if isinstance(session_box, dict) and session_box.get("session_id"):
         req_kwargs["session_id"] = session_box["session_id"]
-    result = await workbuddy_broker_request("prompt", on_chunk=on_chunk, **req_kwargs)
+    result = await workbuddy_broker_request("prompt", on_chunk=on_chunk, on_usage=on_usage, **req_kwargs)
     if isinstance(session_box, dict) and result.get("session_id"):
         session_box["session_id"] = result["session_id"]
     content = str(result.get("content") or "").strip()
     parsed = parse_resilient_json(content)
     usage = result.get("usage")
+    if on_usage is not None:
+        on_usage(usage)
     if parsed is None:
         # WorkBuddy ACP 不强制原生 JSON Schema 解码，轻量模型在长会话偶发输出纯文本或残缺 JSON：
         # 自动切新无状态会话重试 1 次并追加严格 JSON 格式纠偏提示，避免单步抖动中断整轮研究。
@@ -1845,10 +1869,20 @@ async def workbuddy_lite_json(
             model=model, effort=effort, instructions=retry_instructions,
             payload=payload, schema=schema, timeout=timeout, max_response=max_response, priority=priority,
         )
-        retry_result = await workbuddy_broker_request("prompt", on_chunk=on_chunk, **retry_kwargs)
+        first_usage = usage
+
+        def retry_usage(tokens):
+            if on_usage is not None:
+                on_usage(add_token_usage(first_usage, tokens))
+
+        retry_result = await workbuddy_broker_request(
+            "prompt", on_chunk=on_chunk, on_usage=retry_usage, **retry_kwargs,
+        )
         if isinstance(session_box, dict) and retry_result.get("session_id"):
             session_box["session_id"] = retry_result["session_id"]
-        usage = _merge_usage_dicts(usage, retry_result.get("usage"))
+        usage = add_token_usage(first_usage, retry_result.get("usage"))
+        if on_usage is not None:
+            on_usage(usage)
         retry_content = str(retry_result.get("content") or "").strip()
         parsed = parse_resilient_json(retry_content)
         if parsed is None:
@@ -1895,7 +1929,7 @@ def main():
         command = request["command"]
         if command in {
             "preferences", "usage_summary", "document_usage_summary",
-            "read_compat", "save_compat", "read_task_routing", "save_task_routing",
+            "read_compat", "save_compat",
             "read_fact_search", "save_fact_search", "test_fact_search",
             "workbuddy_login", "workbuddy_logout",
         }:
@@ -1932,10 +1966,6 @@ def main():
                         api_key=request.get("api_key"),
                         clear_key=bool(request.get("clear_key", False)),
                     )
-                elif command == "read_task_routing":
-                    result = read_task_routing(db)
-                elif command == "save_task_routing":
-                    result = save_task_routing(db, request.get("routing"))
                 elif command == "read_fact_search":
                     result = read_fact_search_config(db)
                 elif command == "save_fact_search":

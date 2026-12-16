@@ -15,6 +15,7 @@ Subtext 是面向文学、传记、哲学与人文作品的本地优先精读应
 - Rust 以 `python -I -X utf8 <backend>/cli.py <engine_key> <library.sqlite3>` 启动子进程。开发态直接加载工作区模块，发行态加载应用的 `resources/backend`。命令使用固定注册键，输入和回包通过 UTF-8 stdio 传输。
 - Agent Router 通过带会话凭据的 stdio 管理任务。隔离 Worker 从相同 CLI 加载已注册入口。取消、幂等、进度、断点坐标与哈希校验沿用任务中心协议。用户可以用 `SUBTEXT_ROUTER=0` 验证直连路径。
 - 普通数据及派生索引保存在书库 SQLite。备份采用带格式版本和 SHA-256 清单的一致性 ZIP，系统凭据由本机凭据库管理。旧版 `knowledge_*` 表与历史资产可直接读。工作区恢复使用既有原子替换流程。
+- 模型用量在调用边界采集并写入本机 SQLite。Codex 读取本轮终态事件，WorkBuddy Lite 读取当前 ACP 提示的 `usage_update` 并按响应去重，OpenAI 兼容端点读取 JSON 或流式用量。WorkBuddy 的上下文窗口占用及客户端全局历史不用于按书统计。
 - 在正文前缀逐字相同的连载追加中，原有阅读与研究资产按现有事务继承。地图、目录、索引和 Wiki 随目标快照重新派生或从已验证的原文坐标续编。
 
 ## 3. 渐进式全书地图

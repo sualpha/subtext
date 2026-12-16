@@ -19,7 +19,7 @@ sys.path[:0] = [str(BACKEND / name) for name in ("core", "library", "research")]
 import engine_settings
 import research_harness
 from book_spine import chapter_at, load_book_spine
-from engine_settings import EngineError, resolve_task_profile, save_compat_config, save_preferences, save_task_routing
+from engine_settings import EngineError, resolve_task_profile, save_compat_config, save_preferences
 from research_harness import ResearchHarnessRuntime, build_single_doc_manifest
 from research_sessions import ResearchError, cancellable_run_harness_turn, create_session, prepare_harness_context
 
@@ -85,8 +85,6 @@ async def evaluate(db_path, doc, question, depth, strategy, local_url, local_mod
         if local_url:
             save_compat_config(db, local_url, "本机验收")
             save_preferences(db, "openai_compat", local_model, "low")
-            save_task_routing(db, {role: {"provider": "openai_compat", "model": local_model, "effort": "low"}
-                                   for role in ("research", "verification", "subagent")})
         context = prepare_harness_context(
             db, doc, create_session(db, doc, depth=depth)["session_id"], question, depth=depth, strategy_mode=strategy)
         roles = [resolve_task_profile(db, role) for role in ("research", "verification", "subagent")]

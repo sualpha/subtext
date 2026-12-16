@@ -396,7 +396,7 @@ const commandItems = computed<PaletteItem[]>(() => {
     {
       id: 'dlg-engines',
       group: '书库与系统设置',
-      title: '配置 AI 引擎、伴读极速模型与向量分工',
+      title: '配置 AI 引擎、向量索引与考据搜索',
       icon: Sparkles,
       keywords: 'engine model api key ollama codex workbuddy 模型 引擎 设置',
       run: () => { emit('openDialog', 'engines'); emit('close') },

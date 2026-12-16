@@ -82,7 +82,7 @@
 | 用例 | 关联产品验收与需求 | 预期 |
 |---|---|---|
 | T19 安装与本地进程安全 | U23，FR-17，CORE-02 | 两系统干净环境安装启动、退出、重启；本地服务不对公网监听，未经授权的本地请求被拒；任务恢复不重复提交 |
-| T20 凭据保护与任务路由 | U24，FR-16，CORE-02 | 系统凭据存储。日志、导出、备份无密钥。WorkBuddy Lite 登录后读取账号目录，验证所选模型与推理强度传到实际请求，并验证退出后会话关闭。各任务按配置路由，配置失败时显示原因 |
+| T20 凭据保护与首选引擎 | U24，FR-16，CORE-02 | 系统凭据存储。日志、导出、备份无密钥。WorkBuddy Lite 登录后读取账号目录，验证所选模型与推理强度传到实际请求，并验证退出后会话关闭。各任务统一走当前首选引擎，配置缺失或失败时显示原因且不静默回退 |
 | T21 出站操作与离线 | U20/U21/U25，FR-03/16，CORE-02 | 捕获请求验证配置与空闲状态不传正文，自主研究算子严格受 ScopeManifest 边界约束且仅访问对应端点，外部向量操作仅由用户主动发起。无模型时正文、短词搜索、已有知识和笔记仍可用 |
 | T22 Token 用量与向量兼容 | U26，FR-03/15/16，CORE-01/CORE-02 | 单书用量按快照隔离；核对生成、复核、RLM 子智能体、Wiki 预编译及向量的已上报用量，保留取消后的已知用量，标示缺失用量；旧记录与跨作品共享用量留在全局；本机 TF-IDF 显示为原文相似度索引；不同模型索引隔离，索引重建不破坏锚点 |
 | T23 备份与恢复 | U27，FR-01/14/17，CORE-01/CORE-02/CORE-03 | Windows ↔ macOS 双向恢复保持快照、稳定坐标、研究记录及依赖；排除密钥，并验证旧备份可恢复；损坏、容量不足、冲突不覆盖现有数据 |
@@ -113,4 +113,4 @@ U10 / U19 回归覆盖两个原文快照同时研究、切书继续提问、按�
 | 《你当像鸟飞往你的山》 | `book_spine` v3 补全译作对话人物（13 位核心人物，对话说话人误判归零）；WorkBuddy 完成回忆录题，区分早年体验与成年回看，6 条引文经快照回查，覆盖 S1–S4。 |
 | 《两京十五日》 | `book_spine` v3 读取 33 个目录条目与 17 位核心人物（消除截断碎片，说话人误判归零），离线完成五分位检索和精读。 |
 
-WorkBuddy 实测均使用本机书库快照或只读临时副本，端点未上报 Token。自动化验证在 macOS arm64 完成：`npm run test:backend`（183 passed, 2 skipped）、`npm run test:workspace`（4/4）、`npm run build`、`cargo check/test --locked`（21/21）及 `npm run desktop:build -- --bundles app` 全部通过；Windows 实机与 Runner 验收待执行。
+WorkBuddy 实测均使用本机书库快照或只读临时副本，当时未采集到 Token。自动化验证在 macOS arm64 完成：`npm run test:backend`（183 passed, 2 skipped）、`npm run test:workspace`（4/4）、`npm run build`、`cargo check/test --locked`（21/21）及 `npm run desktop:build -- --bundles app` 全部通过；Windows 实机与 Runner 验收待执行。

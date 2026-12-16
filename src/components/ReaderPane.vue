@@ -71,7 +71,6 @@ const emit = defineEmits<{
   openWorldEntity: [entityId: string]
   jumpBookQuote: [match: LocalQuoteMatch]
   openEngines: []
-  openFastModelConfig: []
   lookupUsageChanged: []
   openMediaLightbox: [payload: { mediaId?: string; gallery?: boolean }]
   requestMediaLoad: [mediaIds: string[]]

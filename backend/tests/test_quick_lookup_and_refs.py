@@ -396,19 +396,16 @@ class QuickLookupAndReferencesTests(unittest.TestCase):
         self.assertEqual(reply2["status"], "success")
         self.assertFalse(reply2["data"]["settings"]["allow_encyclopedia"])
 
-    def test_quick_lookup_uses_companion_fast_route_and_reconfirms_endpoint(self):
+    def test_quick_lookup_uses_primary_engine_with_low_effort_and_reconfirms_endpoint(self):
         text = "第一回 庭雪\n\n案头摆着一枚冷香丸，隐隐透出异香。\n"
         with closing(corpus.open_library(self.library)) as db:
             doc_id = self._import_text(db, "shared_consent.txt", text)
             engine_settings.save_compat_config(db, "https://api.example.invalid/v1", "云端伴读端点")
             engine_settings.save_preferences(db, "openai_compat", "heavy-model", "high")
-            engine_settings.save_task_routing(db, {
-                "companion": {"provider": "openai_compat", "model": "mini-fast", "effort": "high"},
-            })
 
             prof = quick_lookup.resolve_lookup_profile(db)
-            self.assertEqual(prof["route_role"], "companion")
-            self.assertEqual(prof["model"], "mini-fast")
+            self.assertEqual(prof["route_role"], "primary")
+            self.assertEqual(prof["model"], "heavy-model")
             self.assertEqual(prof["effective_effort"], "low")
 
             # 未授权 AI 语境时，必须拦截

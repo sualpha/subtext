@@ -127,13 +127,19 @@ payload = json.load(sys.stdin)
 reply = {'supported': []} if 'candidates' in payload else {'points': [{
     'interpretation': '他没有落笔可能表现出犹豫。', 'quote': '迟迟没有落笔。'
 }]}
+print(json.dumps({'type':'assistant', 'message': {'id':'response-1', 'usage': {
+    'input_tokens': 18, 'output_tokens': 7, 'cache_read_input_tokens': 12,
+    'cache_creation_input_tokens': 3, 'completion_thinking_tokens': 2,
+}}}))
 print(json.dumps({'type':'result', 'subtype':'success', 'result':json.dumps(reply)}))
 """
         cli = engine_settings.LocalCli((sys.executable, "-I", "-c", script), os.environ.copy())
         preview = {**self.fixture.preview, "provider": "workbuddy", "model": "workbuddy-demo", "effort": "low"}
         with patch.object(engine_settings, "find_workbuddy", return_value=cli):
-            result = await research.interpret(preview, "怎样表现犹豫？", research.PassageModel(preview))
+            model = research.PassageModel(preview)
+            result = await research.interpret(preview, "怎样表现犹豫？", model)
         self.assertEqual((result["provider"], result["attempts"], result["points"]), ("workbuddy", 2, []))
+        self.assertEqual(model.last_usage, {"prompt_tokens": 33, "completion_tokens": 9})
 
 
 CLI = r"""
@@ -158,7 +164,9 @@ payload = {"supported": [0]} if "candidates" in request else {
     "points": [{"interpretation": "折了又展表现出犹豫。", "quote": "他把信折了又展，迟迟没有落笔。"}],
 }
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(payload)}}))
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 40}}))
+print(json.dumps({"type": "turn.completed", "usage": {
+    "input_tokens": 120, "cached_input_tokens": 70, "output_tokens": 40,
+}}))
 """
 
 

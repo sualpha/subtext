@@ -21,7 +21,7 @@ const CACHE_LIMITS = new Map([
   ['read_document', 80], ['ensure_and_list_epub_media', 65], ['read_epub_media_batch', 16],
   ['ensure_and_list_page_references', 65], ['list_reading_bookmarks', 24], ['list_reading_annotations', 24],
   ['load_reading_position', 24], ['lookup_local_term', 60],
-  ['get_quick_lookup_state', 16], ['load_engine_settings', 1], ['load_task_routing', 1],
+  ['get_quick_lookup_state', 16], ['load_engine_settings', 1],
   ['list_research_sessions', 16], ['get_research_session', 24], ['list_topic_maps', 16], ['get_topic_map', 24],
 ])
 

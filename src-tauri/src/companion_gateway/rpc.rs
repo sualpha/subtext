@@ -182,7 +182,6 @@ async fn dispatch(app: &AppHandle, device: Arc<Session>, request: &Request) -> R
         "list_external_references" => run!(crate::global_research::list_external_references(app.clone(), "documentId").await),
         // 只读引擎及任务状态
         "load_engine_settings" => run!(crate::integrations::load_engine_settings(app.clone()).await),
-        "load_task_routing" => run!(crate::integrations::load_task_routing(app.clone()).await),
         "load_ai_usage" => run!(crate::integrations::load_ai_usage(app.clone()).await),
         "load_document_ai_usage" => run!(crate::integrations::load_document_ai_usage(app.clone(), "documentId").await),
         "agent_list_tasks" => run!(crate::task_bridge::agent_list_tasks(app.clone()).await),

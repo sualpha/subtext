@@ -130,7 +130,7 @@ def _ql_is_local_endpoint(url):
 
 
 def resolve_lookup_profile(db):
-    """解析伴读语境点拨使用的模型配置：优先伴读极速通道 companion，其次 subagent，再次主引擎，并压低高推理强度。"""
+    """解析伴读语境点拨使用的模型配置：统一使用首选引擎，并自动压低高推理强度。"""
     profile = resolve_companion_profile(db)
     provider = profile.get("provider")
     compat_url = str(profile.get("compat_base_url") or "").strip()

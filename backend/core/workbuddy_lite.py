@@ -22,7 +22,7 @@ from tempfile import TemporaryDirectory
 from engine_settings import (
     APP_INFO, NO_TOOLS, WORKBUDDY_BROKER_ENV, CatalogRpc, EngineError, WorkBuddySessionMissing,
     _win_cred_delete_chunked, _win_cred_read_chunked, _win_cred_write_chunked, _wrap_windows_argv,
-    cli_token_usage, find_workbuddy,
+    find_workbuddy, normalize_token_usage, overlay_token_usage, sum_response_usage,
     stop_process, token_or_none, workbuddy_lite, workbuddy_session_models,
 )
 
@@ -472,7 +472,7 @@ class WorkBuddyLiteSession:
                     self._restore_attempted = False
         return self.status()
 
-    async def prompt(self, request, *, on_chunk=None):
+    async def prompt(self, request, *, on_chunk=None, on_usage=None):
         model, effort = token_or_none(request.get("model")), token_or_none(request.get("effort"))
         timeout, max_response = request["timeout"], request["max_response"]
         if type(timeout) is not int or not 1 <= timeout <= 300 or type(max_response) is not int or not 1 <= max_response <= 64_000:
@@ -491,13 +491,16 @@ class WorkBuddyLiteSession:
                 raise EngineError("当前 WorkBuddy 模型不支持该推理强度，请重新选择。")
             try:
                 try:
-                    reply = await self.run_prompt(request, model, effort, timeout, max_response, on_chunk=on_chunk)
+                    reply = await self.run_prompt(
+                        request, model, effort, timeout, max_response, on_chunk=on_chunk, on_usage=on_usage,
+                    )
                 except WorkBuddySessionMissing:
                     # CLI 尚未接收生成任务。用同一份输入、模型与推理强度在新会话重试一次。
                     if not request.get("session_id"):
                         raise
                     reply = await self.run_prompt(
-                        {**request, "session_id": None}, model, effort, timeout, max_response, on_chunk=on_chunk,
+                        {**request, "session_id": None}, model, effort, timeout, max_response,
+                        on_chunk=on_chunk, on_usage=on_usage,
                     )
                 now = time.monotonic()
                 if now - self._last_auth_sync_at >= _WB_AUTH_SYNC_INTERVAL:
@@ -539,7 +542,7 @@ class WorkBuddyLiteSession:
             await asyncio.gather(ask_task, return_exceptions=True)
             return False
 
-    async def run_prompt(self, request, model, effort, timeout, max_response, *, on_chunk=None):
+    async def run_prompt(self, request, model, effort, timeout, max_response, *, on_chunk=None, on_usage=None):
         req_sid = request.get("session_id")
         if (isinstance(req_sid, str) and req_sid in self._active_sessions
                 and self._active_sessions[req_sid] == (model, effort)):
@@ -556,15 +559,31 @@ class WorkBuddyLiteSession:
                 self._active_sessions.clear()
             self._active_sessions[session_id] = (model, effort)
         parts = []
+        response_usage = {}
         length = 0
         update_error = None
 
         def update(params):
             nonlocal length, update_error
-            if update_error is not None or params.get("sessionId") != session_id:
+            if not isinstance(params, dict) or params.get("sessionId") != session_id:
                 return
-            event = params.get("update", {})
+            event = params.get("update")
+            if not isinstance(event, dict):
+                return
             kind = event.get("sessionUpdate")
+            if kind == "usage_update":
+                meta = event.get("_meta")
+                if isinstance(meta, dict):
+                    tokens = normalize_token_usage(meta.get("usage"), workbuddy=True)
+                    if tokens is not None:
+                        key = meta.get("codebuddy.ai/messageId")
+                        key = key if isinstance(key, str) and key else None
+                        response_usage[key] = overlay_token_usage(response_usage.get(key), tokens)
+                        if on_usage is not None:
+                            on_usage(sum_response_usage(response_usage))
+                return
+            if update_error is not None:
+                return
             if kind in {"tool_call", "tool_call_update"}:
                 update_error = EngineError("WorkBuddy 尝试调用任务范围外的工具，操作已停止。")
                 return
@@ -607,14 +626,19 @@ class WorkBuddyLiteSession:
         except WorkBuddySessionMissing:
             self._active_sessions.pop(session_id, None)
             raise
+        usage = overlay_token_usage(
+            sum_response_usage(response_usage), normalize_token_usage(result.get("usage"), workbuddy=True),
+        )
+        if on_usage is not None and usage is not None:
+            on_usage(usage)
         if update_error is not None:
             raise update_error
         content = "".join(parts)
         if result.get("stopReason") != "end_turn" or not content.strip():
             raise EngineError("WorkBuddy 未完整返回结论，请检查模型状态或重试。")
-        return {"content": content, "usage": cli_token_usage(result), "session_id": session_id}
+        return {"content": content, "usage": usage, "session_id": session_id}
 
-    async def dispatch(self, request, *, on_chunk=None):
+    async def dispatch(self, request, *, on_chunk=None, on_usage=None):
         command = request.get("command")
         if command == "login":
             status = self.status()
@@ -626,7 +650,7 @@ class WorkBuddyLiteSession:
         if command == "catalog":
             return await self.catalog()
         if command == "prompt":
-            return await self.prompt(request, on_chunk=on_chunk)
+            return await self.prompt(request, on_chunk=on_chunk, on_usage=on_usage)
         raise EngineError("不支持的 WorkBuddy 会话操作。")
 
 
@@ -659,16 +683,19 @@ async def serve_workbuddy_lite():
                     credential = request.get("token")
                     if not isinstance(credential, str) or not secrets.compare_digest(token, credential):
                         return
-                    emit_chunk = None
-                    if request.get("stream") is True:
-                        def emit_chunk(text):
-                            if not text or writer.is_closing():
-                                return
+                    def emit_update(update):
+                        if not writer.is_closing():
                             try:
-                                writer.write((json.dumps({"status": "chunk", "text": text}, ensure_ascii=True) + "\n").encode())
+                                writer.write((json.dumps(update) + "\n").encode())
                             except OSError:
                                 pass
-                    result = asyncio.create_task(session.dispatch(request, on_chunk=emit_chunk))
+
+                    emit_chunk = emit_usage = None
+                    if request.get("stream") is True:
+                        emit_chunk = lambda chunk: emit_update({"status": "chunk", "text": chunk})
+                    if request.get("stream_usage") is True:
+                        emit_usage = lambda usage: emit_update({"status": "usage", "usage": usage})
+                    result = asyncio.create_task(session.dispatch(request, on_chunk=emit_chunk, on_usage=emit_usage))
                     disconnect = asyncio.create_task(reader.read(1))
                     try:
                         await asyncio.wait((result, disconnect), return_when=asyncio.FIRST_COMPLETED)

@@ -417,16 +417,10 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
     def test_delete_document_cascades_llm_wiki_subagent_routing_and_exhaustive_markdown(self):
         with closing(corpus.open_library(self.db_path)) as db:
             db.row_factory = corpus.sqlite3.Row
-            # 1) 验证 subagent 任务分工可保存并解析，且 task_model_error 支持单/双/三参数
-            saved_routing = engine_settings.save_task_routing(db, {
-                "research": {"provider": None, "model": None, "effort": None},
-                "extraction": {"provider": None, "model": None, "effort": None},
-                "verification": {"provider": None, "model": None, "effort": None},
-                "subagent": {"provider": "codex", "model": "fast-sub-model", "effort": "low"},
-            })
-            self.assertEqual(saved_routing["subagent"]["model"], "fast-sub-model")
+            # 1) 验证统一首选引擎解析至各角色，且 task_model_error 支持单/双/三参数
+            engine_settings.save_preferences(db, "codex", "primary-codex-model", "low")
             sub_prof = engine_settings.resolve_task_profile(db, "subagent")
-            self.assertEqual(sub_prof["model"], "fast-sub-model")
+            self.assertEqual(sub_prof["model"], "primary-codex-model")
             self.assertIsNone(engine_settings.task_model_error(sub_prof))
 
             # 2) 验证 exhaustive 深度与 wiki_writeback 写入并正确导出 Markdown
@@ -446,7 +440,7 @@ class HarnessV2Tests(unittest.IsolatedAsyncioTestCase):
             ctx = research_sessions.prepare_harness_context(
                 db, self.short_id, sess["session_id"], "穷尽梳理铜炉", depth="exhaustive", strategy_mode="safe_rlm",
             )
-            self.assertEqual(ctx["subagent_model"], "fast-sub-model")
+            self.assertEqual(ctx["subagent_model"], "primary-codex-model")
             research_sessions.persist_turn(db, ctx, {
                 "turn_id": "turn_exh_1",
                 "status": "completed",
