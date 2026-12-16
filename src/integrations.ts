@@ -17,6 +17,9 @@ export interface EngineStatus {
   logged_in: boolean | null
   detail?: string | null
   login_state?: 'required' | 'pending' | 'ready' | null
+  codex_installations?: string[] // 自动发现的本机 Codex 路径。
+  codex_path?: string | null // 返回目录所使用的 CLI 路径。
+  codex_versions?: Record<string, string> // 按路径记录探测到的版本。
   models: { id: string; label: string; preferred: boolean; efforts: string[] }[]
 }
 
@@ -59,11 +62,12 @@ export interface DocumentAiUsage {
 }
 
 export const loadEngineSettings = () => invoke<EngineSettings>('load_engine_settings')
-export const probeEngine = (provider: Provider) => invoke<EngineStatus>('probe_engine', { provider })
+export const probeEngine = (provider: Provider, codexPath: string | null = null) => // 允许预览所选的本机安装。
+  invoke<EngineStatus>('probe_engine', { provider, codexPath }) // 由后端读取对应模型目录。
 export const startWorkBuddyLogin = () => invoke<Omit<EngineStatus, 'installed'>>('start_workbuddy_login')
 export const endWorkBuddyLogin = () => invoke<Omit<EngineStatus, 'installed'>>('end_workbuddy_login')
-export const saveEngineSettings = (provider: Provider, model: string | null, effort: string | null) =>
-  invoke<EngineSettings>('save_engine_settings', { provider, model, effort })
+export const saveEngineSettings = (provider: Provider, model: string | null, effort: string | null, codexPath: string | null = null) => // 将路径与统一首选模型一起保存。
+  invoke<EngineSettings>('save_engine_settings', { provider, model, effort, codexPath }) // 未提供路径时保留现有偏好。
 export const loadCompatConfig = () => invoke<CompatConfig>('load_compat_config')
 export const saveCompatConfig = (config: {
   base_url: string

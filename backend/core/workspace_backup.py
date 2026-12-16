@@ -77,6 +77,7 @@ def prepare_backup_task_records(db, *, restoring=False):
     db.execute("PRAGMA journal_mode=DELETE")
     db.executescript(ROUTER_SCHEMA)
     db.execute("DROP TABLE IF EXISTS agent_narrative_cache")
+    db.execute("DROP TABLE IF EXISTS ai_codex_cli_preference")  # 安装路径属于本机，恢复备份时重新探测。
     with db:
         if restoring:
             db.execute("""UPDATE agent_tasks SET state='interrupted',idempotency_key=NULL,

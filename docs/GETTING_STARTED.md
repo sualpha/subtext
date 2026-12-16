@@ -64,6 +64,7 @@
 - **OpenAI 兼容端点**：填写兼容接口地址与 API Key（非本机端点强制 HTTPS；API Key 仅存入 macOS Keychain 或 Windows Credential Manager，绝不写入数据库或备份）。
 - **本机模型（完全离线）**：填入 Ollama（如 `http://127.0.0.1:11434/v1`）或 LM Studio 本机地址即可离线研究。
 - **CLI 引擎**：支持已登录的本机 Codex CLI 或 WorkBuddy CLI。
+- **Codex CLI 安装**：检测到一份安装时自动使用。检测到多份时，在「引擎与模型」选择要使用的路径，再保存引擎偏好。
 - **检索与考据**：可在「检索与考据」中配置语义检索向量引擎与史实/典故考据搜索源；所有 AI 研究、划词伴读与独立复核统一使用当前首选引擎（划词伴读会自动压低高推理强度以加快响应）。
 
 「AI 引擎 → 用量」按 Codex、WorkBuddy 和 OpenAI 兼容 API 查看 Subtext 发起的调用次数和已上报 Token。作品「概览」显示当前原文版本的用量。历史缺失值和本次未上报的输入或输出均显示为未知。

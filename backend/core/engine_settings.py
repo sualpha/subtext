@@ -87,14 +87,19 @@ def token_or_none(value):
     raise EngineError("模型或推理强度标识无效。")
 
 
-def save_preferences(db, provider, model, effort):
+def save_preferences(db, provider, model, effort, codex_path=None):  # 在同一事务中保存模型偏好和所选安装。
     model, effort = token_or_none(model), token_or_none(effort)
     if effort is not None and model is None:
         raise EngineError("请先选择模型。")
     read_preferences(db)
     prepare_engine_tables(db)
+    if codex_path is not None and (provider != "codex" or codex_path not in codex_installations()):  # 校验路径仍属于本机发现结果。
+        raise EngineError("所选 Codex CLI 已不可用，请刷新模型目录后重新选择。")  # 拒绝保存任意可执行路径。
     with db:
         db.execute("UPDATE ai_engine_preferences SET selected = 0 WHERE selected = 1")
+        if codex_path is not None:  # 未提供 Codex 路径的请求保留已有选择。
+            db.execute("CREATE TABLE IF NOT EXISTS ai_codex_cli_preference (id INTEGER PRIMARY KEY, path TEXT NOT NULL)")  # 用主键记录单份设备偏好。
+            db.execute("INSERT OR REPLACE INTO ai_codex_cli_preference (id, path) VALUES (1, ?)", (codex_path,))  # 和首选引擎一起提交。
         db.execute("""
             INSERT INTO ai_engine_preferences (provider, model, effort, selected)
             VALUES (?, ?, ?, 1)
@@ -1525,16 +1530,82 @@ def installed_command(name, fallback_paths):
     return next((str(path) for path in fallback_paths if path.is_file() and os.access(path, os.X_OK)), None)
 
 
-def find_codex():
-    override = os.environ.get("SUBTEXT_CODEX_BIN")
-    paths = [Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex")]
-    if sys.platform == "darwin":
-        for base in (Path("/Applications"), Path.home() / "Applications"):
-            for app in ("ChatGPT.app", "Codex.app"):
-                paths.append(base / app / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
-    paths.extend(sorted((Path.home() / ".nvm/versions/node").glob("*/bin/codex"), reverse=True))
-    binary = installed_command(override or "codex", [] if override else paths)
-    return LocalCli((binary,), os.environ.copy()) if binary else None
+def _windows_codex_app_paths():  # 读取当前用户注册的 Codex 桌面版路径。
+    windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))  # 从系统目录定位 PowerShell。
+    powershell = windows / "System32/WindowsPowerShell/v1.0/powershell.exe"  # 使用系统自带的程序。
+    command = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-AppxPackage -Name OpenAI.Codex).InstallLocation"  # 只查询对应的应用包。
+    with suppress(OSError, subprocess.TimeoutExpired):  # 查询不可用时保留从 PATH 找到的入口。
+        result = subprocess.run(  # 通过 Windows 应用登记获取安装位置。
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],  # 使用固定查询参数。
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,  # 限制探测等待时间。
+            creationflags=subprocess.CREATE_NO_WINDOW,  # 保持设置页面无额外控制台窗口。
+        )  # 探测结束后仅使用成功输出。
+        if result.returncode == 0:  # 忽略系统查询错误。
+            for line in result.stdout.splitlines():  # 兼容系统返回多条安装记录。
+                if (root := Path(line.strip())).is_absolute():  # 从绝对安装路径定位可执行文件。
+                    yield root / "app/resources/codex.exe"  # 查找桌面版随附 CLI。
+
+
+def codex_installations(*, include_desktop=True):  # 按原探测顺序枚举可选的本机安装。
+    if override := os.environ.get("SUBTEXT_CODEX_BIN"):  # 显式覆盖继续优先。
+        binary = installed_command(override, [])  # 保留自定义版本或命令包装器。
+        return [binary] if binary else []  # 覆盖值无效时返回未发现状态。
+    names = ("codex.exe", "codex.cmd") if os.name == "nt" else ("codex",)  # Windows 识别官方原生和 npm 入口。
+    default = shutil.which("codex")  # 优先保留已有的 PATH 默认入口。
+    paths = [Path(default)] if default and Path(default).name.lower() in names else []  # 跳过 pyenv 等工具的同名批处理。
+    for directory in os.get_exec_path():  # 检查被其他安装遮蔽的 PATH 目录。
+        root = Path(directory.strip('"'))  # Windows 路径可能带外层引号。
+        if root.is_absolute():  # 只检查明确配置的目录。
+            if binary := installed_command(str(root / names[0]), [root / name for name in names[1:]]):  # 每个目录保留一个入口。
+                paths.append(Path(binary))  # 稍后合并同一程序的不同链接。
+    paths.extend((Path("/opt/homebrew/bin/codex"), Path("/usr/local/bin/codex")))  # 保留原有 Homebrew 检测。
+    if sys.platform == "darwin":  # 保留 macOS 桌面包的检测。
+        for base in (Path("/Applications"), Path.home() / "Applications"):  # 检查系统和用户应用目录。
+            for app in ("ChatGPT.app", "Codex.app"):  # 两种应用都可能携带 CLI。
+                paths.append(base / app / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")  # 保留原有资源路径。
+    paths.extend(sorted((Path.home() / ".nvm/versions/node").glob("*/bin/codex"), reverse=True))  # 保留 nvm 的安装顺序。
+    if os.name == "nt" and include_desktop:  # 补充桌面启动时未进入 PATH 的 Windows 安装。
+        if appdata := os.environ.get("APPDATA"):  # 检查默认的用户级 npm 目录。
+            paths.append(Path(appdata) / "npm/codex.cmd")  # 兼容桌面进程未刷新 PATH。
+        paths.extend(_windows_codex_app_paths())  # 补充 Windows 桌面版注册的入口。
+    unique = {}  # 使用实际文件路径合并符号链接和大小写别名。
+    for path in paths:  # 保留同一程序首个入口的原始路径。
+        if path.is_file() and os.access(path, os.X_OK):  # 仅返回可以启动的文件。
+            unique.setdefault(os.path.normcase(os.path.realpath(path)), str(path.absolute()))  # 保留探测优先级。
+    return list(unique.values())  # 返回可供查询的路径。
+
+
+def _codex_version(binary):  # 用版本输出确认候选确实是 Codex CLI。
+    argv = _wrap_windows_argv((binary, "--version"))  # 使用与实际启动相同的参数包装。
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}  # 避免弹出控制台。
+    with suppress(OSError, subprocess.TimeoutExpired), TemporaryDirectory(prefix="subtext-codex-version-") as cwd:  # 在临时目录运行。
+        result = subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", timeout=3, **flags)  # 限时读取版本。
+        if result.returncode == 0:  # 兼容早期 npm 版输出纯版本号。
+            if match := re.fullmatch(r"(?:codex-cli\s+)?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)", result.stdout.strip()):  # 支持正式版和预发布版。
+                return match[1]  # 向设置页提供版本标签。
+    return None  # 无法确认的文件不加入自动选择列表。
+
+
+def _saved_codex_path():  # 读取与本机书库关联的安装偏好。
+    if library := os.environ.get("SUBTEXT_ENGINE_LIBRARY"):  # 书库路径来自统一后端入口。
+        with suppress(sqlite3.OperationalError), closing(sqlite3.connect(Path(library).as_uri() + "?mode=ro", uri=True)) as db:  # 老书库缺表时使用自动探测。
+            row = db.execute("SELECT path FROM ai_codex_cli_preference WHERE id = 1").fetchone()  # 按主键读取一行。
+            return row[0] if row else None  # 缺少已保存路径时继续自动发现。
+    return None  # 独立调用沿用自动发现。
+
+
+def find_codex():  # 供统一首选引擎的实际研究请求使用。
+    override = os.environ.get("SUBTEXT_CODEX_BIN")  # 环境覆盖优先于界面保存值。
+    preferred = None if override else _saved_codex_path()  # 读取已选择的安装。
+    paths = codex_installations(include_desktop=False)  # 优先检查常规安装以减少系统查询。
+    if override:  # 用户可显式指定自定义命令包装器。
+        binary = next(iter(paths), None)  # 沿用原先的覆盖行为。
+    else:  # 自动选择已保存的入口或首个可运行入口。
+        binary = preferred if preferred in paths else next((path for path in paths if _codex_version(path)), None)  # 只接受已发现的路径。
+        if os.name == "nt" and (not binary or (preferred and preferred not in paths)):  # 需要时查找 PATH 外的桌面版。
+            extra = [path for path in codex_installations() if path not in paths]  # 跳过已检查的入口。
+            binary = preferred if preferred in extra else binary or next((path for path in extra if _codex_version(path)), None)  # 恢复已保存安装或采用可用候选。
+    return LocalCli((binary,), os.environ.copy()) if binary else None  # 使用与模型探测相同的进程结构。
 
 
 def _windows_workbuddy_install_dirs():  # 从 Windows 卸载登记中读取桌面版实际安装目录。
@@ -1611,8 +1682,10 @@ def _windows_node_candidates():
 
 
 def _wrap_windows_argv(argv):
-    """Windows 下将 .cmd/.bat 包装为 cmd.exe /d /s /c 执行，避免 create_subprocess_exec 报 WinError 193。"""
+    """Windows 下包装批处理，含空格的路径交给系统处理外层引号。"""
     if os.name == "nt" and argv and str(argv[0]).lower().endswith((".cmd", ".bat")):
+        if any(char.isspace() for char in str(argv[0])):  # 避免 cmd /s 移除含空格路径所需的引号。
+            return tuple(argv)  # 由 Windows 以原参数启动批处理。
         comspec = os.environ.get("ComSpec") or "cmd.exe"
         return (comspec, "/d", "/s", "/c", *argv)
     return tuple(argv)
@@ -1890,10 +1963,24 @@ async def workbuddy_lite_json(
     return parsed, usage
 
 
-async def probe(provider):
+async def probe(provider, codex_path=None):  # 指定路径时探测暂选安装的模型目录。
     status = {"installed": False, "logged_in": None, "models": []}
     try:
-        cli = find_codex() if provider == "codex" else find_workbuddy()
+        if provider == "codex":  # 安装选择仅适用于 Codex。
+            paths = await asyncio.to_thread(codex_installations)  # 刷新时重新发现本机安装。
+            labels = {}  # 显式覆盖的入口沿用原有探测方式。
+            if not os.environ.get("SUBTEXT_CODEX_BIN"):  # 自动发现时校验版本。
+                versions = await asyncio.gather(*(asyncio.to_thread(_codex_version, path) for path in paths))  # 并行确认多个候选。
+                labels = {path: version for path, version in zip(paths, versions) if version}  # 返回版本和路径。
+                paths = list(labels)  # 排除失效的入口。
+            if codex_path is not None and codex_path not in paths:  # 校验界面提交的路径。
+                raise EngineError("所选 Codex CLI 已不可用，请刷新模型目录后重新选择。")  # 避免启动发现列表以外的程序。
+            preferred = codex_path or _saved_codex_path()  # 暂选优先，其次是已保存的安装。
+            binary = preferred if preferred in paths else next(iter(paths), None)  # 只有一份时自动使用。
+            status.update(codex_installations=paths, codex_path=binary, codex_versions=labels)  # 标明模型目录来自哪一份安装。
+            cli = LocalCli((binary,), os.environ.copy()) if binary else None  # 复用现有 Codex 探测流程。
+        else:  # WorkBuddy 保持原探测入口。
+            cli = find_workbuddy()  # 沿用桌面版登录流程。
         if cli is None:
             return {**status, "detail": "未找到本机 CLI，请先安装或配置 CLI 路径。"}
         status["installed"] = True
@@ -1941,7 +2028,7 @@ def main():
         if command in {"workbuddy_login", "workbuddy_logout"}:
             result = asyncio.run(workbuddy_broker_request(command.removeprefix("workbuddy_")))
         elif command == "probe" and provider != "openai_compat":
-            result = asyncio.run(probe(provider))
+            result = asyncio.run(probe(provider, request.get("codex_path")))  # 查询当前暂选安装的模型。
         else:
             db_path = Path(sys.argv[1])
             db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1949,7 +2036,7 @@ def main():
                 if command == "probe" and provider == "openai_compat":
                     result = probe_openai_compat(db)
                 elif command == "save":
-                    result = save_preferences(db, provider, request.get("model"), request.get("effort"))
+                    result = save_preferences(db, provider, request.get("model"), request.get("effort"), request.get("codex_path"))  # 保存模型与所选路径。
                 elif command == "preferences":
                     result = read_preferences(db)
                 elif command == "usage_summary":

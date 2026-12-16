@@ -1,5 +1,6 @@
 """Isolated desktop entry point. Only registered engines can start."""
 import asyncio
+import os  # 把书库路径交给共享的引擎偏好读取逻辑。
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -37,6 +38,7 @@ def main():
     if len(sys.argv) != 3 or sys.argv[1] not in ENGINE_ENTRYPOINTS:
         raise SystemExit("usage: cli.py <engine_key> <library.sqlite3>")
     configure_imports()
+    os.environ["SUBTEXT_ENGINE_LIBRARY"] = str(Path(sys.argv[2]).resolve())  # 直连和任务中心读取同一个书库。
     engine = sys.argv.pop(1)
     module_name, entrypoint = ENGINE_ENTRYPOINTS[engine]
     module = import_module(module_name)

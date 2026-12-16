@@ -73,6 +73,7 @@ const names: Record<Provider, string> = {
   openai_compat: 'OpenAI 兼容 / 本地模型',
 }
 const status = computed(() => statuses.value[provider.value])
+const codexInstallations = computed(() => statuses.value.codex?.codex_installations ?? []) // 仅在探测结果中读取可选安装。
 const selectedModel = computed(() => status.value?.models.find(item => item.id === model.value))
 const repeatedModelLabels = computed(() => {
   const seen = new Set<string>()
@@ -240,7 +241,7 @@ async function saveCompatEndpoint(clearKey = false) {
   }
 }
 
-async function refreshModels() {
+async function refreshModels(codexPath: string | null = null) { // 刷新已选安装或预览另一个安装的目录。
   const target = provider.value
   probing.value = true
   error.value = ''
@@ -249,7 +250,16 @@ async function refreshModels() {
     if (target === 'openai_compat') {
       await saveCompatEndpoint(false)
     }
-    statuses.value[target] = await probeEngine(target)
+    let next = await probeEngine(target, codexPath) // 优先读取暂选安装的模型。
+    if (target === 'codex' && codexPath && next.codex_path !== codexPath) { // 处理安装已卸载或发生变化的情况。
+      error.value = '所选 Codex CLI 已不可用，已重新检测本机安装。' // 说明选择回退的原因。
+      next = await probeEngine(target) // 重新获取仍然可用的安装。
+    } // 更新设置所显示的模型目录。
+    statuses.value[target] = next // 将目录和实际安装一起显示。
+    if (target === 'codex' && codexPath && next.models.length && !selectedModel.value) { // 原模型不在新目录时切回默认。
+      model.value = '' // 清除旧安装的模型选择。
+      effort.value = '' // 推理强度随模型重置。
+    } // 新目录仍支持原模型时保留它。
     if (selectedModel.value && !efforts.value.includes(effort.value)) effort.value = ''
   } catch (failure) {
     error.value = errorMessage(failure)
@@ -257,6 +267,13 @@ async function refreshModels() {
     probing.value = false
   }
 }
+
+function changeCodexInstallation(event: Event) { // 选择路径后发起目录预览。
+  const select = event.currentTarget as HTMLSelectElement // 读取本次选择的安装。
+  const path = select.value // 在探测前取得选项的路径。
+  select.value = statuses.value.codex?.codex_path ?? '' // 等目录返回后再切换显示。
+  void refreshModels(path) // 实际研究在保存后才使用该安装。
+} // 保持选择与目录同步。
 
 async function changeWorkBuddyLogin(start: boolean) {
   if (workBuddyAuthBusy.value) return
@@ -276,6 +293,10 @@ async function changeWorkBuddyLogin(start: boolean) {
 watch([provider, loading], ([current, pending]) => {
   if (current === 'workbuddy' && !pending && !probing.value) void refreshModels()
 })
+
+watch([provider, loading, tab], ([current, pending, activeTab]) => { // 首次打开 Codex 引擎页时自动探测。
+  if (current === 'codex' && activeTab === 'engine' && !pending && !probing.value && !statuses.value.codex) void refreshModels() // 有结果时保留现有选择。
+}) // 与其他提供方共用原有加载状态。
 
 async function pollWorkBuddyLogin() {
   if (disposed || provider.value !== 'workbuddy' || statuses.value.workbuddy?.login_state !== 'pending') return
@@ -321,7 +342,8 @@ async function saveEngine() {
       })
       apiKeyInput.value = ''
     }
-    settings.value = await saveEngineSettings(provider.value, model.value.trim() || null, effort.value || null)
+    const codexPath = provider.value === 'codex' ? status.value?.codex_path : null // 单个安装由探测自动选中。
+    settings.value = await saveEngineSettings(provider.value, model.value.trim() || null, effort.value || null, codexPath) // 安装和统一首选引擎一起生效。
     notice.value = `已保存 ${names[provider.value]} 作为首选引擎。`
     emit('updated', settings.value)
   } catch (failure) {
@@ -416,6 +438,17 @@ async function saveEngine() {
         WorkBuddy Lite 通过浏览器登录，会话在退出 Subtext 时结束。模型选项来自 WorkBuddy 当前账号。
       </p>
 
+      <!-- 有多个可用安装时才显示选择器。 -->
+      <div v-if="provider === 'codex' && codexInstallations.length > 1" class="field">
+        <!-- 用版本和路径区分各个安装。 -->
+        <label class="field-label" for="codex-installation">Codex CLI 安装</label>
+        <!-- 探测和保存期间锁定选择。 -->
+        <select id="codex-installation" :value="status?.codex_path" class="select mono" :disabled="probing || saving" @change="changeCodexInstallation">
+          <!-- 选项值使用本机安装路径。 -->
+          <option v-for="path in codexInstallations" :key="path" :value="path">{{ status?.codex_versions?.[path] ? `${status.codex_versions[path]} · ${path}` : path }}</option>
+        </select><!-- 安装列表结束。 -->
+      </div><!-- 多安装选择区域结束。 -->
+
       <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
         <button v-if="provider === 'workbuddy' && status?.login_state === 'required'"
           class="btn btn-sm btn-primary" type="button" :disabled="workBuddyAuthBusy || probing || saving" @click="changeWorkBuddyLogin(true)">
@@ -425,7 +458,8 @@ async function saveEngine() {
           class="btn btn-sm btn-ghost" type="button" :disabled="workBuddyAuthBusy || saving" @click="changeWorkBuddyLogin(false)">
           {{ status.login_state === 'pending' ? '取消登录' : '退出 WorkBuddy 登录' }}
         </button>
-        <button class="btn btn-sm btn-secondary" type="button" :disabled="loading || probing || saving" @click="refreshModels">
+        <!-- 刷新时继续读取当前选择的安装。 -->
+        <button class="btn btn-sm btn-secondary" type="button" :disabled="loading || probing || saving" @click="refreshModels(status?.codex_path ?? null)">
           <RefreshCw :class="{ spin: probing }" aria-hidden="true" />
           {{ probing ? '正在连接探测…' : provider === 'openai_compat' ? '测试连接并读取模型' : '刷新模型目录' }}
         </button>

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os  # 隔离本机 Codex 设置和测试书库。
 import sqlite3
 import subprocess
 import sys
@@ -84,6 +85,42 @@ class EnginePreferencesTests(unittest.TestCase):
             with self.assertRaises(engine.EngineError):
                 engine.save_preferences(db, "codex", "bad\nmodel", None)
             self.assertEqual(engine.read_preferences(db), initial)
+
+    def test_codex_installation_preference_is_used_by_unified_engine(self):  # 保存的 CLI 路径应和统一首选模型一起生效。
+        with tempfile.TemporaryDirectory() as directory:  # 使用独立书库避免影响本机设置。
+            library = Path(directory) / "library.sqlite3"  # 与研究进程共享偏好位置。
+            choices = ["codex-old", "codex-new"]  # 模拟检测到的两份安装。
+            with patch.dict(os.environ, {"SUBTEXT_ENGINE_LIBRARY": str(library), "SUBTEXT_CODEX_BIN": ""}), patch.object(engine, "codex_installations", return_value=choices), patch.object(engine, "_codex_version", return_value="0.147.0"):  # 固定发现顺序和版本。
+                self.assertEqual(engine.find_codex().argv, (choices[0],))  # 旧书库沿用自动发现。
+                with closing(sqlite3.connect(library)) as db:  # 打开独立测试书库。
+                    engine.save_preferences(db, "codex", "demo", None, choices[1])  # 保存两份安装中的第二份。
+                    with self.assertRaises(engine.EngineError):  # 拒绝已发现列表之外的路径。
+                        engine.save_preferences(db, "codex", "incorrect", None, "unknown-codex")  # 无效路径不得覆盖原模型。
+                    for role in ("research", "verification", "companion"):  # 新版研究和复核共享首选引擎。
+                        profile = engine.resolve_task_profile(db, role)  # 使用当前主分支的统一配置。
+                        self.assertEqual(profile["model"], "demo")  # 验证其他模型未覆盖首选设置。
+                        self.assertEqual(engine.StructuredModel(profile).cli.argv, (choices[1],))  # 验证实际客户端使用所选路径。
+                choices.pop()  # 模拟已选安装被卸载。
+                self.assertEqual(engine.find_codex().argv, (choices[0],))  # 剩下一份时自动采用。
+
+    def test_codex_discovery_keeps_mac_application_fallback(self):  # Mac 桌面进程仍可找到应用包内置的 CLI。
+        with tempfile.TemporaryDirectory() as directory:  # 模拟当前用户的应用目录。
+            home = Path(directory)  # 将测试目录作为主目录。
+            binary = home / "Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"  # 创建内置 CLI 路径。
+            binary.parent.mkdir(parents=True)  # 创建模拟应用包资源目录。
+            binary.touch(mode=0o700)  # 创建可执行的测试入口。
+            with patch.dict(os.environ, {"SUBTEXT_CODEX_BIN": ""}), patch.object(engine.sys, "platform", "darwin"), patch.object(engine.Path, "home", return_value=home), patch.object(engine.os, "get_exec_path", return_value=[]), patch.object(engine.shutil, "which", return_value=None), patch.object(engine, "_windows_codex_app_paths", return_value=()):  # 模拟没有终端 PATH 的 Mac。
+                self.assertIn(str(binary), engine.codex_installations())  # 延续已有的应用包探测。
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows 的启动器规则")  # 在 Windows 使用真实文件路径。
+    def test_codex_discovery_skips_unrelated_windows_shim(self):  # 同名批处理不应出现在安装选项中。
+        with tempfile.TemporaryDirectory() as directory:  # 使用独立目录测试 PATH 优先级。
+            root = Path(directory)  # 构造本机绝对路径。
+            (root / "codex.bat").touch()  # 模拟其他工具注册的同名程序。
+            launcher = root / "codex.cmd"  # 模拟 npm 安装的入口。
+            launcher.touch()  # 创建标准启动文件。
+            with patch.dict(os.environ, {"SUBTEXT_CODEX_BIN": "", "PATH": str(root), "PATHEXT": ".BAT;.CMD;.EXE"}), patch.object(engine.Path, "home", return_value=root):  # 故意让同名批处理在系统中优先。
+                self.assertEqual(engine.codex_installations(include_desktop=False), [str(launcher)])  # 自动发现只采用标准入口。
 
     def test_usage_reports_unknown_without_provider_counts(self):
         with closing(sqlite3.connect(":memory:")) as db:
@@ -291,6 +328,25 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply, {"logged_in": True, "models": [
             {"id": "demo-codex", "label": "Demo Codex", "efforts": ["high"], "preferred": True},
         ]})
+
+    async def test_codex_probe_reports_and_uses_selected_installation(self):  # 目录探测应对应实际选中的安装。
+        choices = ["codex-first", "codex-second"]  # 模拟两份不同的 CLI。
+        detected = [*choices, "broken-cli"]  # 加入失效的候选。
+        real_spawn = engine.spawn  # 复用已有的 RPC 子进程测试。
+
+        async def spawn_fixture(cli, _args, cwd):  # 从被选中的安装返回固定模型目录。
+            self.assertEqual(cli.argv, (choices[1],))  # 证明探测确实使用第二份安装。
+            return await real_spawn(engine.LocalCli((sys.executable, "-I", "-c", CLI_FIXTURE), {}), (), cwd)  # 以测试数据模拟账号和目录。
+
+        with patch.dict(os.environ, {"SUBTEXT_CODEX_BIN": ""}), patch.object(engine, "codex_installations", return_value=detected), patch.object(engine, "_codex_version", side_effect=lambda path: "0.147.0" if path in choices else None), patch.object(engine, "spawn", side_effect=spawn_fixture) as spawn:  # 将目录请求限制在测试进程中。
+            status = await engine.probe("codex", choices[1])  # 预览暂选的第二份安装。
+            self.assertEqual(status["codex_installations"], choices)  # 界面只收到通过验证的候选。
+            self.assertEqual(status["codex_path"], choices[1])  # 标记实际探测路径。
+            self.assertEqual(status["models"][0]["id"], "demo-codex")  # 返回对应模型。
+            detected.clear()  # 模拟机器上没有可用入口。
+            self.assertFalse((await engine.probe("codex"))["installed"])  # 零份安装时保留未安装状态。
+            await engine.probe("codex", "unknown-program")  # 模拟过期或无效路径。
+            spawn.assert_awaited_once()  # 零份安装和无效路径均不启动应用。
 
     async def test_workbuddy_reads_model_and_reasoning_from_acp(self):
         reply = await self.run_catalog(engine.workbuddy_catalog, True)

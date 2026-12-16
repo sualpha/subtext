@@ -31,7 +31,11 @@ pub async fn load_engine_settings(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn probe_engine(app: AppHandle, provider: Provider) -> Result<Value, String> {
+pub async fn probe_engine( // 支持预览暂选的 Codex 安装。
+    app: AppHandle, // 用于读取当前桌面的设置。
+    provider: Provider, // 选择要探测的模型提供方。
+    codex_path: Option<String>, // 只在暂选 Codex 安装时有值。
+) -> Result<Value, String> { // 返回检测结果与模型目录。
     if matches!(provider, Provider::WorkBuddy) {
         let app_wb = app.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -39,7 +43,12 @@ pub async fn probe_engine(app: AppHandle, provider: Provider) -> Result<Value, S
         })
         .await;
     }
-    call_python(app, SETTINGS_ENGINE, json!({ "command": "probe", "provider": provider })).await
+    call_python( // 复用后端模型目录探测入口。
+        app, // 使用当前桌面的数据目录。
+        SETTINGS_ENGINE, // 沿用固定设置入口。
+        json!({ "command": "probe", "provider": provider, "codex_path": codex_path }), // 由后端校验暂选路径。
+    ) // 保持现有的异步调用。
+    .await // 将探测结果送回设置页。
 }
 
 #[tauri::command]
@@ -68,12 +77,14 @@ pub async fn save_engine_settings(
     provider: Provider,
     model: Option<String>,
     effort: Option<String>,
+    codex_path: Option<String>, // 与模型偏好一并保存的本机路径。
 ) -> Result<Value, String> {
     let result = call_python(
         app.clone(),
         SETTINGS_ENGINE,
-        json!({ "command": "save", "provider": provider, "model": model, "effort": effort }),
-    ).await?;
+        json!({ "command": "save", "provider": provider, "model": model, "effort": effort, "codex_path": codex_path }), // 由后端提交同一偏好事务。
+    ) // 保留统一引擎的保存流程。
+    .await?; // 保存成功后再通知工作区。
     super::task_bridge::local_event(&app, "engine.config_changed", json!({}));
     Ok(result)
 }
