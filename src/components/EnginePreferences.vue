@@ -11,6 +11,7 @@ import {
   type FactSearchTestResult, type Provider,
 } from '../integrations'
 import { errorMessage } from '../library'
+import { formatTokenCount } from '../utils/formatTokenCount'
 import DialogFrame from './DialogFrame.vue'
 
 const props = defineProps<{
@@ -116,10 +117,6 @@ async function refreshUsage() {
   } finally {
     usageLoading.value = false
   }
-}
-
-function formatTokens(value?: number | null) {
-  return value == null ? '未知' : value.toLocaleString('zh-CN')
 }
 
 onMounted(async () => {
@@ -643,19 +640,19 @@ async function saveEngine() {
       <template v-else-if="usage">
         <div class="stats-row">
           <div class="stat-tile">
-            <span class="stat-value tabular">{{ usage.today_calls }}</span>
+            <span class="stat-value tabular">{{ usage.today_calls.toLocaleString('zh-CN') }} 次</span>
             <span class="stat-label">今日模型调用（UTC）</span>
           </div>
           <div class="stat-tile">
             <span class="stat-value tabular">
-              {{ usage.tokens_status === 'reported'
-                ? `${((usage.reported_prompt_tokens ?? 0) + (usage.reported_completion_tokens ?? 0)).toLocaleString('zh-CN')}`
-                : '未知' }}
+              {{ formatTokenCount(usage.tokens_status === 'reported'
+                ? (usage.reported_prompt_tokens ?? 0) + (usage.reported_completion_tokens ?? 0)
+                : null) }}
             </span>
-            <span class="stat-label">已上报 Token</span>
+            <span class="stat-label">累计已上报用量</span>
           </div>
           <div class="stat-tile">
-            <span class="stat-value tabular">{{ usage.total_calls }}</span>
+            <span class="stat-value tabular">{{ usage.total_calls.toLocaleString('zh-CN') }} 次</span>
             <span class="stat-label">累计模型调用</span>
           </div>
         </div>
@@ -671,7 +668,7 @@ async function saveEngine() {
           <div v-for="item in usage.providers" :key="item.provider" class="point-card">
             <strong>{{ names[item.provider as Provider] || item.provider }}</strong>
             <p class="field-help">
-              {{ item.calls }} 次 · 输入 {{ formatTokens(item.prompt_tokens) }} / 输出 {{ formatTokens(item.completion_tokens) }} Token
+              {{ item.calls }} 次 · 输入 {{ formatTokenCount(item.prompt_tokens) }} / 输出 {{ formatTokenCount(item.completion_tokens) }}
               <template v-if="item.unknown_calls"> · {{ item.unknown_calls }} 次未完整上报</template>
             </p>
           </div>
@@ -691,7 +688,7 @@ async function saveEngine() {
               </strong>
               <p class="field-help">
                 {{ item.recorded_at }} · {{ item.task_kind }}
-                · 输入 {{ formatTokens(item.prompt_tokens) }} / 输出 {{ formatTokens(item.completion_tokens) }} Token
+                · 输入 {{ formatTokenCount(item.prompt_tokens) }} / 输出 {{ formatTokenCount(item.completion_tokens) }}
               </p>
             </div>
             <div style="display: flex; align-items: center; gap: 6px;">

@@ -15,6 +15,7 @@ import {
 import {
   getBookProfile, type BookProfile,
 } from '../research'
+import { formatTokenCount } from '../utils/formatTokenCount'
 import { wikiCompileSummary, type LlmWikiCompileOutcome, type LlmWikiCompileRun } from '../wiki' // 使用共享任务状态和批次结果文案。
 import BookCover from './BookCover.vue'
 
@@ -117,10 +118,6 @@ const displayTitleParts = computed(() => {
   }
   return { main: raw, subtitle: '' }
 })
-
-function formatTokens(value: number | null) {
-  return value === null ? '未知' : value.toLocaleString('zh-CN')
-}
 
 watch(() => [props.book.document_id, props.active, props.usageRevision], () => {
   if (props.active) void refreshUsage()
@@ -452,8 +449,8 @@ async function runDeleteDocument() {
           style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px;"
         >
           <span class="field-help" style="margin: 0;">
-            本书模型调用：{{ usage.calls }} 次 · 已上报 Token {{ formatTokens(reportedTotal) }}
-            <template v-if="reportedTotal !== null">（输入 {{ formatTokens(usage.prompt_tokens) }} / 输出 {{ formatTokens(usage.completion_tokens) }}）</template>
+            本书模型调用 {{ usage.calls }} 次 · 已上报用量 {{ formatTokenCount(reportedTotal) }}
+            <template v-if="reportedTotal !== null">（输入 {{ formatTokenCount(usage.prompt_tokens) }} / 输出 {{ formatTokenCount(usage.completion_tokens) }}）</template>
             <template v-if="usage.unknown_calls"> · {{ usage.unknown_calls }} 次未完整上报</template>
           </span>
           <button class="btn btn-sm btn-ghost" type="button" :disabled="usageLoading" @click="refreshUsage">
