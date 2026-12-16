@@ -1,3 +1,11 @@
-export function formatTokenCount(value: number | null | undefined): string {
-  return value == null ? '未知' : `${value.toLocaleString('zh-CN')} Token`
+const compactTokens = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 2,
+})
+const exactTokens = new Intl.NumberFormat('zh-CN')
+
+export function formatTokenCount(value: number | null | undefined, exact = false): string {
+  if (value == null) return '未知'
+  const format = exact ? exactTokens : compactTokens
+  return `${format.format(value)} Token`
 }

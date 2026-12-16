@@ -11,8 +11,8 @@ import {
   type FactSearchTestResult, type Provider,
 } from '../integrations'
 import { errorMessage } from '../library'
-import { formatTokenCount } from '../utils/formatTokenCount'
 import DialogFrame from './DialogFrame.vue'
+import TokenCount from './TokenCount.vue'
 
 const props = defineProps<{
   initialTab?: 'engine' | 'retrieval' | 'usage'
@@ -46,6 +46,12 @@ const apiKeyInput = ref('')
 const compatSaving = ref(false)
 
 const usage = ref<AiUsageSummary | null>(null)
+const reportedTotal = computed(() => {
+  const summary = usage.value
+  return summary?.tokens_status === 'reported'
+    ? (summary.reported_prompt_tokens ?? 0) + (summary.reported_completion_tokens ?? 0)
+    : null
+})
 const usageLoading = ref(false)
 const usageError = ref('')
 
@@ -644,11 +650,7 @@ async function saveEngine() {
             <span class="stat-label">今日模型调用（UTC）</span>
           </div>
           <div class="stat-tile">
-            <span class="stat-value tabular">
-              {{ formatTokenCount(usage.tokens_status === 'reported'
-                ? (usage.reported_prompt_tokens ?? 0) + (usage.reported_completion_tokens ?? 0)
-                : null) }}
-            </span>
+            <TokenCount :value="reportedTotal" class="stat-value tabular" />
             <span class="stat-label">累计已上报用量</span>
           </div>
           <div class="stat-tile">
@@ -668,7 +670,7 @@ async function saveEngine() {
           <div v-for="item in usage.providers" :key="item.provider" class="point-card">
             <strong>{{ names[item.provider as Provider] || item.provider }}</strong>
             <p class="field-help">
-              {{ item.calls }} 次 · 输入 {{ formatTokenCount(item.prompt_tokens) }} / 输出 {{ formatTokenCount(item.completion_tokens) }}
+              {{ item.calls }} 次 · 输入 <TokenCount :value="item.prompt_tokens" /> / 输出 <TokenCount :value="item.completion_tokens" />
               <template v-if="item.unknown_calls"> · {{ item.unknown_calls }} 次未完整上报</template>
             </p>
           </div>
@@ -688,7 +690,7 @@ async function saveEngine() {
               </strong>
               <p class="field-help">
                 {{ item.recorded_at }} · {{ item.task_kind }}
-                · 输入 {{ formatTokenCount(item.prompt_tokens) }} / 输出 {{ formatTokenCount(item.completion_tokens) }}
+                · 输入 <TokenCount :value="item.prompt_tokens" /> / 输出 <TokenCount :value="item.completion_tokens" />
               </p>
             </div>
             <div style="display: flex; align-items: center; gap: 6px;">
