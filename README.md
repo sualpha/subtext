@@ -5,28 +5,17 @@
     开源本地阅读器 · 离线搜索 · 10 种导图 · 手机续读</p>
   <p>
     <a href="https://github.com/sualpha/subtext/releases"><strong>下载 macOS / Windows 版</strong></a> ·
-    <a href="docs/assets/subtext-demo.mp4?raw=true"><strong>▶ 看 24 秒演示</strong></a>
+    <a href="docs/GETTING_STARTED.md">首次使用</a> ·
+    <a href="docs/IOS_COMPANION_PAIRING.md">连接手机</a>
   </p>
 </div>
 
-[![两次付酒钱，鲁迅换了哪个字？点两条引用，对照“排出九文”和“摸出四文”，再一键回到原阅读位置。点击打开 24 秒完整演示。](docs/assets/subtext-preview.webp)](docs/assets/subtext-demo.mp4?raw=true)
+![Subtext 24 秒演示，点击 AI 引用回到原文，划线标记，生成对照导图，再用手机接着读。](docs/assets/subtext-demo.webp)
 
 <div align="center">
-  <a href="docs/assets/subtext-demo.mp4">1080p 完整版 MP4</a> · <a href="docs/GETTING_STARTED.md">首次使用</a> · <a href="docs/IOS_COMPANION_PAIRING.md">连接手机</a><br />
+  <a href="docs/assets/subtext-demo.mp4?raw=true">下载 24 秒有声版（1080p MP4）</a><br />
   <sub>鲁迅<a href="https://zh.wikisource.org/zh-hans/孔乙己">《孔乙己》</a> · 问答、导图和同步进度均为示例</sub>
 </div>
-
-## 两次付酒钱，鲁迅换了哪个字？
-
-头一回，孔乙己“**排**出九文大钱”。最后一次，他“从破衣袋里**摸**出四文大钱”。
-
-点开第二条引用，再往下读几个字，才看到“见他满手是泥”。原来，这双手还要用来走路。
-
-你也可以把这样的细读带进自己的书里。
-
-- **点引用，读上下文。** Subtext 逐字核对引文。点回答里的数字角标，原句会在左侧高亮。点「返回原阅读位置」，对话还在。
-- **画导图，对照细节。** 点亮「画导图」，试试“对照两次付酒钱时的酒菜、姿态和动作”。点开节点，仍能回到书里查证。
-- **追问一个不同的读法。** 引文可以核对，解读可以争论。展开「研究过程」查看实际查阅范围，再问“还有哪些细节支持另一种解释？”
 
 ## 读长篇、做笔记、追连载
 
